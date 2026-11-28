@@ -1,1 +1,0 @@
-- The neighbor-feed source now reads at most 1 MiB per poll, follows no redirects and refuses feeds listing more than 1024 links, reporting `source_unavailable` instead. Links that drop out of the feed now also release their per-link history, so a broken or hostile feed endpoint (or ordinary link churn) can no longer grow Home Assistant's memory without bound.
