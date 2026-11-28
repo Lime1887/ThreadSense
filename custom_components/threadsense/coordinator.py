@@ -389,20 +389,70 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "feed_url": url, "simulated": False}
 
     def _matter_client(self):
-        """HA's Matter Server client, or ``None`` when Matter is not loaded."""
+        """HA's Matter Server client, or ``None`` when Matter is not loaded.
+
+        The Matter integration stores ``MatterEntryData(adapter, listen_task)``
+        in ``hass.data["matter"]`` — it never sets ``entry.runtime_data``.
+        """
         entries = self.hass.config_entries.async_loaded_entries(MATTER_DOMAIN)
         if not entries:
             return None
         try:
-            return entries[0].runtime_data.adapter.matter_client
-        except Exception:  # noqa: BLE001 - no usable client means unavailable
-            _LOGGER.debug("Matter config entry has no client", exc_info=True)
-            return None
+            # The integration's own helper (single-fabric assumption, same as
+            # the Matter integration itself makes).
+            from homeassistant.components.matter.helpers import get_matter
+            return get_matter(self.hass).matter_client
+        except Exception:  # noqa: BLE001 - fall through to the data scan
+            _LOGGER.debug("get_matter() unavailable; scanning hass.data", exc_info=True)
+        try:
+            for entry_data in (self.hass.data.get(MATTER_DOMAIN) or {}).values():
+                adapter = getattr(entry_data, "adapter", None)
+                client = getattr(adapter, "matter_client", None)
+                if client is not None:
+                    return client
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Matter adapter scan failed", exc_info=True)
+        return None
 
     @staticmethod
     def _node_attributes(node) -> dict:
         attributes = getattr(getattr(node, "node_data", None), "attributes", None)
         return attributes if isinstance(attributes, dict) else {}
+
+    @staticmethod
+    def _cluster_number(text) -> int | None:
+        """Cluster id from an attribute path segment, decimal or hex."""
+        s = str(text)
+        try:
+            dec = int(s, 0)
+        except (TypeError, ValueError):
+            dec = None
+        try:
+            hexv = int(s, 16)
+        except (TypeError, ValueError):
+            hexv = None
+        for candidate in (dec, hexv):
+            if candidate == THREAD_NETWORK_DIAGNOSTICS_CLUSTER:
+                return candidate
+        return None
+
+    def _neighbor_table(self, node):
+        """The node's NeighborTable attribute value, tolerant of path format.
+
+        Attribute paths look like ``<endpoint>/<cluster>/<attribute>``; the
+        cluster segment is matched as decimal or hex so both ``0/53/7`` and
+        ``0/35/7`` spellings resolve to cluster 0x0035.
+        """
+        attributes = self._node_attributes(node)
+        value = attributes.get(NEIGHBOR_TABLE_PATH)
+        if value is not None:
+            return value
+        for path, val in attributes.items():
+            parts = str(path).split("/")
+            if (len(parts) == 3 and parts[0] == "0" and parts[2] == str(NEIGHBOR_TABLE_ATTRIBUTE)
+                    and self._cluster_number(parts[1]) is not None):
+                return val
+        return None
 
     def _matter_snapshots(self) -> list[MatterNodeSnapshot] | None:
         client = self._matter_client()
@@ -418,7 +468,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             try:
                 snapshots.append(MatterNodeSnapshot(
                     node_id=node.node_id, available=bool(getattr(node, "available", False)),
-                    neighbor_table=self._node_attributes(node).get(NEIGHBOR_TABLE_PATH)))
+                    neighbor_table=self._neighbor_table(node)))
             except Exception:  # noqa: BLE001 - skip one malformed node, keep the rest
                 _LOGGER.debug("skipping malformed Matter node", exc_info=True)
         return snapshots
@@ -514,7 +564,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "observer": observer_id(node_id), "node_id": node_id,
                 "device": name, "area": area, "area_id": device.area_id if device else None,
                 "available": bool(getattr(node, "available", False)),
-                "neighbor_table": isinstance(self._node_attributes(node).get(NEIGHBOR_TABLE_PATH), list),
+                "neighbor_table": isinstance(self._neighbor_table(node), list),
             })
         return observers
 
