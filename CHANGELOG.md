@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed the Matter source never finding Home Assistant's Matter client: the integration stores its adapter in `hass.data["matter"]`, not in `entry.runtime_data`, so the source always reported the Matter integration as not loaded. The client is now resolved via the Matter integration's own `get_matter()` helper with a `hass.data` fallback, and neighbor-table lookup tolerates both decimal and hex cluster ids in attribute paths.
 - Removed the simulator data source entirely: ThreadSense now only accepts measured Thread diagnostics (Matter neighbor tables via Home Assistant's Matter integration, or a user-configured neighbor-diagnostics feed). Entries still configured with the old `simulator` source report `source_unavailable` until reconfigured.
 - Simplified setup to two steps: name + data source, then monitored Home Assistant areas (plus the feed URL for the feed source). The Matter source maps each observer `matter-<node>` to its HA device and that device's area automatically, so rooms are fed by the devices assigned to them; a manual link mapping remains as an override. Feed observers still use the manual mapping.
 - mDNS discovery now validates the advertised feed path and builds the URL safely, so a device on the LAN can no longer advertise a path (such as `@192.168.1.1/admin`) that silently points the prefilled feed URL at another host. Discovery is also no longer offered once ThreadSense is set up.
