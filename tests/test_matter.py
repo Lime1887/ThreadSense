@@ -237,3 +237,44 @@ async def test_matter_observers_tolerate_nodes_without_endpoints(tmp_path, monke
 
     assert [o["observer"] for o in observers] == ["matter-5"]
     assert observers[0]["area_id"] is None
+
+
+async def test_matter_observers_use_scoped_identifier_lookup(tmp_path, monkeypatch):
+    # HA >= 2026 registries resolve identifiers per config entry via
+    # async_get_device_by_identifier(identifier, config_entry_id).
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "homeassistant.components.matter",
+                        types.ModuleType("homeassistant.components.matter"))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.matter.helpers",
+                        types.SimpleNamespace(get_device_id=lambda *a: 1))
+
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
+
+    calls = []
+    device = SimpleNamespace(name_by_user="Hue bulb", name="Hue bulb", area_id="kitchen")
+    devices = SimpleNamespace(
+        async_get_device_by_identifier=lambda ident, ce: calls.append((ident, ce)) or device)
+    areas = SimpleNamespace(async_get_area=lambda _aid: SimpleNamespace(name="Kitchen"))
+    monkeypatch.setattr(dr, "async_get", lambda _hass: devices)
+    monkeypatch.setattr(ar, "async_get", lambda _hass: areas)
+
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = SimpleNamespace(
+        async_loaded_entries=lambda _domain: [SimpleNamespace(entry_id="matter-entry")])
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    client.server_info = object()
+    get_nodes = client.get_nodes
+    client.get_nodes = lambda: [
+        SimpleNamespace(**{**vars(node), "endpoints": [object()]}) for node in get_nodes()]
+    coordinator = _matter_coordinator(hass, client)
+
+    observers = coordinator._matter_observers()
+
+    assert calls == [(("matter", "deviceid_1"), "matter-entry")]
+    assert observers[0]["device"] == "Hue bulb"
+    assert observers[0]["area"] == "Kitchen"
+    assert observers[0]["area_id"] == "kitchen"

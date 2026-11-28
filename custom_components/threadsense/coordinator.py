@@ -537,6 +537,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
             devices, areas = dr.async_get(self.hass), ar.async_get(self.hass)
             server_info = client.server_info
+            # Matter devices are owned by the Matter config entry; scoped
+            # lookups need its id to resolve unambiguously.
+            try:
+                entries = self.hass.config_entries.async_loaded_entries(MATTER_DOMAIN)
+                matter_entry_id = entries[0].entry_id if entries else None
+            except Exception:  # noqa: BLE001 - unscoped lookup still works
+                matter_entry_id = None
         except Exception:  # noqa: BLE001 - names are a convenience only
             return []
         try:
@@ -553,16 +560,27 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             device = None
             try:
                 device_id = get_device_id(server_info, node.endpoints[0])
-                identifiers = {(MATTER_DOMAIN, f"deviceid_{device_id}")}
+                identifier = (MATTER_DOMAIN, f"deviceid_{device_id}")
+                device = None
+                # Newer registries scope identifiers per config entry:
+                # async_get_device_by_identifier(identifier, config_entry_id).
                 lookup = getattr(devices, "async_get_device_by_identifier", None)
-                device = (lookup(identifiers) if lookup is not None
-                          else devices.async_get_device(identifiers=identifiers))
+                if lookup is not None and matter_entry_id:
+                    device = lookup(identifier, matter_entry_id)
+                if device is None:
+                    devices_for = getattr(devices, "async_get_devices", None)
+                    if devices_for is not None:
+                        found = devices_for(identifiers={identifier},
+                                            config_entry_id=matter_entry_id)
+                        device = found[0] if found else None
+                    else:
+                        device = devices.async_get_device(identifiers={identifier})
                 if device:
                     name = device.name_by_user or device.name
                     area_entry = areas.async_get_area(device.area_id) if device.area_id else None
                     area = area_entry.name if area_entry else None
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("device lookup failed for Matter node %s: %s", node_id, err)
             observers.append({
                 "observer": observer_id(node_id), "node_id": node_id,
                 "device": name, "area": area, "area_id": device.area_id if device else None,
