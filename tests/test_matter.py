@@ -215,3 +215,25 @@ async def test_explicit_link_mapping_wins_over_device_area(tmp_path):
 
     link = next(iter(data["links"]))
     assert data["link_rooms"][link] == "office"
+
+
+async def test_matter_observers_tolerate_nodes_without_endpoints(tmp_path, monkeypatch):
+    # Regression: a node whose device lookup fails must not crash the poll.
+    import sys
+    import types
+
+    # The real helpers module needs matter_server, absent in the test venv.
+    monkeypatch.setitem(sys.modules, "homeassistant.components.matter",
+                        types.ModuleType("homeassistant.components.matter"))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.matter.helpers",
+                        types.SimpleNamespace(get_device_id=lambda *a: 1))
+
+    client = _FakeMatterClient()
+    client.tables = {5: None}
+    client.server_info = object()
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    observers = coordinator._matter_observers()
+
+    assert [o["observer"] for o in observers] == ["matter-5"]
+    assert observers[0]["area_id"] is None

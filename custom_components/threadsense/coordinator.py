@@ -395,17 +395,33 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return None
         try:
             return entries[0].runtime_data.adapter.matter_client
-        except AttributeError:
+        except Exception:  # noqa: BLE001 - no usable client means unavailable
             _LOGGER.debug("Matter config entry has no client", exc_info=True)
             return None
+
+    @staticmethod
+    def _node_attributes(node) -> dict:
+        attributes = getattr(getattr(node, "node_data", None), "attributes", None)
+        return attributes if isinstance(attributes, dict) else {}
 
     def _matter_snapshots(self) -> list[MatterNodeSnapshot] | None:
         client = self._matter_client()
         if client is None:
             return None
-        return [MatterNodeSnapshot(node_id=node.node_id, available=bool(node.available),
-                                   neighbor_table=node.node_data.attributes.get(NEIGHBOR_TABLE_PATH))
-                for node in client.get_nodes()]
+        try:
+            nodes = client.get_nodes()
+        except Exception:  # noqa: BLE001 - a failing Matter client has no diagnostics
+            _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
+            return []
+        snapshots = []
+        for node in nodes:
+            try:
+                snapshots.append(MatterNodeSnapshot(
+                    node_id=node.node_id, available=bool(getattr(node, "available", False)),
+                    neighbor_table=self._node_attributes(node).get(NEIGHBOR_TABLE_PATH)))
+            except Exception:  # noqa: BLE001 - skip one malformed node, keep the rest
+                _LOGGER.debug("skipping malformed Matter node", exc_info=True)
+        return snapshots
 
     def _update_matter(self) -> dict:
         """Read Thread neighbor tables from HA's Matter attribute cache."""
@@ -472,9 +488,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             server_info = client.server_info
         except Exception:  # noqa: BLE001 - names are a convenience only
             return []
+        try:
+            nodes = list(client.get_nodes())
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
+            return []
         observers = []
-        for node in client.get_nodes():
+        for node in nodes:
+            node_id = getattr(node, "node_id", None)
+            if node_id is None:
+                continue
             name = area = None
+            device = None
             try:
                 device_id = get_device_id(server_info, node.endpoints[0])
                 device = devices.async_get_device(
@@ -486,10 +511,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             except Exception:  # noqa: BLE001
                 pass
             observers.append({
-                "observer": observer_id(node.node_id), "node_id": node.node_id,
+                "observer": observer_id(node_id), "node_id": node_id,
                 "device": name, "area": area, "area_id": device.area_id if device else None,
-                "available": bool(node.available),
-                "neighbor_table": isinstance(node.node_data.attributes.get(NEIGHBOR_TABLE_PATH), list),
+                "available": bool(getattr(node, "available", False)),
+                "neighbor_table": isinstance(self._node_attributes(node).get(NEIGHBOR_TABLE_PATH), list),
             })
         return observers
 
