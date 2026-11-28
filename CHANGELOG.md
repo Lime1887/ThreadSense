@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Removed the simulator data source entirely: ThreadSense now only accepts measured Thread diagnostics (Matter neighbor tables via Home Assistant's Matter integration, or a user-configured neighbor-diagnostics feed). Entries still configured with the old `simulator` source report `source_unavailable` until reconfigured.
+- Simplified setup to two steps: name + data source, then monitored Home Assistant areas (plus the feed URL for the feed source). The Matter source maps each observer `matter-<node>` to its HA device and that device's area automatically, so rooms are fed by the devices assigned to them; a manual link mapping remains as an override. Feed observers still use the manual mapping.
 - mDNS discovery now validates the advertised feed path and builds the URL safely, so a device on the LAN can no longer advertise a path (such as `@192.168.1.1/admin`) that silently points the prefilled feed URL at another host. Discovery is also no longer offered once ThreadSense is set up.
 - The neighbor-feed source now reads at most 1 MiB per poll, follows no redirects and refuses feeds listing more than 1024 links, reporting `source_unavailable` instead. Links that drop out of the feed now also release their per-link history, so a broken or hostile feed endpoint (or ordinary link churn) can no longer grow Home Assistant's memory without bound.
 - Fixed multiple config entries overwriting each other's room models: each entry now persists to its own `.storage/threadsense_room_models.<entry_id>` store, and the store is deleted when the entry is removed. On first start an entry adopts the old shared `threadsense_room_models` store once, so existing calibrations survive the upgrade.
