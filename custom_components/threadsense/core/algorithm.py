@@ -44,6 +44,15 @@ class LinkProcessor:
         self._baseline: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self.baseline_window))
         self._history: dict[str, deque[SignalSample]] = defaultdict(lambda: deque(maxlen=self.history_window))
 
+    def forget(self, link_id: str) -> None:
+        """Drop all state for a link that is no longer observed."""
+        self._baseline.pop(link_id, None)
+        self._history.pop(link_id, None)
+
+    @property
+    def tracked_links(self) -> int:
+        return len(self._history)
+
     def add(self, sample: SignalSample) -> LinkState:
         value = sample.rssi_dbm if sample.rssi_dbm is not None else float(sample.lqi)
         history = self._history[sample.link_id]

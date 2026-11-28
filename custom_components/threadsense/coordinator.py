@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import json
 import logging
 import time
 
@@ -37,6 +38,11 @@ FEED_SOURCE = "thread_neighbor_feed"
 MATTER_SOURCE = MATTER_SOURCE_ID
 MATTER_DOMAIN = "matter"
 FEED_TIMEOUT = aiohttp.ClientTimeout(total=10)
+# A real neighbor-table feed is a few KiB; anything near this is not one.
+MAX_FEED_BYTES = 1024 * 1024
+# Thread allows at most 32 routers, each with a bounded neighbor table, so a
+# home mesh stays well under this many direct links.
+MAX_FEED_LINKS = 1024
 # Earlier releases kept every config entry's models under this one key, so
 # entries overwrote each other. It is now only read once, as a migration source.
 LEGACY_MODEL_STORE_KEY = f"{DOMAIN}_room_models"
@@ -260,6 +266,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             if misses >= LINK_MISS_LIMIT:
                 self.links.pop(link_id, None)
                 self._link_misses.pop(link_id, None)
+                # Drop its per-link history too, or link ids that churn
+                # (or a feed inventing new ones) grow memory without bound.
+                self.processor.forget(link_id)
             else:
                 self._link_misses[link_id] = misses
         for link_id in list(self._link_misses):
@@ -322,9 +331,26 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return self._unavailable("No diagnostics URL configured", source=FEED_SOURCE)
         try:
             session = async_get_clientsession(self.hass)
-            async with session.get(url, timeout=FEED_TIMEOUT) as response:
+            # No redirects: the feed is the URL the user configured, nothing else.
+            async with session.get(url, timeout=FEED_TIMEOUT, allow_redirects=False) as response:
                 response.raise_for_status()
-                payload = await response.json(content_type=None)
+                if response.status != 200:
+                    raise aiohttp.ClientResponseError(
+                        response.request_info, (), status=response.status,
+                        message="feed did not answer 200 (redirects are not followed)")
+                # Accumulate to EOF but stop as soon as the cap is passed, so a
+                # broken or hostile endpoint cannot exhaust HA's memory.
+                # (A single read(n) may legally return fewer bytes than are
+                # coming, which would truncate normal feeds and miss big ones.)
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    body += chunk
+                    if len(body) > MAX_FEED_BYTES:
+                        self._note_poll_link_ids(())
+                        return self._unavailable(
+                            f"Diagnostics feed response exceeds {MAX_FEED_BYTES // 1024} KiB",
+                            source=FEED_SOURCE)
+            payload = json.loads(bytes(body))
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             _LOGGER.debug("neighbor feed request failed: %s", err)
             self._note_poll_link_ids(())
@@ -335,6 +361,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._note_poll_link_ids(())
             return self._unavailable("Feed contained no measured neighbor diagnostics",
                                      source=FEED_SOURCE, status="insufficient_thread_diagnostics")
+        if len({sample.link_id for sample in samples}) > MAX_FEED_LINKS:
+            # Far beyond any real home mesh; refuse rather than track it.
+            self._note_poll_link_ids(())
+            return self._unavailable(f"Diagnostics feed lists more than {MAX_FEED_LINKS} links",
+                                     source=FEED_SOURCE)
         for sample in samples:
             state = self.processor.add(sample)
             self.links[state.link_id] = state
