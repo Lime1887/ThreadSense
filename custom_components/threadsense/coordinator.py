@@ -15,7 +15,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .collectors.matter import (MATTER_SOURCE_ID, NEIGHBOR_TABLE_ATTRIBUTE,
-                                NEIGHBOR_TABLE_PATH,
+                                NEIGHBOR_TABLE_PATH, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
                                 MatterNeighborReader, MatterNodeSnapshot, observer_id)
 from .collectors.neighbors import parse_feed_payload
 from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
