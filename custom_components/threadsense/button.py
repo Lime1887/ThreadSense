@@ -7,6 +7,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .areas import room_label
 from .const import DOMAIN
 from .core.model import MODEL_VERSION
 from .core.rooms import entity_rooms
@@ -24,8 +25,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for room in entity_rooms(entry):
         if room == "unassigned":
             continue
+        label = room_label(hass, room)
         for kind in _KINDS:
-            entities.append(ThreadSenseBaselineButton(coordinator, entry, room, kind))
+            entities.append(ThreadSenseBaselineButton(coordinator, entry, room, label, kind))
     async_add_entities(entities)
 
 
@@ -34,12 +36,12 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator, entry, room_id: str, kind: str):
+    def __init__(self, coordinator, entry, room_id: str, label: str, kind: str):
         super().__init__(coordinator)
         self._room_id = room_id
         self._kind = kind
-        suffix, label = _KINDS[kind]
-        self._attr_name = f"{room_id} {label}"
+        suffix, action = _KINDS[kind]
+        self._attr_name = f"{label} {action}"
         self._attr_unique_id = f"{entry.entry_id}_room_{room_id}_{suffix}"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title,
                                             manufacturer="ThreadSense", model="RF shadow sensing (heuristic)")

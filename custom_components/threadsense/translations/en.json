@@ -3,16 +3,19 @@
     "step": {
       "user": {
         "title": "ThreadSense",
-        "description": "Experimental RF shadow sensing. The Matter source reads Thread neighbor diagnostics that your existing Matter-over-Thread devices already report to Home Assistant (map observers such as 'matter-5 = kitchen'; diagnostics list each observer's device and area). OTBR mode reports diagnostics only; the neighbor feed reads Thread diagnostics from a JSON endpoint. {link_rooms_hint} {feed_url_hint}",
+        "description": "Experimental RF shadow sensing: anonymous area-level presence (never person identity). {source_matter} {source_feed}",
         "data": {
           "name": "Name",
-          "source": "Data source",
-          "simulator_scenario": "Simulator scenario",
+          "source": "Data source"
+        }
+      },
+      "details": {
+        "title": "Rooms and source",
+        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint}",
+        "data": {
+          "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
-          "link_rooms": "Link to room mapping (optional)",
-          "scan_interval": "Scan interval (seconds)",
-          "occupied_threshold": "Occupied threshold (0.3-0.9)",
-          "room_areas": "Rooms (Home Assistant areas)"
+          "link_rooms": "Manual link mapping (optional)"
         }
       }
     },
@@ -30,21 +33,15 @@
     "step": {
       "init": {
         "title": "ThreadSense options",
-        "description": "{link_rooms_hint} {feed_url_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint}",
         "data": {
-          "simulator_scenario": "Simulator scenario",
+          "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
-          "link_rooms": "Link to room mapping",
+          "link_rooms": "Manual link mapping (optional)",
           "scan_interval": "Scan interval (seconds)",
           "occupied_threshold": "Occupied threshold (0.3-0.9)",
-          "room_areas": "Rooms (Home Assistant areas)",
           "auto_baseline": "Auto baseline capture (commissioning shortcut)"
         }
-      },
-      "rooms": {
-        "title": "Room setup",
-        "description": "{room_step_hint}",
-        "data": {}
       }
     }
   }

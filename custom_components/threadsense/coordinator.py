@@ -17,17 +17,15 @@ from homeassistant.util import dt as dt_util
 from .collectors.matter import (MATTER_SOURCE_ID, NEIGHBOR_TABLE_PATH,
                                 MatterNeighborReader, MatterNodeSnapshot, observer_id)
 from .collectors.neighbors import parse_feed_payload
-from .collectors.otbr import OTBRDiagnosticCollector
-from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS,
+from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL,
-                    CONF_SIMULATOR_SCENARIO, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
+                    CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
 from .core.model import MODEL_VERSION, RoomPresenceModel
 from .core.rooms import (configured_room_ids, entry_value, normalize_room_id,
                          resolve_link_room, room_link_assignments)
 from .core.samples import RoomState
-from .core.simulator import generate_scenario
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,12 +62,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=interval), config_entry=entry)
         self.entry = entry
         self.processor = LinkProcessor()
-        self.collector = OTBRDiagnosticCollector()
-        self.counter = 0
         self.latest_sample = None
-        self.simulation_index = 0
-        self.simulation_stream = []
-        self.simulation_scenario = None
         self.links = {}
         self._link_misses: dict[str, int] = {}
         self.link_rooms = self._configured_link_rooms()
@@ -128,8 +121,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     def _configured_room_ids(self) -> list[str]:
         return configured_room_ids(self.entry)
 
+    def _is_matter(self) -> bool:
+        return entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE) == MATTER_SOURCE
+
     def _fallback_room(self) -> str:
-        """Room receiving links when nothing maps them."""
+        """Room receiving links when nothing maps them.
+
+        The Matter source always falls back to ``unassigned``: an observer
+        device without an area must not be silently attributed to the only
+        configured room.
+        """
+        if self._is_matter():
+            return UNASSIGNED_ROOM
         rooms = self._configured_room_ids()
         if self.link_rooms:
             return UNASSIGNED_ROOM
@@ -211,12 +214,39 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     # -- link/room resolution -------------------------------------------------
 
+    def _observer_room_map(self) -> dict[str, str | None]:
+        """``matter-<node>`` observer id -> room, via the device's HA area.
+
+        Only areas the user selected as sensing rooms qualify; observers whose
+        device has no area or sits in an unselected area map to ``None`` and
+        their links land in ``unassigned``.
+        """
+        configured = set(self._configured_room_ids())
+        mapping: dict[str, str | None] = {}
+        for observer in self._matter_observers():
+            area_id = observer.get("area_id")
+            room = None
+            if area_id:
+                rid = normalize_room_id(str(area_id))
+                if rid in configured:
+                    room = rid
+            mapping[observer["observer"]] = room
+        return mapping
+
     def _effective_link_rooms(self) -> dict[str, str]:
-        """Resolve every observed link to a room (exact, observer or prefix match)."""
+        """Resolve every observed link to a room.
+
+        An explicit ``link_rooms``/per-room mapping wins; the Matter source
+        then falls back to the HA area of the observer's device; anything
+        left lands in the fallback room (``unassigned`` for Matter).
+        """
         rooms: dict[str, str] = {}
         fallback = self._fallback_room()
+        observer_rooms = self._observer_room_map() if self._is_matter() else {}
         for link_id in self.links:
             room = resolve_link_room(link_id, self.link_rooms)
+            if room is None:
+                room = observer_rooms.get(str(link_id).split(":", 1)[0])
             rooms[link_id] = room or fallback
         return rooms
 
@@ -287,42 +317,20 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         await self._ensure_models_loaded()
         # Options may change the room mapping or feed URL; re-read each cycle.
         self.link_rooms = self._configured_link_rooms()
-        source = entry_value(self.entry, CONF_SOURCE, "simulator")
-        if source == "simulator":
-            data = await self._update_simulator()
-        elif source == FEED_SOURCE:
+        source = entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE)
+        if source == FEED_SOURCE:
             data = await self._update_feed()
         elif source == MATTER_SOURCE:
             data = self._update_matter()
         else:
+            # Legacy entries configured with the removed simulator source land
+            # here: report unavailable instead of inventing samples.
             self._note_poll_link_ids(())
-            status = await self.collector.async_status()
-            return self._unavailable(status.message, source="otbr_diagnostic",
-                                     collector_available=status.available)
+            return self._unavailable(
+                f"Data source '{source}' is not supported; reconfigure the entry "
+                "to Matter diagnostics or a neighbor feed", source=str(source))
         await self._maybe_save_models()
         return data
-
-    async def _update_simulator(self) -> dict:
-        scenario = entry_value(self.entry, CONF_SIMULATOR_SCENARIO, "movement")
-        if not self.simulation_stream or self.simulation_scenario != scenario:
-            self.simulation_stream = generate_scenario(scenario, count=600, seed=7)
-            self.simulation_index = 0
-            self.simulation_scenario = scenario
-        # Consume a continuous, deterministic 1 Hz synthetic stream. A real
-        # collector must supply source timestamps and its own cadence.
-        sample = self.simulation_stream[self.simulation_index % len(self.simulation_stream)]
-        self.simulation_index += 5
-        self.latest_sample = sample
-        state = self.processor.add(sample)
-        self.links[state.link_id] = state
-        self._note_poll_link_ids((state.link_id,))
-        link_rooms = self._effective_link_rooms()
-        raw_rooms = self._aggregate_rooms(link_rooms)
-        rooms = self._apply_room_models(raw_rooms, eligible=True)
-        return {"source": "simulator", "status": "simulated", "sample": sample,
-                "links": dict(self.links), "rooms": rooms, "link_rooms": link_rooms,
-                "data_quality": 0.0, "diagnostic": "Synthetic data only; not a real RF motion detector",
-                "simulated": True}
 
     async def _update_feed(self) -> dict:
         url = self._diagnostics_url()
@@ -431,13 +439,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # Matter reports arrive far less often than the scan interval. Only a
         # poll that brought new measurements (or changed the link set) feeds
         # the room models; in between, the last room states are kept so the
-        # models do not mistake waiting for a report as missing data.
+        # models do not mistake waiting for a report as missing data. The
+        # link->room map is still refreshed every poll so device area changes
+        # take effect without waiting for a new neighbor row.
+        link_rooms = self._effective_link_rooms()
         if result.samples or self._matter_cache is None or set(self.links) != links_before:
-            link_rooms = self._effective_link_rooms()
             raw_rooms = self._aggregate_rooms(link_rooms)
             rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
-            self._matter_cache = (rooms, link_rooms)
-        rooms, link_rooms = self._matter_cache
+        else:
+            rooms = self._matter_cache[0]
+        self._matter_cache = (rooms, link_rooms)
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
         return {"source": MATTER_SOURCE, "status": "measured",
                 "sample": result.samples[-1] if result.samples else self.latest_sample,
@@ -475,7 +486,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             except Exception:  # noqa: BLE001
                 pass
             observers.append({
-                "observer": observer_id(node.node_id), "device": name, "area": area,
+                "observer": observer_id(node.node_id), "node_id": node.node_id,
+                "device": name, "area": area, "area_id": device.area_id if device else None,
                 "available": bool(node.available),
                 "neighbor_table": isinstance(node.node_data.attributes.get(NEIGHBOR_TABLE_PATH), list),
             })
@@ -484,7 +496,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     async def async_get_config_entry_diagnostics(self):
         data = self.data or {}
         return {
-            "source": entry_value(self.entry, CONF_SOURCE, "simulator"),
+            "source": entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE),
             "coordinator_status": data.get("status", "not_ready"),
             "diagnostic": data.get("diagnostic"),
             "data_quality": data.get("data_quality", 0.0),
@@ -499,6 +511,6 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "matter": ({**self._matter_stats,
                         "observers": self._matter_observers(),
                         "link_freshness": self.matter_reader.link_freshness(dt_util.utcnow())}
-                       if entry_value(self.entry, CONF_SOURCE, "simulator") == MATTER_SOURCE
+                       if self._is_matter()
                        else None),
         }

@@ -15,8 +15,8 @@ It never writes to other integrations, exposes ports, or transfers data off-box.
 | Entity registry / states | Sensors and binary sensors under the ThreadSense device | Removed automatically when the entry is deleted |
 | Diagnostics | Redacted payload only (`signal_values_included: false`) | No raw RF values or secrets are included |
 
-The integration performs no network calls in simulator mode.
-In `thread_diagnostic_preview` mode it only reports `source_unavailable`; no OTBR connection is opened.
+The Matter source performs no network calls of its own: it reads the attribute cache Home Assistant's Matter integration already maintains.
+The `thread_neighbor_feed` source polls only the user-configured HTTP(S) URL; no OTBR connection is opened.
 
 In `thread_neighbor_feed` mode the integration polls a user-configured HTTP(S) URL that returns a JSON array (or `{"nodes": [...]}`) of neighbor-diagnostics nodes.
 Each node needs an observer id (`ObserverId`/`id`/`name`) and `NeighborTable` (or `neighbors`) rows with real measurement fields such as `LastRssi`/`AverageRssi`, `LQI`, `Age`, `ExtAddress`.
@@ -34,14 +34,13 @@ Feed URLs and room mappings live only in the config entry — never commit them.
 
 Entities are created per configured room, never per person.
 
-- During setup or via **Configure** on the entry, set *Link to room mapping* with one `link_id = room_id` pair per line, e.g. `sim-link-1 = living_room`.
-- Links without a mapping are reported under the `unassigned` room so evidence is never silently merged.
-- Without any mapping, the legacy single `demo_room` entities are kept.
-- Room ids matching a Home Assistant **area** name or area id automatically place the generated entities into that area (best effort; works in any house, no hard-coded room names).
-- Changing the mapping or the feed URL/scan interval reloads the entry automatically; new rooms appear as new entities.
+- During setup or via **Configure** on the entry, pick the Home Assistant **areas** to monitor; each becomes a room.
+- For the Matter source, links are assigned automatically: every observer `matter-<node>` resolves to its HA device and that device's area.
+  Devices in unmonitored areas or without an area report under `unassigned`, so evidence is never silently merged.
+- For the feed source, set *Manual link mapping* with one `observer = room_id` pair per line, e.g. `otbr-1 = living_room`.
+- An explicit mapping entry always wins over the automatic device-area mapping.
+- Changing the monitored areas, mapping or the feed URL/scan interval reloads the entry automatically; new rooms appear as new entities.
   Old entities of removed rooms disappear on reload.
-- Simulator values are synthetic and marked `simulated: true` in attributes.
-  They exercise the pipeline only — they are not validated presence detection.
 - For real Thread data choose the *Matter* source (`matter_thread_diagnostics`) when the Home Assistant Matter integration holds your Thread devices; see [SETUP §3a](SETUP.md).
   Otherwise choose the *Thread neighbor feed* source and point *Diagnostics feed URL* at an endpoint exposing the neighbor table JSON described above.
   This works for any house: rooms come from your own mapping, links are opaque hashed neighbor ids.
@@ -57,7 +56,7 @@ Entities are created per configured room, never per person.
 3. Replace `custom_components/threadsense` with the new version.
 4. Restart Home Assistant.
    Config entries, options and entity unique IDs are preserved.
-5. Verify: the entry loads, entities show `simulated`/`source_unavailable` status attributes, and **Download diagnostics** returns a redacted payload.
+5. Verify: the entry loads, entities show `source_status` attributes, and **Download diagnostics** returns a redacted payload.
 
 Entity unique IDs are stable (`<entry_id>_room_<room>_score`, `<entry_id>_room_<room>_occupancy`).
 Renaming a room in the mapping creates new entities; delete stale ones via the UI if desired.
@@ -79,7 +78,7 @@ No config-entry migration is needed for patch-level changes; if `VERSION` in `co
 
 - `Invalid handler specified` / flow fails to load: the folder `custom_components/threadsense` is missing `manifest.json` or `config_flow.py`, or a stale `__pycache__` from an older version is present.
   Delete `__pycache__` directories and restart.
-- Entities stay `unavailable`/`unknown`: expected for the OTBR source (`source_unavailable`), for rooms without measured links, and until an empty baseline is captured.
+- Entities stay `unavailable`/`unknown`: expected for unsupported or removed data sources (`source_unavailable`), for rooms without measured links, and until an empty baseline is captured.
   Unknown is a valid state, not a bug.
 - After editing options nothing changes: options reload the entry automatically; check **Settings → Devices & services → ThreadSense** for reload errors.
 

@@ -11,6 +11,7 @@ import logging
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .core.rooms import normalize_room_id
@@ -24,6 +25,35 @@ def matching_area_id(hass: HomeAssistant, room_id: str) -> str | None:
         if area.area_id == room_id or normalize_room_id(area.name) == room_id:
             return area.area_id
     return None
+
+
+def room_label(hass: HomeAssistant, room_id: str) -> str:
+    """Display name for a room: the HA area name when the id is an area."""
+    try:
+        area = ar.async_get(hass).async_get_area(room_id)
+    except Exception:  # noqa: BLE001 - labels are cosmetic
+        return room_id
+    return area.name if area else room_id
+
+
+def matter_device_area_ids(hass: HomeAssistant) -> set[str]:
+    """Area ids containing at least one device from the Matter integration.
+
+    Used to preselect sensing rooms during setup: an area can only produce
+    Thread neighbor diagnostics when a Matter device is assigned to it.
+    """
+    try:
+        devices = dr.async_get(hass).devices
+    except Exception:  # noqa: BLE001 - preselection is best-effort
+        _LOGGER.debug("device registry unavailable for area preselection", exc_info=True)
+        return set()
+    areas = set()
+    for device in devices.values():
+        if not device.area_id:
+            continue
+        if any(domain == "matter" for domain, _identifier in device.identifiers):
+            areas.add(device.area_id)
+    return areas
 
 
 async def async_assign_room_areas(hass: HomeAssistant, domain: str, platform: str,

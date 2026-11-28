@@ -45,7 +45,7 @@ def test_component_never_imports_repository_root_packages():
 
 def test_core_modules_are_self_contained_and_parse():
     core = COMPONENT / "core"
-    for name in ("samples.py", "algorithm.py", "simulator.py", "thread_diagnostics.py", "rooms.py"):
+    for name in ("samples.py", "algorithm.py", "thread_diagnostics.py", "rooms.py"):
         path = core / name
         assert path.exists(), f"missing core module {name}"
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

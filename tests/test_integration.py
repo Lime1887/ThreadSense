@@ -18,8 +18,7 @@ from custom_components.threadsense.sensor import ThreadSenseRoomStateSensor
 def _entry(**overrides):
     data = {
         "name": "ThreadSense",
-        "source": "simulator",
-        "simulator_scenario": "empty",
+        "source": "matter_thread_diagnostics",
         "diagnostics_url": "",
         "link_rooms": "",
         "room_areas": [],
@@ -45,32 +44,26 @@ def _coordinator(hass, entry):
     return coordinator
 
 
-async def test_simulator_update_produces_room_state(tmp_path):
+async def test_removed_simulator_source_reports_unavailable(tmp_path):
     hass = HomeAssistant(str(tmp_path))
-    entry = _entry(data={"link_rooms": "sim-link-1 = kitchen", "auto_baseline": True})
+    entry = _entry(data={"source": "simulator"})
     coordinator = _coordinator(hass, entry)
 
-    data = None
-    for _ in range(40):
-        data = await coordinator._async_update_data()
+    data = await coordinator._async_update_data()
 
-    assert data["status"] == "simulated"
-    assert data["link_rooms"]["sim-link-1"] == "kitchen"
-    room = data["rooms"]["kitchen"]
-    assert room.probability is not None
-    assert room.label in {"clear", "occupied"}
+    assert data["status"] == "source_unavailable"
+    assert "not supported" in data["diagnostic"]
 
 
 async def test_room_model_does_not_learn_without_declared_baseline(tmp_path):
     hass = HomeAssistant(str(tmp_path))
-    entry = _entry(data={"link_rooms": "sim-link-1 = kitchen"})
+    entry = _entry(data={"room_areas": ["kitchen"]})
     coordinator = _coordinator(hass, entry)
+    raw = RoomState("kitchen", 0.9, "occupied", "heuristic", 3, 0.9, None, ())
 
-    data = None
-    for _ in range(40):
-        data = await coordinator._async_update_data()
+    rooms = coordinator._apply_room_models({"kitchen": raw}, eligible=True)
 
-    room = data["rooms"]["kitchen"]
+    room = rooms["kitchen"]
     assert room.label == "unknown"
     assert room.probability is None
 
@@ -95,7 +88,7 @@ def test_occupancy_binary_sensor_preserves_unknown():
             data={"status": "measured", "rooms": {"kitchen": room}, "simulated": False},
             async_add_listener=lambda *_args, **_kwargs: None,
         )
-        entity = ThreadSenseRoomOccupancy(coordinator, entry, "kitchen")
+        entity = ThreadSenseRoomOccupancy(coordinator, entry, "kitchen", "kitchen")
         assert entity.is_on is expected
 
 
@@ -104,10 +97,10 @@ def test_room_state_sensor_is_enum_typed_for_current_ha():
     # without it entity setup fails with "missing the enum device class".
     entry = _entry()
     coordinator = SimpleNamespace(
-        data={"status": "simulated", "rooms": {}, "simulated": True},
+        data={"status": "measured", "rooms": {}, "simulated": False},
         async_add_listener=lambda *_args, **_kwargs: None,
     )
-    entity = ThreadSenseRoomStateSensor(coordinator, entry, "kitchen")
+    entity = ThreadSenseRoomStateSensor(coordinator, entry, "kitchen", "kitchen")
     assert entity._attr_device_class is not None
     assert entity._attr_device_class.value == "enum"
     assert entity.native_value == "unknown"
@@ -140,48 +133,65 @@ def test_options_flow_honors_cleared_values_over_stale_data():
     assert flow._value("auto_baseline") is False
 
 
-async def test_options_flow_cleared_rooms_do_not_resurrect_stale_mapping():
+async def test_options_flow_cleared_values_are_stored_as_options():
     entry = _entry(
-        options={"link_rooms": "", "room_areas": [], "rooms": {}},
-        data={"link_rooms": "node = kitchen", "room_areas": ["office"]},
+        options={"diagnostics_url": "", "auto_baseline": False, "link_rooms": "",
+                 "room_areas": [], "rooms": {}},
+        data={
+            "diagnostics_url": "http://old.example/feed",
+            "auto_baseline": True,
+            "link_rooms": "node = kitchen",
+            "room_areas": ["office"],
+            "source": "thread_neighbor_feed",
+            "rooms": {"garage": {"links": ["node"]}},
+        },
     )
     flow = _options_flow(entry)
-    result = await flow.async_step_init({
-        "simulator_scenario": "empty",
+    created = await flow.async_step_init({
         "diagnostics_url": "",
         "link_rooms": "",
         "room_areas": [],
-        "auto_baseline": False,
         "scan_interval": 5,
         "occupied_threshold": 0.55,
-    })
-
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert "rooms" not in result["data"]
-
-
-async def test_options_flow_rooms_step_assigns_links_and_threshold():
-    flow = _options_flow(_entry())
-    shown = await flow.async_step_init({
-        "simulator_scenario": "empty",
-        "diagnostics_url": "",
-        "link_rooms": "",
-        "room_areas": ["office"],
         "auto_baseline": False,
-        "scan_interval": 5,
-        "occupied_threshold": 0.55,
     })
-    assert shown["type"] is FlowResultType.FORM
-    assert shown["step_id"] == "rooms"
 
-    created = await flow.async_step_rooms({
-        "links_office": ["sim-link-1"],
-        "thr_office": 0.6,
-    })
     assert created["type"] is FlowResultType.CREATE_ENTRY
-    assert created["data"]["rooms"] == {
-        "office": {"links": ["sim-link-1"], "threshold": 0.6}
-    }
+    assert created["data"]["link_rooms"] == ""
+    assert created["data"]["room_areas"] == []
+
+
+async def test_options_flow_shows_form_with_current_values():
+    entry = _entry(data={"source": "matter_thread_diagnostics", "room_areas": ["kitchen"]})
+    flow = _options_flow(entry)
+    shown = await flow.async_step_init(None)
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "init"
+
+
+async def test_config_flow_details_step_creates_entry_with_rooms():
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_loaded_entries=lambda _d: [{"entry_id": "matter1"}],
+            async_entries=lambda domain: [],
+            async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+            flow=SimpleNamespace(async_progress_by_handler=lambda *a, **k: []),
+        ),
+        data={},
+    )
+    flow.hass.data = {}
+    flow.handler = "threadsense"
+    flow.flow_id = "flow-test"
+    flow.context = {}
+    flow._pending_user = {"name": "ThreadSense", "source": "matter_thread_diagnostics"}
+    # No devices in areas: preselection is empty, the user picks manually.
+    shown = await flow.async_step_details({
+        "room_areas": ["kitchen", "hall"], "link_rooms": "",
+    })
+    assert shown["type"] is FlowResultType.CREATE_ENTRY
+    assert shown["data"]["room_areas"] == ["kitchen", "hall"]
+    assert "diagnostics_url" not in shown["data"]
 
 
 async def test_zeroconf_discovery_prefills_and_creates_feed_entry():
@@ -204,19 +214,43 @@ async def test_zeroconf_discovery_prefills_and_creates_feed_entry():
     assert shown["type"] is FlowResultType.FORM
     assert flow._discovered_feed == "http://otbr.local:8080/feed.json"
 
-    created = await flow.async_step_user({
+    # The user step only asks for name + source; rooms and URL come next.
+    details = await flow.async_step_user({
         "name": "ThreadSense",
         "source": "thread_neighbor_feed",
-        "simulator_scenario": "movement",
+    })
+    assert details["type"] is FlowResultType.FORM
+    assert details["step_id"] == "details"
+
+    created = await flow.async_step_details({
+        "room_areas": ["buero"],
         "diagnostics_url": "http://otbr.local:8080/feed.json",
         "link_rooms": "",
-        "room_areas": [],
-        "scan_interval": 5,
-        "occupied_threshold": 0.55,
     })
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["data"]["source"] == "thread_neighbor_feed"
     assert created["data"]["diagnostics_url"] == "http://otbr.local:8080/feed.json"
+    assert created["data"]["room_areas"] == ["buero"]
+
+
+async def test_details_step_rejects_feed_without_url():
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_entries=lambda domain: [],
+            async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+            flow=SimpleNamespace(async_progress_by_handler=lambda *a, **k: []),
+        ),
+    )
+    flow.handler = "threadsense"
+    flow.flow_id = "flow-test"
+    flow.context = {}
+    flow._pending_user = {"name": "ThreadSense", "source": "thread_neighbor_feed"}
+    shown = await flow.async_step_details({
+        "room_areas": [], "diagnostics_url": "", "link_rooms": "",
+    })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["errors"] == {"base": "missing_feed_url"}
 
 
 def test_discovered_feed_url_rejects_paths_that_change_the_host():
@@ -281,8 +315,10 @@ async def test_manual_setup_wins_over_a_pending_discovery():
     ))
     flow.handler, flow.flow_id, flow.context = "threadsense", "flow-test", {}
     # Previously this raised AbortFlow("already_in_progress").
-    created = await flow.async_step_user({"name": "ThreadSense", "source": "simulator"})
-    assert created["type"] is FlowResultType.CREATE_ENTRY
+    shown = await flow.async_step_user({"name": "ThreadSense",
+                                        "source": "thread_neighbor_feed"})
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "details"
 
 
 class _FakeStore:

@@ -1,7 +1,6 @@
 """Integration constants."""
 DOMAIN = "threadsense"
 CONF_SOURCE = "source"
-CONF_SIMULATOR_SCENARIO = "simulator_scenario"
 CONF_LINK_ROOMS = "link_rooms"
 CONF_DIAGNOSTICS_URL = "diagnostics_url"
 CONF_SCAN_INTERVAL = "scan_interval"

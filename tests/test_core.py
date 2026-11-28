@@ -2,7 +2,6 @@ from datetime import datetime, timezone, timedelta
 
 import pytest
 
-from collectors.simulator import generate_scenario
 from models.samples import LinkState, SignalSample
 from processing.algorithm import LinkProcessor, aggregate_links, infer_shadow_occupancy, robust_mad
 
@@ -106,20 +105,6 @@ def test_occupancy_aggregates_links_and_bounds_probability():
     assert room.label == "occupied"
     assert room.link_count == 2
     assert room.confidence == "heuristic"
-
-
-@pytest.mark.parametrize("scenario", ["empty", "static_presence", "movement", "interference", "drift"])
-def test_simulator_scenarios_are_deterministic_and_marked(scenario):
-    first = generate_scenario(scenario, count=12, seed=2)
-    second = generate_scenario(scenario, count=12, seed=2)
-    assert first == second
-    assert len(first) == 12
-    assert all(x.metadata["simulated"] for x in first)
-
-
-def test_simulator_rejects_unknown_scenario():
-    with pytest.raises(ValueError):
-        generate_scenario("made_up")
 
 
 def test_occupied_threshold_changes_label():

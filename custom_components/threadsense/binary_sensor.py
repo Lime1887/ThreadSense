@@ -5,7 +5,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .areas import async_assign_room_areas
+from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
 from .core.rooms import entity_rooms
 
@@ -13,15 +13,15 @@ from .core.rooms import entity_rooms
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
     rooms = entity_rooms(entry)
-    async_add_entities([ThreadSenseRoomOccupancy(coordinator, entry, room) for room in rooms])
+    async_add_entities([ThreadSenseRoomOccupancy(coordinator, entry, room, room_label(hass, room))
+                        for room in rooms])
     hass.async_create_task(async_assign_room_areas(
         hass, "binary_sensor", DOMAIN,
         [(f"{entry.entry_id}_{_occupancy_key(room)}", room) for room in rooms]))
 
 
 def _occupancy_key(room_id: str) -> str:
-    # Keep the legacy unique_id for demo_room so existing entities are not orphaned.
-    return "occupancy" if room_id == "demo_room" else f"room_{room_id}_occupancy"
+    return f"room_{room_id}_occupancy"
 
 
 class ThreadSenseRoomOccupancy(CoordinatorEntity, BinarySensorEntity):
@@ -30,11 +30,10 @@ class ThreadSenseRoomOccupancy(CoordinatorEntity, BinarySensorEntity):
     _attr_has_entity_name = True
     _attr_device_class = BinarySensorDeviceClass.MOTION
 
-    def __init__(self, coordinator, entry, room_id: str):
+    def __init__(self, coordinator, entry, room_id: str, label: str):
         super().__init__(coordinator)
         self._room_id = room_id
-        legacy = room_id == "demo_room"
-        self._attr_name = "Experimental RF motion" if legacy else f"{room_id} experimental motion"
+        self._attr_name = f"{label} experimental motion"
         self._attr_unique_id = f"{entry.entry_id}_{_occupancy_key(room_id)}"
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title,
                                             manufacturer="ThreadSense", model="Heuristic RF shadow sensing")

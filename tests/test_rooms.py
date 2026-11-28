@@ -38,9 +38,16 @@ def test_normalize_room_id_is_entity_safe():
     assert normalize_room_id("büro") == "b_ro"
 
 
-def test_entity_rooms_defaults_to_demo_room_without_mapping():
+def test_entity_rooms_defaults_to_unassigned_without_mapping():
     entry = SimpleNamespace(options={}, data={})
-    assert entity_rooms(entry) == ["demo_room"]
+    assert entity_rooms(entry) == ["unassigned"]
+
+
+def test_entity_rooms_matter_source_always_adds_unassigned():
+    # Observer devices may sit in unselected areas or have none at all.
+    entry = SimpleNamespace(options={}, data={"source": "matter_thread_diagnostics",
+                                              "room_areas": ["kitchen"]})
+    assert entity_rooms(entry) == ["kitchen", "unassigned"]
 
 
 def test_entity_rooms_lists_configured_rooms_plus_unassigned():
@@ -111,7 +118,7 @@ def test_empty_option_values_override_stale_setup_data():
         data={"link_rooms": "node = kitchen", "room_areas": ["office"],
               "rooms": {"garage": {"links": ["node"]}}, "diagnostics_url": "http://old"})
     assert room_link_assignments(entry) == {}
-    assert entity_rooms(entry) == ["demo_room"]
+    assert entity_rooms(entry) == ["unassigned"]
     assert entry_value(entry, "diagnostics_url") == ""
 
 

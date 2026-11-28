@@ -110,25 +110,27 @@ def _configured_rooms(entry) -> set[str]:
 
 
 def configured_room_ids(entry) -> list[str]:
-    """Explicitly configured room ids, or ``['demo_room']`` when none exist."""
+    """Explicitly configured room ids, or ``['unassigned']`` when none exist."""
     rooms = _configured_rooms(entry)
-    return sorted(rooms) if rooms else ["demo_room"]
+    return sorted(rooms) if rooms else ["unassigned"]
 
 
 def entity_rooms(entry) -> list[str]:
     """Ordered room ids that should get entities for a config entry.
 
-    Rooms come from the link mapping values and the selected HA areas.
-    ``unassigned`` is added whenever links could fall outside the configured
-    rooms; without any configuration the legacy ``demo_room`` is kept.
+    Rooms come from the selected HA areas, the link mapping values and any
+    per-room configs. ``unassigned`` is added whenever links could fall
+    outside the configured rooms — always for the Matter source, whose
+    observer devices may sit in unselected or unset areas.
     """
     mapping = room_link_assignments(entry)
     rooms = _configured_rooms(entry)
     if not rooms:
-        return ["demo_room"]
+        return ["unassigned"]
     result = sorted(rooms)
+    matter_source = entry_value(entry, "source") == "matter_thread_diagnostics"
     # With several configured rooms (or any explicit link assignment) unmapped
     # links need a visible home; a single room with no mapping takes all links.
-    if (mapping or len(result) > 1) and "unassigned" not in result:
+    if (matter_source or mapping or len(result) > 1) and "unassigned" not in result:
         result.append("unassigned")
     return result

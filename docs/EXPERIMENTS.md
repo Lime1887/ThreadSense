@@ -2,9 +2,9 @@
 
 All experiments must use the existing Thread installation only. Never add or relocate sensing hardware to make an experiment pass; mark the setup unsupported when current diagnostic access is insufficient.
 
-## Synthetic scenarios
+## Synthetic test data
 
-`collectors.simulator.generate_scenario()` provides `empty`, `static_presence`, `movement`, `interference`, and `drift` series. A fixed seed makes test runs repeatable. These data help test code paths only; they do not model a particular radio or home accurately. They cannot verify area localization, self-calibration or field performance.
+Unit tests construct deterministic `SignalSample`/`LinkState` values directly; fixtures under `fixtures/` are marked synthetic. They exercise code paths only — they do not model a particular radio or home accurately and cannot verify area localization, self-calibration or field performance. The integration itself has no simulated data source; only measured Thread diagnostics (Matter cache or neighbor feed) are accepted.
 
 ## Suggested real-world protocol (future collector required)
 

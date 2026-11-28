@@ -16,7 +16,7 @@ ThreadSense estimates **whether an area is occupied**, never which person is pre
 
 ## Source truth and claims
 
-- Inspect actual code before describing behavior. Current simulator values are synthetic.
+- Inspect actual code before describing behavior. Only measured Thread diagnostics are accepted; there is no simulated data source.
 - OTBR is diagnostic-only and must not emit synthetic or guessed RSSI/CSI.
 - Never describe the current demo score as validated or calibrated probability.
 - Distinguish implemented, planned and experimentally demonstrated features.

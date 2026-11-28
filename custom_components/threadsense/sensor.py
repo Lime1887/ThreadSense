@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .areas import async_assign_room_areas
+from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
 from .core.rooms import entity_rooms
 
@@ -16,10 +16,11 @@ from .core.rooms import entity_rooms
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
     rooms = entity_rooms(entry)
+    labels = {room: room_label(hass, room) for room in rooms}
     entities = [ThreadSenseQualitySensor(coordinator, entry)]
     for room in rooms:
-        entities.append(ThreadSenseRoomScoreSensor(coordinator, entry, room))
-        entities.append(ThreadSenseRoomStateSensor(coordinator, entry, room))
+        entities.append(ThreadSenseRoomScoreSensor(coordinator, entry, room, labels[room]))
+        entities.append(ThreadSenseRoomStateSensor(coordinator, entry, room, labels[room]))
     async_add_entities(entities)
     hass.async_create_task(async_assign_room_areas(
         hass, "sensor", DOMAIN,
@@ -28,10 +29,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 
 def _entity_key(room_id: str, kind: str) -> str:
-    # Keep the legacy unique_id for the demo_room score so existing entities
-    # are not orphaned; every other room/kind gets a stable room-scoped id.
-    if room_id == "demo_room" and kind == "score":
-        return "experimental_score"
     return f"room_{room_id}_{kind}"
 
 
@@ -74,10 +71,8 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
 
-    def __init__(self, coordinator, entry, room_id: str):
-        legacy = room_id == "demo_room"
-        super().__init__(coordinator, entry, _entity_key(room_id, "score"),
-                         "Experimental RF change score" if legacy else f"{room_id} score")
+    def __init__(self, coordinator, entry, room_id: str, label: str):
+        super().__init__(coordinator, entry, _entity_key(room_id, "score"), f"{label} score")
         self._room_id = room_id
 
     @property
@@ -108,8 +103,8 @@ class ThreadSenseRoomStateSensor(ThreadSenseBase):
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = ["unknown", "clear", "occupied"]
 
-    def __init__(self, coordinator, entry, room_id: str):
-        super().__init__(coordinator, entry, _entity_key(room_id, "state"), f"{room_id} state")
+    def __init__(self, coordinator, entry, room_id: str, label: str):
+        super().__init__(coordinator, entry, _entity_key(room_id, "state"), f"{label} state")
         self._room_id = room_id
 
     @property

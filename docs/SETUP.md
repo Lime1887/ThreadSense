@@ -12,25 +12,28 @@ For update/rollback/uninstall see [MAINTENANCE.md](MAINTENANCE.md).
 3. Delete any `__pycache__` folders inside it.
 4. Restart Home Assistant completely (not only "Reload custom integrations").
 
-Verify: **Settings → Devices & services** shows *ThreadSense RF Shadow Sensing* version **0.5.0**.
+Verify: **Settings → Devices & services** shows *ThreadSense RF Shadow Sensing* version **0.6.0**.
 
 ## 2. Add the integration
 
-If an OTBR feed exporter is running on your network it is discovered automatically via mDNS and the form is prefilled with the feed source and URL — you only confirm.
-Otherwise **Settings → Devices & services → Add integration → ThreadSense**.
-The form offers:
+The setup is two short steps — no simulator, only real measurements.
+
+**Step 1 — name and data source:**
 
 | Field | Meaning |
 | --- | --- |
 | Name | Display name of the config entry |
-| Data source | `simulator` (synthetic), `matter_thread_diagnostics` (Thread neighbor diagnostics from HA's Matter integration, see §3a), `thread_neighbor_feed` (real Thread diagnostics via JSON endpoint), `thread_diagnostic_preview` (diagnostics only, reports `source_unavailable`) |
-| Simulator scenario | Only for `simulator`: `empty`, `static_presence`, `movement`, `interference`, `drift` |
-| Diagnostics feed URL | Required for `thread_neighbor_feed` (http(s)://…) |
-| Link to room mapping | Optional, one assignment per line (see §4) |
-| Rooms (HA areas) | Multi-select of Home Assistant areas that become sensing rooms |
-| Scan interval | Polling period in seconds (2–3600, default 5) |
-| Occupied threshold | Detection sensitivity 0.3–0.9 (default 0.55); lower = more sensitive |
-| Auto baseline capture | Options only: commissioning shortcut that starts baseline capture automatically (default off) |
+| Data source | `matter_thread_diagnostics` (recommended: reads what your Matter-over-Thread devices already report to Home Assistant) or `thread_neighbor_feed` (JSON endpoint with Thread diagnostics, e.g. from an OTBR host) |
+
+If an OTBR feed exporter is running on your network it is discovered automatically via mDNS and the feed source is preselected with the URL filled in.
+
+**Step 2 — rooms and source details:**
+
+| Field | Meaning |
+| --- | --- |
+| Rooms (HA areas) | The Home Assistant areas ThreadSense monitors; each becomes a room with its own sensors. For Matter, areas containing Matter devices are preselected |
+| Diagnostics feed URL | Required for `thread_neighbor_feed` only (http(s)://…) |
+| Manual link mapping | Optional override, one `observer = room` assignment per line |
 
 All fields can be changed later via the entry's **Configure** options page; changes reload the entry automatically.
 
@@ -48,8 +51,19 @@ No URL, bridge or extra hardware is needed.
   Between reports, the last room states are held; a link whose row has not changed for 10 minutes ages out.
   Offline nodes are ignored.
 - Each node is an observer named `matter-<node_id>`, so links look like `matter-5:<hash>`.
-  Map observers to rooms, e.g. `matter-5 = kitchen`.
-  **Download diagnostics** on the ThreadSense entry: `matter.observers` lists each observer's HA device name, area and whether it exposes a neighbor table, and `matter.link_freshness` shows how often each row actually changes.
+
+### How rooms are fed (Matter)
+
+The room assignment is automatic and follows your Home Assistant areas:
+
+1. Pick the areas to monitor in the setup (or later via **Configure**).
+2. Assign your Thread/Matter devices to those areas in Home Assistant (**Settings → Devices & services → device → Area**).
+3. Each poll, ThreadSense resolves every observer `matter-<node>` to its HA device and that device's area.
+   Links reported by a device in a monitored area feed that area's model.
+4. A manual *link mapping* entry (e.g. `matter-5 = kitchen`) always wins over the automatic area mapping — use it only if a device sits in the wrong area.
+5. Observers whose device has no area, an unmonitored area, or no HA device at all report under `unassigned`, so nothing is silently merged into a named room.
+
+**Download diagnostics** on the ThreadSense entry: `matter.observers` lists each observer's HA device name, area and whether it exposes a neighbor table, and `matter.link_freshness` shows how often each row actually changes.
 - No node with a neighbor table → `insufficient_thread_diagnostics`; Matter integration not loaded → `source_unavailable`.
 - Unvalidated: many devices do not implement the cluster, and the report cadence depends on the device and Matter Server subscription.
   Check `link_freshness` before trusting any room output.
@@ -93,37 +107,36 @@ Run one exporter per Thread observer you want to sense with; the `--observer-id`
 The tool only sees the neighbor table of the node it runs on — a single border router gives one observer view, not per-room coverage by itself.
 For a Raspberry Pi OTBR setup (native or Docker, systemd) see [OTBR_RPI.md](OTBR_RPI.md).
 
-## 4. Room-wise setup with your devices
+## 4. Room-wise setup with the feed source
 
-The sensing "devices" are the Thread nodes that appear as feed observers.
-To use the devices you already placed in each room:
+Feed observers are arbitrary ids, so the feed source cannot read device areas automatically.
+Map them yourself:
 
-1. Create the rooms in Home Assistant (**Settings → Areas**), e.g. `living_room`, `kitchen`.
+1. Create the rooms as Home Assistant areas and select them in the setup.
 2. In your feed, set each node's `ObserverId` to a stable, recognizable name — ideally the same name as the HA device (e.g. `buero-node`, `flur-node`).
-   Observer ids become the left side of link ids (`<observer>:<hash>`).
-3. In the link mapping assign **observer names** to rooms — no hashes needed:
+3. In the *Manual link mapping* assign **observer names** to rooms — no hashes needed:
 
    ```
    buero-node = office
    flur-node = hallway
    ```
 
-   - A bare observer name covers **all links that node reports** (this is the normal case: the devices in a room sense that room).
+   - A bare observer name covers **all links that node reports**.
    - A full link id (`observer:hash`) assigns a single link; an `observer:` prefix assigns a subset.
    - Exact link ids win over observer/prefix matches.
-4. If a `room_id` equals an HA area name or area id, the generated entities are placed into that area automatically.
-5. Each room gets three entities: `<room> score` (0–100 %), `<room> state` (`unknown` / `clear` / `occupied`) and `<room> experimental motion`.
+4. Each selected area gets three entities named after the area: `<area> score` (0–100 %), `<area> state` (`unknown` / `clear` / `occupied`) and `<area> experimental motion`.
    Unmapped links report under `unassigned`; configured rooms without links stay `unknown` — never faked `clear`.
-6. Tune detection with *Occupied threshold*: after the room model is calibrated, the room is `occupied` when its presence score exceeds it.
+5. Tune detection with *Occupied threshold*: after the room model is calibrated, the room is `occupied` when its presence score exceeds it.
    Lower values detect subtler changes but raise false positives; the score is still an unvalidated heuristic.
 
 ## 5. Per-room virtual sensors: devices and calibration
 
 Every room behaves like its own configurable presence sensor:
 
-- **Rooms** come from selected HA areas, the link mapping, and per-room configs created in the options flow.
-- **Configure → Room setup** (second options step) shows one section per room: a multi-select of the observer/node names and link ids discovered so far (free text allowed for nodes not yet seen) plus an optional per-room *occupied threshold* override.
-  This decides **which devices feed each room's model**.
+- **Rooms** are the Home Assistant areas selected in the setup or via **Configure**.
+  For Matter they are fed automatically by the devices assigned to each area; for the feed source use the manual link mapping.
+- The options page (**Configure**) holds the global settings: monitored areas, scan interval, occupied threshold and auto-baseline.
+  Per-room threshold overrides from earlier versions are still honored if present in the config entry.
 - Per room there are three buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present) and **Reset model**.
   Two-point calibration gives the model both reference distributions; with only the empty baseline it falls back to deviation scoring.
 - A room stays `unknown` until an empty baseline is captured, either explicitly with the button or through *Auto baseline capture* (options).
@@ -139,21 +152,21 @@ Every room behaves like its own configurable presence sensor:
 
 ## 6. Verify
 
-- Entities exist per room and show attributes `room`, `label`, `confidence`, `basis: unvalidated heuristic`, `simulated`, `source_status`.
-- `<room> state` reads `unknown` until links are assigned **and** an empty baseline exists; `clear`/`occupied` follow the configured threshold.
-  `<room> experimental motion` stays unavailable while the room state is `unknown` — that is the designed honest state, not `off`.
-- Simulator mode: values move with the chosen scenario and carry `simulated: true`.
-- Feed mode with a reachable endpoint: `source_status: measured`; without data the entities stay `unknown`/`unavailable` — that is the designed honest state.
+- Entities exist per selected area and show attributes `room`, `label`, `confidence`, `basis: unvalidated heuristic`, `simulated`, `source_status`.
+- `<area> state` reads `unknown` until links feed the room **and** an empty baseline exists; `clear`/`occupied` follow the configured threshold.
+  `<area> experimental motion` stays unavailable while the room state is `unknown` — that is the designed honest state, not `off`.
+- Matter mode with a reachable cache: `source_status: measured`; without data the entities stay `unknown`/`unavailable` — that is the designed honest state.
 - **Download diagnostics** on the entry returns a redacted payload (no signal values, no URLs with credentials).
 
 ## 7. Troubleshooting
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `Invalid handler specified` or HTTP 500 on the config flow | Incomplete/stale copy in `custom_components/threadsense` or old `__pycache__`. Re-copy the whole folder, delete `__pycache__`, full restart. Check version shows 0.5.0. |
-| Entities `unavailable` | Expected for `thread_diagnostic_preview` (`source_unavailable`) and rooms without links. |
-| Feed entities `unknown` | Feed reachable but no measured rows → `insufficient_thread_diagnostics`; check the URL payload shape. |
+| `Invalid handler specified` or HTTP 500 on the config flow | Incomplete/stale copy in `custom_components/threadsense` or old `__pycache__`. Re-copy the whole folder, delete `__pycache__`, full restart. Check version shows 0.6.0. |
+| `source_unavailable` after upgrading from ≤0.5.0 | The old `simulator` source was removed; open **Configure** and pick Matter or feed. |
 | Room entities not in an HA area | Room id must match the area name (normalized) or area id exactly; assignment is best-effort. |
+| Matter room stays `unknown` | Check that the Thread devices are assigned to the area (**device → Area**) and that `matter.observers` in diagnostics lists a device and area for them. |
+| Feed entities `unknown` | Feed reachable but no measured rows → `insufficient_thread_diagnostics`; check the URL payload shape. |
 | Options changes seem ignored | Options reload the entry automatically; check **Settings → Devices & services → ThreadSense** for a reload error. |
 
 If the config flow still fails after a clean reinstall, copy the traceback from **Settings → System → Logs**.

@@ -14,7 +14,7 @@ Explore whether changes in existing Thread neighbor diagnostics can support anon
 6. A conservative calibration manager learns only during high-confidence, explicitly eligible periods and can roll back or reset learned state.
 7. HA exposes room-level presence, data quality, calibration state and evidence age.
 
-The product constraint is **no additional hardware**: use only the existing Thread network and already-installed nodes. The first real-source candidate is read-only Thread neighbor diagnostics from capable nodes (Matter Thread Network Diagnostics or documented OpenThread diagnostics). This path needs capability checks because diagnostics can be absent, sparse, or limited to direct neighbors. The current code has no live Matter/OTBR connection; until that adapter exists, only simulation is available. If the existing installation does not expose sufficient observations, it is unsupported for this sensing approach.
+The product constraint is **no additional hardware**: use only the existing Thread network and already-installed nodes. The real-source candidates are read-only Thread neighbor diagnostics from capable nodes (Matter Thread Network Diagnostics read from Home Assistant's Matter cache, or an externally supplied neighbor-diagnostics feed). This path needs capability checks because diagnostics can be absent, sparse, or limited to direct neighbors. If the existing installation does not expose sufficient observations, it is unsupported for this sensing approach.
 
 ## Required information and deployment inputs
 
