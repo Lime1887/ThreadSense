@@ -553,8 +553,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             device = None
             try:
                 device_id = get_device_id(server_info, node.endpoints[0])
-                device = devices.async_get_device(
-                    identifiers={(MATTER_DOMAIN, f"deviceid_{device_id}")})
+                identifiers = {(MATTER_DOMAIN, f"deviceid_{device_id}")}
+                lookup = getattr(devices, "async_get_device_by_identifier", None)
+                device = (lookup(identifiers) if lookup is not None
+                          else devices.async_get_device(identifiers=identifiers))
                 if device:
                     name = device.name_by_user or device.name
                     area_entry = areas.async_get_area(device.area_id) if device.area_id else None
