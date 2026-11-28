@@ -36,24 +36,37 @@ def room_label(hass: HomeAssistant, room_id: str) -> str:
     return area.name if area else room_id
 
 
+def _is_matter_device(device) -> bool:
+    """Device carries a Matter identifier; tuple length varies across HA versions."""
+    try:
+        return any(identifier[0] == "matter" for identifier in device.identifiers)
+    except (TypeError, IndexError):
+        return False
+
+
 def matter_device_area_ids(hass: HomeAssistant) -> set[str]:
     """Area ids containing at least one device from the Matter integration.
 
     Used to preselect sensing rooms during setup: an area can only produce
     Thread neighbor diagnostics when a Matter device is assigned to it.
+    Iterates areas -> devices via the public registry helpers; the raw
+    ``device_registry.devices`` mapping is deprecated.
     """
     try:
-        devices = dr.async_get(hass).devices
+        devices = dr.async_get(hass)
+        areas = ar.async_get(hass)
     except Exception:  # noqa: BLE001 - preselection is best-effort
-        _LOGGER.debug("device registry unavailable for area preselection", exc_info=True)
+        _LOGGER.debug("registries unavailable for area preselection", exc_info=True)
         return set()
-    areas = set()
-    for device in devices.values():
-        if not device.area_id:
+    found = set()
+    for area in areas.async_list_areas():
+        try:
+            entries = dr.async_entries_for_area(devices, area.area_id)
+        except Exception:  # noqa: BLE001
             continue
-        if any(domain == "matter" for domain, _identifier in device.identifiers):
-            areas.add(device.area_id)
-    return areas
+        if any(_is_matter_device(device) for device in entries):
+            found.add(area.area_id)
+    return found
 
 
 async def async_assign_room_areas(hass: HomeAssistant, domain: str, platform: str,
