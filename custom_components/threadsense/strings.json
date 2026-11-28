@@ -20,6 +20,10 @@
       "missing_feed_url": "A diagnostics feed URL is required for the neighbor feed source.",
       "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://.",
       "matter_not_loaded": "The Matter source needs the Home Assistant Matter integration to be set up and loaded."
+    },
+    "abort": {
+      "already_configured": "ThreadSense is already set up.",
+      "invalid_discovery_info": "The discovered ThreadSense feed advertised an unusable address."
     }
   },
   "options": {

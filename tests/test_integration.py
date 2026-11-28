@@ -219,6 +219,72 @@ async def test_zeroconf_discovery_prefills_and_creates_feed_entry():
     assert created["data"]["diagnostics_url"] == "http://otbr.local:8080/feed.json"
 
 
+def test_discovered_feed_url_rejects_paths_that_change_the_host():
+    from custom_components.threadsense.config_flow import discovered_feed_url
+
+    # Userinfo, scheme-relative, backslash, query and whitespace tricks all
+    # fall back to the default path on the advertising host.
+    for evil in ("@192.168.1.1/admin", "//evil.example/x", "/x@evil", "\\\\evil/x",
+                 "/feed.json?x=1", "/a b", "feed.json", "/a//b"):
+        assert discovered_feed_url("otbr.local.", 8080, evil) == "http://otbr.local:8080/feed.json", evil
+
+
+def test_discovered_feed_url_accepts_safe_paths_bytes_and_ipv6():
+    from custom_components.threadsense.config_flow import discovered_feed_url
+
+    assert discovered_feed_url("otbr.local.", 8080, "/api/feed.json") == "http://otbr.local:8080/api/feed.json"
+    assert discovered_feed_url("otbr.local.", 8080, b"/feed.json") == "http://otbr.local:8080/feed.json"
+    assert discovered_feed_url("otbr.local.", 8080, None) == "http://otbr.local:8080/feed.json"
+    assert discovered_feed_url("fe80::1", 8080, "/feed.json") == "http://[fe80::1]:8080/feed.json"
+    assert discovered_feed_url("otbr.local.", "not-a-port", "/feed.json") is None
+    assert discovered_feed_url("192.168.1.20", 8080, "/feed.json") == "http://192.168.1.20:8080/feed.json"
+
+
+def test_discovered_feed_url_rejects_unsafe_hosts_and_ports():
+    from custom_components.threadsense.config_flow import discovered_feed_url
+
+    for host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "169.254.169.254",
+                 "::ffff:169.254.169.254", "::ffff:127.0.0.1",
+                 "224.0.0.251", "evil.example.com", ".local", ""):
+        assert discovered_feed_url(host, 8080, "/feed.json") is None, host
+    for port in (0, 70000, -1):
+        assert discovered_feed_url("otbr.local", port, "/feed.json") is None, port
+
+
+async def test_discovery_aborts_when_the_resolved_address_is_unsafe():
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(config_entries=SimpleNamespace(
+        async_entries=lambda domain: [],
+        async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+        flow=SimpleNamespace(async_progress_by_handler=lambda *a, **k: []),
+    ))
+    flow.handler, flow.flow_id, flow.context = "threadsense", "flow-test", {}
+    # A harmless-looking .local name whose advertised address is loopback.
+    discovery = SimpleNamespace(hostname="otbr.local.", ip_address=IPv4Address("127.0.0.1"),
+                                port=8080, properties={"path": "/feed.json"})
+    result = await flow.async_step_zeroconf(discovery)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "invalid_discovery_info"
+
+
+async def test_manual_setup_wins_over_a_pending_discovery():
+    aborted = []
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(config_entries=SimpleNamespace(
+        async_entries=lambda domain: [],
+        async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+        # A discovery flow with the same unique id is already in progress.
+        flow=SimpleNamespace(
+            async_progress_by_handler=lambda *a, **k: [
+                {"flow_id": "other", "context": {"unique_id": "threadsense_default"}}],
+            async_abort=aborted.append),
+    ))
+    flow.handler, flow.flow_id, flow.context = "threadsense", "flow-test", {}
+    # Previously this raised AbortFlow("already_in_progress").
+    created = await flow.async_step_user({"name": "ThreadSense", "source": "simulator"})
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+
+
 class _FakeStore:
     """In-memory stand-in for ``homeassistant.helpers.storage.Store``."""
 

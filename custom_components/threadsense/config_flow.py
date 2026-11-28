@@ -1,7 +1,11 @@
 """UI setup for ThreadSense."""
 from __future__ import annotations
 
+import ipaddress
+import re
+
 import voluptuous as vol
+from yarl import URL
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
@@ -18,6 +22,59 @@ SOURCES = ["simulator", "matter_thread_diagnostics", "thread_neighbor_feed",
            "thread_diagnostic_preview"]
 FEED_SOURCE = "thread_neighbor_feed"
 MATTER_SOURCE = "matter_thread_diagnostics"
+DEFAULT_FEED_PATH = "/feed.json"
+# An advertised path is only a path: no userinfo (@), scheme, host, query,
+# backslashes or whitespace, so it cannot redirect the URL to another host.
+_SAFE_FEED_PATH = re.compile(r"/[A-Za-z0-9._~%/-]*")
+
+
+def discovered_feed_url(host, port, raw_path) -> str | None:
+    """Feed URL for an mDNS-advertised exporter, or ``None`` if unusable.
+
+    Every part comes from the LAN advertisement, so it is untrusted: an
+    unsafe path falls back to the default, and the URL is built with yarl
+    rather than string formatting.
+    """
+    if isinstance(raw_path, bytes):
+        raw_path = raw_path.decode("utf-8", "replace")
+    path = raw_path if (isinstance(raw_path, str) and _SAFE_FEED_PATH.fullmatch(raw_path)
+                        and "//" not in raw_path) else DEFAULT_FEED_PATH
+    host = str(host or "").rstrip(".").strip("[]")
+    if not _acceptable_feed_host(host):
+        return None
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    try:
+        return str(URL.build(scheme="http", host=host, port=port, path=path))
+    except (TypeError, ValueError):
+        return None
+
+
+def _acceptable_feed_host(host: str) -> bool:
+    """mDNS hostname (``*.local``) or a LAN IP; never loopback/metadata/multicast.
+
+    IPv6 link-local (``fe80::``) stays allowed: it is normal for mDNS peers.
+    """
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host.lower().endswith(".local") and len(host) > len(".local")
+    return acceptable_feed_ip(ip)
+
+
+def acceptable_feed_ip(ip) -> bool:
+    """IP policy for discovered feeds; IPv4 embedded in IPv6 is judged as IPv4."""
+    if ip.version == 6 and ip.ipv4_mapped is not None:  # e.g. ::ffff:169.254.169.254
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        return False
+    if ip.version == 4 and ip.is_link_local:  # 169.254.0.0/16, incl. cloud metadata
+        return False
+    return True
 
 _LINK_ROOMS_HINT = (
     "Optional room-wise setup: one assignment per line. Left side may be a "
@@ -60,15 +117,25 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_zeroconf(self, discovery_info):
         """Pre-fill the neighbor-feed source from an advertised feed service."""
-        host = str(discovery_info.hostname or discovery_info.ip_address).rstrip(".")
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"  # IPv6 literal
-        path = "/feed.json"
+        # Only one ThreadSense entry is allowed; don't re-offer it.
+        await self.async_set_unique_id("threadsense_default")
+        self._abort_if_unique_id_configured()
+        # A *.local name is resolved again at fetch time, and the advertiser
+        # also controls that answer; at least the address HA resolved for the
+        # advertisement must pass the same policy.
+        try:
+            resolved = ipaddress.ip_address(str(discovery_info.ip_address))
+        except ValueError:
+            return self.async_abort(reason="invalid_discovery_info")
+        if not acceptable_feed_ip(resolved):
+            return self.async_abort(reason="invalid_discovery_info")
         props = discovery_info.properties or {}
-        raw_path = props.get("path") or props.get(b"path")
-        if raw_path:
-            path = str(raw_path)
-        self._discovered_feed = f"http://{host}:{discovery_info.port}{path}"
+        url = discovered_feed_url(discovery_info.hostname or discovery_info.ip_address,
+                                  discovery_info.port,
+                                  props.get("path") or props.get(b"path"))
+        if url is None:
+            return self.async_abort(reason="invalid_discovery_info")
+        self._discovered_feed = url
         return await self.async_step_user()
 
     async def async_step_user(self, user_input=None):
@@ -84,7 +151,9 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             elif source == MATTER_SOURCE and not self.hass.config_entries.async_loaded_entries("matter"):
                 errors["base"] = "matter_not_loaded"
             if not errors:
-                await self.async_set_unique_id("threadsense_default")
+                # A pending discovery card holds the same unique id; a user
+                # submission must win over it, not abort as "in progress".
+                await self.async_set_unique_id("threadsense_default", raise_on_progress=False)
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(title=user_input[CONF_NAME], data=user_input)
         schema = vol.Schema({

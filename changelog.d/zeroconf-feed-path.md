@@ -1,0 +1,1 @@
+- mDNS discovery now validates the advertised feed path and builds the URL safely, so a device on the LAN can no longer advertise a path (such as `@192.168.1.1/admin`) that silently points the prefilled feed URL at another host. Discovery is also no longer offered once ThreadSense is set up.
