@@ -1,2 +1,0 @@
-- Fixed link statistics silently mixing RSSI (dBm) and LQI (0-255) values when a neighbor row switches between reporting styles; the link now restarts its baseline honestly and flags the transition instead of fabricating deviations.
-- The options flow now rejects non-HTTP(S) diagnostics feed URLs (previously only checked during initial setup), and a malformed stored `room_areas` value can no longer break the options form.
