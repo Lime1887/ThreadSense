@@ -10,6 +10,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
+from .core.model import capture_status
 from .core.rooms import entity_rooms
 
 
@@ -21,11 +22,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for room in rooms:
         entities.append(ThreadSenseRoomScoreSensor(coordinator, entry, room, labels[room]))
         entities.append(ThreadSenseRoomStateSensor(coordinator, entry, room, labels[room]))
+        entities.append(ThreadSenseCalibrationSensor(coordinator, entry, room, labels[room]))
     async_add_entities(entities)
     hass.async_create_task(async_assign_room_areas(
         hass, "sensor", DOMAIN,
         [(f"{entry.entry_id}_{_entity_key(room, kind)}", room)
-         for room in rooms for kind in ("score", "state")]))
+         for room in rooms for kind in ("score", "state", "calibration")]))
 
 
 def _entity_key(room_id: str, kind: str) -> str:
@@ -121,6 +123,51 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
                 "basis": "unvalidated heuristic", "simulated": self._data.get("simulated", False),
                 "source_status": self._data.get("status"),
                 **_room_details(self.coordinator, self._data, self._room_id)}
+
+
+class ThreadSenseCalibrationSensor(ThreadSenseBase):
+    """Human-readable calibration status per room.
+
+    The state is a short status phrase; ``instruction`` tells the user in
+    one sentence what to do, ``detail`` carries live session progress and
+    ``last_capture_result`` reports the outcome of the last session. This
+    is the entity to put on a dashboard card during commissioning.
+    """
+
+    def __init__(self, coordinator, entry, room_id: str, label: str):
+        super().__init__(coordinator, entry, _entity_key(room_id, "calibration"),
+                         f"{label} calibration")
+        self._room_id = room_id
+
+    @property
+    def native_value(self):
+        model = (self.coordinator.room_model_states()
+                 if hasattr(self.coordinator, "room_model_states") else {}
+                 ).get(self._room_id, {})
+        return capture_status(model)["status"]
+
+    @property
+    def extra_state_attributes(self):
+        model = (self.coordinator.room_model_states()
+                 if hasattr(self.coordinator, "room_model_states") else {}
+                 ).get(self._room_id, {})
+        status = capture_status(model)
+        return {"room": self._room_id,
+                "instruction": status["instruction"],
+                "detail": status["detail"],
+                "last_capture_result": status["last_capture_result"],
+                "model_state": model.get("state", "learning"),
+                "capture_kind": model.get("capture_kind"),
+                "capture_elapsed_seconds": model.get("capture_elapsed_seconds"),
+                "capture_min_seconds": model.get("capture_min_seconds"),
+                "capture_links_covered": model.get("capture_links_covered"),
+                "capture_links_total": model.get("capture_links_total"),
+                "capture_samples": model.get("capture_samples"),
+                "baseline_samples": model.get("baseline_samples", 0),
+                "occupied_samples": model.get("occupied_samples", 0),
+                "next_step": model.get("next_step"),
+                "last_reason": model.get("last_reason"),
+                "simulated": self._data.get("simulated", False)}
 
 
 class ThreadSenseRoomStateSensor(ThreadSenseBase):

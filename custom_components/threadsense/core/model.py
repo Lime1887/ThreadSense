@@ -282,3 +282,85 @@ class RoomPresenceModel:
             maxlen=model.baseline_window)
         model.last_reason = str(data.get("last_reason", "restored"))
         return model
+
+
+def capture_status(model_state: dict) -> dict:
+    """Human-readable calibration status for one room.
+
+    ``model_state`` is the per-room dict from ``room_model_states()``. The
+    returned ``status`` is a short state string, ``instruction`` tells the
+    user in one sentence what to do right now, ``detail`` carries live
+    progress, and ``last_capture_result`` reports the outcome of the most
+    recent session (finished / partial / aborted / started).
+    """
+    state = model_state.get("state", "learning")
+    kind = model_state.get("capture_kind") or "empty"
+    reason = str(model_state.get("last_reason") or "")
+
+    if "partial_coverage" in reason:
+        last_result = "capture_finished_partial_coverage"
+    elif reason.endswith("capture_complete"):
+        last_result = "capture_finished"
+    elif reason == "capture_aborted":
+        last_result = "capture_aborted"
+    elif reason.endswith("capture_requested"):
+        last_result = "capture_started"
+    elif reason == "reset":
+        last_result = "model_reset"
+    else:
+        last_result = None
+
+    base = {"last_capture_result": last_result}
+
+    if state == "capturing":
+        elapsed = model_state.get("capture_elapsed_seconds") or 0.0
+        minimum = model_state.get("capture_min_seconds") or 0.0
+        covered = model_state.get("capture_links_covered")
+        total = model_state.get("capture_links_total")
+        samples = model_state.get("capture_samples")
+        if kind == "occupied":
+            status = "Capturing occupied baseline"
+            instruction = ("Keep someone in the room and move between "
+                           "different spots. Do not leave until the capture "
+                           "completes on its own.")
+        else:
+            status = "Capturing empty baseline"
+            instruction = ("Keep the room completely empty — nobody may "
+                           "enter until the capture completes on its own.")
+        parts = [f"{int(elapsed // 60)}:{int(elapsed % 60):02d} elapsed"]
+        if covered is not None and total:
+            parts.append(f"links heard {covered}/{total}")
+        if samples is not None:
+            parts.append(f"samples {samples}")
+        parts.append(f"min. {int(minimum // 60)} min")
+        return {**base, "status": status, "instruction": instruction,
+                "detail": " · ".join(parts)}
+
+    if state == "ready":
+        baseline = model_state.get("baseline_samples", 0)
+        occupied = model_state.get("occupied_samples", 0)
+        detail = f"baseline {baseline} samples"
+        if model_state.get("occupied_reference"):
+            detail += f" · occupied reference {occupied} samples"
+        return {**base, "status": "Calibrated", "instruction": "",
+                "detail": detail}
+
+    if state == "stale":
+        return {**base, "status": "Stale — insufficient fresh data",
+                "instruction": ("Check that the room's Thread devices are "
+                                "reachable; sensing resumes automatically "
+                                "when fresh diagnostics return."),
+                "detail": ""}
+
+    # learning / anything else
+    if model_state.get("next_step") == "empty_capture_required":
+        return {**base, "status": "Calibration incomplete",
+                "instruction": ("Press “Capture empty baseline” and keep the "
+                                "room empty for the whole session."),
+                "detail": "occupied reference exists, empty baseline missing"}
+    return {**base, "status": "Needs calibration",
+            "instruction": ("Press “Capture empty baseline” with the room "
+                            "empty, then “Capture occupied baseline” with "
+                            "someone moving inside it. Each session takes "
+                            "at least 10 minutes."),
+            "detail": ""}

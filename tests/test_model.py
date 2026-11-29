@@ -281,3 +281,47 @@ def test_last_eval_exposes_score_inputs_for_transparency():
     # An ineligible update clears the eval instead of showing stale numbers.
     m.update(None, eligible=False)
     assert m.last_eval is None
+
+
+def test_capture_status_reports_instruction_and_progress():
+    from custom_components.threadsense.core.model import capture_status
+
+    capturing = capture_status({
+        "state": "capturing", "capture_kind": "empty",
+        "capture_elapsed_seconds": 754.0, "capture_min_seconds": 600.0,
+        "capture_links_covered": 5, "capture_links_total": 8,
+        "capture_samples": 140, "last_reason": "empty_capture_requested"})
+    assert capturing["status"] == "Capturing empty baseline"
+    assert "empty" in capturing["instruction"]
+    assert "12:34" in capturing["detail"]
+    assert "links heard 5/8" in capturing["detail"]
+    assert capturing["last_capture_result"] == "capture_started"
+
+    occupied = capture_status({"state": "capturing", "capture_kind": "occupied",
+                               "last_reason": "occupied_capture_requested"})
+    assert "move" in occupied["instruction"]
+
+    done = capture_status({"state": "ready", "baseline_samples": 140,
+                           "occupied_samples": 0, "occupied_reference": False,
+                           "last_reason": "empty_capture_complete"})
+    assert done["status"] == "Calibrated"
+    assert done["last_capture_result"] == "capture_finished"
+
+    partial = capture_status({"state": "ready",
+                              "last_reason": "empty_capture_complete_partial_coverage"})
+    assert partial["last_capture_result"] == "capture_finished_partial_coverage"
+
+    aborted = capture_status({"state": "ready", "last_reason": "capture_aborted"})
+    assert aborted["last_capture_result"] == "capture_aborted"
+
+    incomplete = capture_status({"state": "learning",
+                                 "next_step": "empty_capture_required"})
+    assert incomplete["status"] == "Calibration incomplete"
+    assert "empty" in incomplete["instruction"]
+
+    needs = capture_status({"state": "learning"})
+    assert needs["status"] == "Needs calibration"
+    assert "10 minutes" in needs["instruction"]
+
+    stale = capture_status({"state": "stale"})
+    assert stale["status"].startswith("Stale")

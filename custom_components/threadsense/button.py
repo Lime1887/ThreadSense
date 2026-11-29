@@ -9,7 +9,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import room_label
 from .const import DOMAIN
-from .core.model import MODEL_VERSION
+from .core.model import MODEL_VERSION, capture_status
 from .core.rooms import entity_rooms
 
 _KINDS = {
@@ -62,8 +62,12 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
         states = self.coordinator.room_model_states() if hasattr(
             self.coordinator, "room_model_states") else {}
         room_state = states.get(self._room_id, {})
+        status = capture_status(room_state)
         return {"room": self._room_id,
                 "calibration": self._kind,
+                "capture_status": status["status"],
+                "instruction": status["instruction"],
+                "last_capture_result": status["last_capture_result"],
                 "model_state": model.state if model else "learning",
                 "model_version": MODEL_VERSION,
                 # What this room still needs before it can score, so the

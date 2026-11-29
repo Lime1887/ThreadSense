@@ -153,6 +153,8 @@ Every room behaves like its own configurable presence sensor:
 - Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
 - Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v3`).
+- The **`<area> calibration`** sensor is the commissioning display: its state is a plain-language status and its attributes carry `instruction` (what to do right now), `detail` (live session progress) and `last_capture_result` (finished / partial coverage / aborted / reset).
+  Put it on a dashboard card next to the capture buttons — it explains every step and reports the outcome.
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.
 - Baseline drift tracking is deliberately conservative: only values within a narrow band around the baseline median (|z| ≤ 0.5) may update a ready baseline, so occupied periods cannot become the baseline.
