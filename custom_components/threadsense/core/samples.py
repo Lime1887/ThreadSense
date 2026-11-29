@@ -60,3 +60,6 @@ class RoomState:
     data_quality: float
     updated_at: datetime | None
     evidence: tuple[str, ...] = ()
+    # Strongest contributing links as (link_id, weight) pairs, so a score
+    # can be traced back to concrete observer->neighbor measurements.
+    top_links: tuple = ()

@@ -147,5 +147,11 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState],
     label = "occupied" if probability >= threshold else "clear"
     confidence = "low" if len(usable) < 2 or quality < 0.6 else "heuristic"
     latest = max((s.updated_at for s in usable if s.updated_at), default=None)
+    # Traceability: which links actually pushed the score, strongest first.
+    ranked = sorted(zip((s.link_id for s in usable), evidence),
+                    key=lambda item: item[1], reverse=True)
+    top_links = tuple((link_id, round(weight, 4)) for link_id, weight in ranked[:5]
+                      if weight > 0)
     return RoomState(room_id, round(probability, 4), label, confidence, len(usable),
-                     round(quality, 4), latest, ("shadow_occupancy_heuristic",))
+                     round(quality, 4), latest, ("shadow_occupancy_heuristic",),
+                     top_links)

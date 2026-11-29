@@ -115,3 +115,20 @@ def test_occupied_threshold_changes_label():
     assert strict.probability == loose.probability
     assert strict.label == "clear"
     assert loose.label == "occupied"
+
+
+def test_infer_shadow_occupancy_reports_top_contributing_links():
+    # Traceability: the room state names the links that drove the score.
+    states = [
+        LinkState("matter-1:a", 5, -60.0, 1.0, -60.0, 0.0, 1.0, 0.0,
+                  datetime(2025, 1, 1, tzinfo=timezone.utc), ()),
+        LinkState("matter-1:b", 5, -60.0, 1.0, -55.0, 2.0, 1.0, 0.8,
+                  datetime(2025, 1, 1, tzinfo=timezone.utc), ()),
+        LinkState("matter-1:c", 5, -60.0, 1.0, -60.0, 0.0, 1.0, 0.1,
+                  datetime(2025, 1, 1, tzinfo=timezone.utc), ()),
+    ]
+    state = infer_shadow_occupancy("room", states)
+    assert state.probability is not None
+    assert state.top_links
+    assert state.top_links[0][0] == "matter-1:b"
+    assert state.top_links[0][1] >= state.top_links[-1][1]

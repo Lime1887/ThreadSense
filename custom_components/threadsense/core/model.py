@@ -74,6 +74,9 @@ class RoomPresenceModel:
     _occupied: deque = field(default_factory=deque, repr=False)
     _capture_remaining: int = 0
     _ineligible_streak: int = 0
+    # Diagnostics of the most recent successful score evaluation; transient,
+    # deliberately not persisted. ``None`` while no score was produced.
+    last_eval: dict | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         for attr in ("_baseline", "_occupied"):
@@ -111,6 +114,7 @@ class RoomPresenceModel:
 
     def update(self, value: float | None, *, eligible: bool) -> dict:
         """Fold one room score sample in and return the model output."""
+        self.last_eval = None
         if value is None or not eligible:
             self._ineligible_streak += 1
             if self.state == "ready" and self._ineligible_streak >= self.stale_after:
@@ -169,6 +173,7 @@ class RoomPresenceModel:
             return self._result(None, "unknown", "unavailable", self._public_state(),
                                 ("baseline_empty",))
         evidence = ["room_presence_model", MODEL_VERSION]
+        occupied_median = None
         if len(self._occupied) >= self.min_baseline:
             med_o, mad_o = _robust_stats(self._occupied)
             d_empty = _dist(value, med_e, mad_e)
@@ -176,12 +181,23 @@ class RoomPresenceModel:
             # Closer to the occupied reference than to the empty baseline
             # pushes the score up; equal distance sits at ~0.5.
             z = (d_empty - d_occ) * 0.75
+            occupied_median = med_o
             evidence.append("occupied_reference")
         else:
             z = (value - med_e) / max(1.4826 * (mad_e or 0.0), _EPS) - 1.0
         probability = 1.0 / (1.0 + math.exp(-z))
         probability = round(min(0.99, max(0.01, probability)), 4)
         label = "occupied" if probability >= self.threshold else "clear"
+        # Expose the evaluation so users can see *why* a score is what it is:
+        # where the value sits vs. baseline median/spread in robust-SD units.
+        self.last_eval = {
+            "value": round(value, 4),
+            "baseline_median": round(med_e, 4),
+            "baseline_spread": round(mad_e or 0.0, 4),
+            "occupied_median": (round(occupied_median, 4)
+                                if occupied_median is not None else None),
+            "score_logit": round(z, 3),
+        }
         return self._result(probability, label, "model_v2_heuristic", "ready", tuple(evidence))
 
     def _public_state(self) -> str:

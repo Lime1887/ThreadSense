@@ -45,6 +45,10 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "min_baseline": model.get("min_baseline"),
         "capture_remaining": model.get("capture_remaining"),
         "next_step": model.get("next_step"),
+        "eval": model.get("eval"),
+        "top_links": ([{"link": link, "weight": weight}
+                       for link, weight in room.top_links]
+                      if room else []),
         "links": links.get("links", 0),
         "stale_links": links.get("stale_links", model.get("stale_links", 0)),
         "median_seconds_since_change": links.get("median_seconds_since_change"),

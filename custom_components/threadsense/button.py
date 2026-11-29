@@ -56,9 +56,19 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
     def extra_state_attributes(self):
         model = self.coordinator.room_models.get(self._room_id)
         data = self.coordinator.data or {}
+        states = self.coordinator.room_model_states() if hasattr(
+            self.coordinator, "room_model_states") else {}
+        room_state = states.get(self._room_id, {})
         return {"room": self._room_id,
                 "calibration": self._kind,
                 "model_state": model.state if model else "learning",
                 "model_version": MODEL_VERSION,
+                # What this room still needs before it can score, so the
+                # correct capture button is obvious at the point of use.
+                "next_step": room_state.get("next_step"),
+                "baseline_samples": room_state.get("baseline_samples", 0),
+                "occupied_samples": room_state.get("occupied_samples", 0),
+                "capture_remaining": room_state.get("capture_remaining"),
+                "stale_links": room_state.get("stale_links", 0),
                 "basis": "unvalidated heuristic",
                 "simulated": data.get("simulated", False)}

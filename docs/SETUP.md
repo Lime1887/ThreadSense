@@ -47,7 +47,7 @@ No URL, bridge or extra hardware is needed.
   `RouteTable` (0x0008) adds per-destination `PathCost` and directional LQI where the node supports it, and the cluster's scalar attributes (`Channel`, `RoutingRole`, `NetworkName`, `PanId`, `ExtendedPanId`, `MeshLocalPrefix`, `OverrunCount`) describe the network itself.
 - Home Assistant's Matter integration keeps every node's attributes cached from the Matter Server subscription.
   ThreadSense reads that cache on each scan.
-  The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues a few bounded on-demand attribute reads per scan (round-robin, at most once per minute per node, ~4 nodes per poll covering neighbor and route tables) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
+  The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues bounded on-demand attribute reads per scan (round-robin, roughly every 30 s per node, ~6 nodes per poll, all paths batched into one read command per node covering neighbor and route tables plus activity counters) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
 - Every row present in a successfully read table is a measurement, including unchanged values — a quiet empty room legitimately reports the same numbers for hours.
   Value changes are tracked separately and shown in diagnostics as `seconds_since_change`, while `seconds_since_seen`/`last_poll_age_seconds` show whether the source is still being polled.
   Offline nodes are ignored; nodes without an HA area map their links to `unassigned` without blocking the rest.

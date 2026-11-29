@@ -80,8 +80,8 @@ LINK_MISS_LIMIT = 2
 # Diagnostics cluster — without explicit reads the neighbor tables are a
 # static snapshot that ages out. ``refresh_attribute`` pulls fresh values on
 # demand; these bounds keep the extra Thread traffic small.
-MATTER_NODE_REFRESH_MIN_INTERVAL = 60.0
-MATTER_REFRESH_PER_POLL = 4
+MATTER_NODE_REFRESH_MIN_INTERVAL = 30.0
+MATTER_REFRESH_PER_POLL = 6
 MATTER_REFRESH_TIMEOUT = 8.0
 # node_diagnostics() resolves interface type/MAC/IPs per node; identity is
 # static, so each node is queried once (failures retried after a delay).
@@ -316,6 +316,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                     if (m.occupied_reference_ready
                                         and len(m._baseline) < m.min_baseline)
                                     else None),
+                      # Last score evaluation, so a pinned score can be
+                      # explained: value vs. baseline in robust-SD units.
+                      "eval": m.last_eval,
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
                 for rid, m in self.room_models.items()}
 
@@ -436,6 +439,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 data_quality=quality,
                 updated_at=raw.updated_at if raw else None,
                 evidence=tuple(out["evidence"]) + (("model_state:" + out["model_state"]),),
+                top_links=raw.top_links if raw else (),
             )
         return result
 
@@ -948,12 +952,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
         Returns per-poll counters for diagnostics. Nodes are refreshed
         round-robin, at most once per ``MATTER_NODE_REFRESH_MIN_INTERVAL`` and
-        at most ``MATTER_REFRESH_PER_POLL`` nodes per poll (each contributing
-        one read per table attribute), so Thread traffic stays bounded
-        regardless of network size or scan interval. Each attribute read is
-        isolated: a single failing node or table never aborts the cycle, and
-        the node's cache entry is still marked attempted so a dead node is
-        not hammered every poll.
+        at most ``MATTER_REFRESH_PER_POLL`` nodes per poll. All refresh paths
+        are read in a single ``refresh_attribute`` command per node (the
+        client accepts a path list), so Thread traffic stays bounded
+        regardless of network size or scan interval. Each node read is
+        isolated: a single failing node never aborts the cycle, and the
+        node's cache entry is still marked attempted so a dead node is not
+        hammered every poll.
         """
         stats = {"table_refreshes": 0, "table_refresh_failures": 0, "nodes_refreshed": 0}
         refresh = getattr(client, "refresh_attribute", None)
@@ -977,15 +982,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         due.sort()
         for _, node_id in due[:MATTER_REFRESH_PER_POLL]:
             stats["nodes_refreshed"] += 1
-            for path in REFRESH_PATHS:
-                stats["table_refreshes"] += 1
-                try:
-                    await asyncio.wait_for(
-                        refresh(node_id, path), MATTER_REFRESH_TIMEOUT)
-                except Exception:  # noqa: BLE001 - one read must not stall the rest
-                    stats["table_refresh_failures"] += 1
-                    _LOGGER.debug("diagnostics refresh failed for node %s path %s",
-                                  node_id, path, exc_info=True)
+            stats["table_refreshes"] += len(REFRESH_PATHS)
+            try:
+                # One command covers every refresh path; the client's
+                # read_attribute accepts a list of attribute paths.
+                await asyncio.wait_for(
+                    refresh(node_id, list(REFRESH_PATHS)), MATTER_REFRESH_TIMEOUT)
+            except Exception:  # noqa: BLE001 - one read must not stall the rest
+                stats["table_refresh_failures"] += len(REFRESH_PATHS)
+                _LOGGER.debug("diagnostics refresh failed for node %s", node_id,
+                              exc_info=True)
             # Mark attempted either way so a dead node is not hammered every poll.
             self._matter_refresh_at[node_id] = now
         return stats
@@ -1007,6 +1013,22 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         extra = {f"matter-{snap.node_id}": snap.extra_diagnostics
                  for snap in snapshots if snap.extra_diagnostics}
         return extra or {}
+
+    @staticmethod
+    def _room_states_summary(data) -> dict:
+        """Current room outputs for the diagnostics export."""
+        summary = {}
+        for room_id, room in (data.get("rooms") or {}).items():
+            summary[room_id] = {
+                "probability": room.probability,
+                "label": room.label,
+                "confidence": room.confidence,
+                "link_count": room.link_count,
+                "data_quality": room.data_quality,
+                "top_links": [{"link": link, "weight": weight}
+                              for link, weight in getattr(room, "top_links", ())],
+            }
+        return summary
 
     @staticmethod
     def _matter_node_activity(snapshots) -> dict:
@@ -1189,6 +1211,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "signal_values_included": True,
             "context": data.get("context") or self._room_context(),
             "room_links": data.get("room_links") or self._room_link_stats(),
+            # Current per-room output: score, label and the links that drove
+            # it — the traceability layer between raw diagnostics and the
+            # user-visible occupancy state.
+            "room_states": self._room_states_summary(data),
             "feed_configured": bool(self._diagnostics_url()),
             "room_models": self.room_model_states(),
             "model_version": MODEL_VERSION,

@@ -198,3 +198,25 @@ def test_occupied_capture_without_empty_baseline_stays_unknown():
     for _ in range(3):
         m.update(0.05, eligible=True)
     assert m.state == "ready"
+
+
+def test_last_eval_exposes_score_inputs_for_transparency():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.request_capture("empty")
+    for _ in range(3):
+        m.update(0.1, eligible=True)
+    assert m.state == "ready"
+
+    out = m.update(0.1, eligible=True)
+    assert out["label"] == "clear"
+    ev = m.last_eval
+    assert ev is not None
+    assert ev["value"] == 0.1
+    assert ev["baseline_median"] == 0.1
+    # Value at the baseline median -> logit -1 -> probability ~0.269.
+    assert ev["score_logit"] == -1.0
+    assert 0.26 < out["probability"] < 0.28
+
+    # An ineligible update clears the eval instead of showing stale numbers.
+    m.update(None, eligible=False)
+    assert m.last_eval is None

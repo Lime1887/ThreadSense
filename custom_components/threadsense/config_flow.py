@@ -113,8 +113,9 @@ _FEED_URL_HINT = (
 _SCAN_INTERVAL_HINT = (
     "How often ThreadSense polls the diagnostics source (2-3600 s). Shorter "
     "intervals react faster but increase Matter/feed traffic; the Matter "
-    "source additionally refreshes each node's tables at most once per "
-    "minute, so values themselves update slower than this interval."
+    "source additionally refreshes each node's tables roughly every 30 s "
+    "(batched into one read per node), so values update slower than this "
+    "interval but faster than before."
 )
 
 _OCCUPIED_THRESHOLD_HINT = (

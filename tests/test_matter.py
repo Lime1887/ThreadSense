@@ -297,34 +297,34 @@ async def test_matter_table_refresh_pulls_fresh_values_on_demand(tmp_path):
     updates = iter([_row(last=-63, link_fc=200), _row(last=-64, link_fc=300)])
 
     async def refresh(node_id, path):
-        calls.append((node_id, path))
+        # One command carries every refresh path; the client accepts a list.
+        calls.append((node_id, tuple(path) if isinstance(path, list) else path))
         # The real client mutates the cached node in place; emulate that so
         # nodes fetched earlier in the same poll see the fresh table. Only
         # the neighbor table carries link measurements.
-        if path == NEIGHBOR_TABLE_PATH:
+        if NEIGHBOR_TABLE_PATH in (path if isinstance(path, list) else [path]):
             client.tables[node_id][0].update(next(updates))
 
     client.refresh_attribute = refresh
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
 
     first = await coordinator._async_update_data()
-    # Neighbor/route tables plus the two activity counters are refreshed
-    # per node per interval.
-    assert calls == [(5, path) for path in REFRESH_PATHS]
+    # All refresh paths are read in a single command per node per interval.
+    assert calls == [(5, tuple(REFRESH_PATHS))]
     assert first["table_refreshes"] == len(REFRESH_PATHS)
     assert first["nodes_refreshed"] == 1
 
     # Within the per-node interval the node is not refreshed again; the
     # unchanged table still counts as a measurement, not a stale link.
     second = await coordinator._async_update_data()
-    assert calls == [(5, path) for path in REFRESH_PATHS]
+    assert calls == [(5, tuple(REFRESH_PATHS))]
     assert second["status"] == "measured"
     assert second["diagnostic"].startswith("0 changed")
 
     # Once due again, the refresh delivers a new measurement.
     coordinator._matter_refresh_at.clear()
     third = await coordinator._async_update_data()
-    assert len(calls) == 2 * len(REFRESH_PATHS)
+    assert len(calls) == 2
     assert "1 changed" in third["diagnostic"]
 
 
@@ -693,13 +693,15 @@ async def test_refresh_results_in_cluster_objects_drive_samples(tmp_path):
 
     async def refresh(node_id, path):
         # Emulate the real client: the read result lands in the structured
-        # cluster object, not in node_data.attributes.
-        if path == NEIGHBOR_TABLE_PATH:
+        # cluster object, not in node_data.attributes. One command carries
+        # all refresh paths.
+        paths = path if isinstance(path, list) else [path]
+        if NEIGHBOR_TABLE_PATH in paths:
             struct.lastRssi = next(neighbor_updates)
             struct.linkFrameCounter += 150
-        elif path == cluster_attribute_path(0x0016):
+        if cluster_attribute_path(0x0016) in paths:
             cluster.txTotalCount = next(tx_updates)
-        elif path == cluster_attribute_path(0x0027):
+        if cluster_attribute_path(0x0027) in paths:
             cluster.rxTotalCount += 60
 
     client.refresh_attribute = refresh
