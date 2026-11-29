@@ -310,6 +310,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       "min_baseline": m.min_baseline,
                       "capture_remaining": m._capture_remaining,
                       "stale_links": stale_by_room.get(rid, 0),
+                      # An occupied reference without an empty baseline can
+                      # never score; tell the user which capture comes next.
+                      "next_step": ("empty_capture_required"
+                                    if (m.occupied_reference_ready
+                                        and len(m._baseline) < m.min_baseline)
+                                    else None),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
                 for rid, m in self.room_models.items()}
 
@@ -340,7 +346,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 entry["intra_room_links"] += 1
             elif scope == "inter_room":
                 entry["inter_room_links"] += 1
-            elif scope in ("unknown_target", "unassigned_target"):
+            elif scope in ("unknown_target", "unassigned_target", "unassigned_link"):
                 entry["unresolved_links"] += 1
             fresh = freshness.get(link_id) or {}
             age = fresh.get("seconds_since_change")
@@ -373,17 +379,20 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             mapping[observer["observer"]] = room
         return mapping
 
-    def _effective_link_rooms(self, nodes=None) -> dict[str, str]:
+    def _effective_link_rooms(self, nodes=None, observer_rooms=None) -> dict[str, str]:
         """Resolve every observed link to a room.
 
         An explicit ``link_rooms``/per-room mapping wins; the Matter source
         then falls back to the HA area of the observer's device; anything
         left lands in the fallback room (``unassigned`` for Matter).
-        ``nodes`` lets the Matter poll reuse the node list it already fetched.
+        ``nodes`` lets the Matter poll reuse the node list it already fetched;
+        ``observer_rooms`` lets a caller share one observer lookup across
+        room resolution and link-target annotation within a single poll.
         """
         rooms: dict[str, str] = {}
         fallback = self._fallback_room()
-        observer_rooms = (self._observer_room_map(nodes) if self._is_matter() else {})
+        if observer_rooms is None:
+            observer_rooms = (self._observer_room_map(nodes) if self._is_matter() else {})
         for link_id in self.links:
             room = resolve_link_room(link_id, self.link_rooms)
             if room is None:
@@ -792,7 +801,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # while node_data.attributes only changes via server subscriptions.
         cluster = self._cluster_object(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
         table = getattr(cluster, "neighborTable", None) if cluster is not None else None
-        if table is not None:
+        if isinstance(table, (list, tuple)):
             return list(table)
         return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
                                        NEIGHBOR_TABLE_ATTRIBUTE)
@@ -801,7 +810,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """The node's RouteTable attribute value (cluster 0x0035, attr 0x0008)."""
         cluster = self._cluster_object(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
         table = getattr(cluster, "routeTable", None) if cluster is not None else None
-        if table is not None:
+        if isinstance(table, (list, tuple)):
             return list(table)
         return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
                                        ROUTE_TABLE_ATTRIBUTE)
@@ -899,7 +908,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             except Exception:  # noqa: BLE001 - identity lookup must not stall polling
                 self._node_identity_failed[node.node_id] = now
 
-    def _annotate_link_targets(self, nodes, link_rooms, link_ext) -> None:
+    def _annotate_link_targets(self, link_rooms, link_ext, observer_rooms) -> None:
         """Resolve each link's ExtAddress to a Matter node and its room.
 
         Best-effort: neighbor ExtAddresses may be random and not match any
@@ -909,13 +918,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for node_id, identity in self._node_identity.items():
             for candidate in identity.get("ext_candidates") or []:
                 ext_to_node.setdefault(candidate, node_id)
-        observer_rooms = self._observer_room_map(nodes)
         for link, room in link_rooms.items():
             entry = self._link_signals.setdefault(link, {})
             target_node = ext_to_node.get(_ext_key(link_ext.get(link)))
             target_room = (observer_rooms.get(observer_id(target_node))
                            if target_node is not None else None)
-            if target_node is None:
+            if room == UNASSIGNED_ROOM:
+                # The observer's own room is unknown, so intra/inter-room
+                # classification is meaningless regardless of the target.
+                scope = "unassigned_link"
+            elif target_node is None:
                 scope = "unknown_target"
             elif target_room is None:
                 scope = "unassigned_target"
@@ -1071,10 +1083,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "Thread neighbor tables have no measured rows",
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
-        link_rooms = self._effective_link_rooms(nodes)
+        observer_rooms = self._observer_room_map(nodes)
+        link_rooms = self._effective_link_rooms(nodes, observer_rooms)
         self._last_link_rooms = dict(link_rooms)
-        self._annotate_link_targets(nodes, link_rooms,
-                                    self.matter_reader.link_ext_addresses)
+        self._annotate_link_targets(link_rooms,
+                                    self.matter_reader.link_ext_addresses,
+                                    observer_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms)
         rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:

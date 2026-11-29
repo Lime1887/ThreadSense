@@ -725,3 +725,46 @@ async def test_refresh_results_in_cluster_objects_drive_samples(tmp_path):
     assert "1 changed" in data["diagnostic"]
     assert diag["link_signals"][link]["last_rssi_dbm"] == -58
     assert data["node_activity"]["matter-5"]["tx_total_count"] == 180
+
+
+async def test_unassigned_link_room_is_not_misclassified_as_inter_room(tmp_path):
+    # A link whose observer has no room lands in "unassigned"; even when the
+    # target resolves to a real room, intra/inter classification is
+    # meaningless and must stay explicitly unresolved.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+
+    async def node_diagnostics(node_id):
+        macs = {5: "0000000000000002", 9: "1122334455667788"}
+        return SimpleNamespace(network_type=None, mac_address=macs[node_id],
+                               ip_adresses=[])
+
+    client.node_diagnostics = node_diagnostics
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                      link_rooms="", room_areas=["kitchen"])
+    coordinator._matter_observers = lambda *a, **k: [
+        _observer("matter-5", None), _observer("matter-9", "kitchen")]
+
+    await coordinator._async_update_data()
+
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    scopes = {s.get("link_scope") for s in diag["link_signals"].values()}
+    assert "unassigned_link" in scopes
+    assert "inter_room" not in scopes
+
+
+async def test_room_model_states_hint_empty_capture_after_occupied_reference(tmp_path):
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)),
+                                      _FakeMatterClient())
+    model = coordinator._model_for("kitchen")
+    model.request_capture("occupied")
+    for _ in range(model.min_baseline):
+        model._occupied.append(0.8)
+    model._capture_remaining = 0
+
+    state = coordinator.room_model_states()["kitchen"]
+    assert state["occupied_reference"] is True
+    assert state["next_step"] == "empty_capture_required"
+
+    model._baseline.extend([0.1] * model.min_baseline)
+    assert coordinator.room_model_states()["kitchen"]["next_step"] is None
