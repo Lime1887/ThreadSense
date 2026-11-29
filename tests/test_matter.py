@@ -937,3 +937,18 @@ async def test_capture_session_times_out_when_links_never_deliver_samples(tmp_pa
     assert model.state != "capturing"
     assert model.last_reason == "capture_timeout_insufficient_samples"
     assert "kitchen" not in coordinator._capture_sessions
+
+
+async def test_poll_cycle_guard_returns_unavailable_instead_of_raising(tmp_path):
+    # A bug anywhere in the update path must degrade to an honest
+    # "unavailable" payload — never take every entity down with it.
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)),
+                                      _FakeMatterClient())
+
+    async def _boom():
+        raise RuntimeError("synthetic failure")
+
+    coordinator._update_matter = _boom
+    data = await coordinator._async_update_data()
+    assert data["status"] == "source_unavailable"
+    assert "Internal update error" in data["diagnostic"]

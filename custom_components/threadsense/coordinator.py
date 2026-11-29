@@ -553,8 +553,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             from homeassistant.components import persistent_notification
             label = room_label(self.hass, room_id) if room_id != UNASSIGNED_ROOM else room_id
             persistent_notification.async_create(
-                self.hass, f"ThreadSense calibration ({label}): {outcome}",
-                f"The {detail} for {label}.",
+                self.hass, f"The {detail} for {label}.",
+                title=f"ThreadSense calibration ({label}): {outcome}",
                 notification_id=f"threadsense_capture_{room_id}")
         except Exception:  # noqa: BLE001 - notification must never break polling
             _LOGGER.debug("capture notification failed for %s", room_id,
@@ -564,22 +564,29 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """Pass each room's aggregate score through its presence model."""
         result: dict[str, RoomState] = {}
         for room_id, raw in raw_rooms.items():
-            model = self._model_for(room_id)
-            value = raw.probability if raw else None
-            quality = raw.data_quality if raw else 0.0
-            sample_eligible = eligible and value is not None and quality >= model.quality_gate
-            # ``unassigned`` aggregates links that may belong to different
-            # rooms, so its "empty" baseline would be meaningless; it stays
-            # unknown until real per-room evidence exists.
-            if (self._auto_baseline() and room_id != UNASSIGNED_ROOM
-                    and model.state == "learning" and sample_eligible):
-                model.request_capture()
-                self._capture_sessions[room_id] = self._start_capture_session(
-                    room_id, "empty")
-                self._models_dirty = True
-            out = model.update(value, eligible=sample_eligible)
-            if model.state == "capturing":
-                self._maybe_complete_capture(room_id, model)
+            try:
+                model = self._model_for(room_id)
+                value = raw.probability if raw else None
+                quality = raw.data_quality if raw else 0.0
+                sample_eligible = (eligible and value is not None
+                                   and quality >= model.quality_gate)
+                # ``unassigned`` aggregates links that may belong to different
+                # rooms, so its "empty" baseline would be meaningless; it stays
+                # unknown until real per-room evidence exists.
+                if (self._auto_baseline() and room_id != UNASSIGNED_ROOM
+                        and model.state == "learning" and sample_eligible):
+                    model.request_capture()
+                    self._capture_sessions[room_id] = self._start_capture_session(
+                        room_id, "empty")
+                    self._models_dirty = True
+                out = model.update(value, eligible=sample_eligible)
+                if model.state == "capturing":
+                    self._maybe_complete_capture(room_id, model)
+            except Exception:  # noqa: BLE001 - one bad room must not sink the poll
+                _LOGGER.exception("room model update failed for %s", room_id)
+                out = {"probability": None, "label": "unknown",
+                       "confidence": "unavailable", "model_state": "error",
+                       "model_version": MODEL_VERSION, "evidence": ()}
             result[room_id] = RoomState(
                 room_id=room_id,
                 probability=out["probability"],
@@ -745,6 +752,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 **extra}
 
     async def _async_update_data(self):
+        """One poll cycle, guarded so a bug can never silence every entity.
+
+        DataUpdateCoordinator marks *all* entities unavailable when the
+        update raises; returning an honest ``unavailable`` payload instead
+        keeps sensors alive and shows the actual error.
+        """
+        try:
+            return await self._async_update_data_inner()
+        except Exception as err:  # noqa: BLE001 - last-resort guard
+            _LOGGER.exception("poll cycle failed")
+            return self._unavailable(
+                f"Internal update error ({type(err).__name__}: {err})",
+                source=entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE))
+
+    async def _async_update_data_inner(self):
         poll_started = time.monotonic()
         await self._ensure_models_loaded()
         # Options may change the room mapping or feed URL; re-read each cycle.

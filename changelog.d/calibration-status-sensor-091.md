@@ -5,3 +5,4 @@
   Orphaned models stuck in `capturing` without a live session (e.g. `demo_room` leftovers) are pruned again.
 - Capture sessions can no longer hang forever: if a room's links stop delivering samples, the session aborts honestly after the 60-minute maximum with `capture_timeout_insufficient_samples` instead of staying `capturing` indefinitely.
   Session outcomes (finished, finished with partial link coverage, aborted, timed out) are also reported as Home Assistant persistent notifications, so a completed or failed calibration is announced instead of requiring the dashboard to be watched.
+- Fault tolerance: the whole poll cycle is now guarded — an unexpected internal error degrades to an honest `source_unavailable` payload carrying the exception text in diagnostics instead of marking every entity unavailable, and a failure inside one room's model update no longer takes down the other rooms' outputs.
