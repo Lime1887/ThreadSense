@@ -32,6 +32,25 @@ def _entity_key(room_id: str, kind: str) -> str:
     return f"room_{room_id}_{kind}"
 
 
+def _room_details(coordinator, data: dict, room_id: str) -> dict:
+    """Model progress and link coverage for one room, for state attributes."""
+    model = (coordinator.room_model_states() if hasattr(coordinator, "room_model_states")
+             else {}).get(room_id, {})
+    links = (data.get("room_links") or {}).get(room_id, {})
+    return {
+        "model_state": model.get("state", "learning"),
+        "capture_kind": model.get("capture_kind"),
+        "baseline_samples": model.get("baseline_samples", 0),
+        "occupied_samples": model.get("occupied_samples", 0),
+        "min_baseline": model.get("min_baseline"),
+        "capture_remaining": model.get("capture_remaining"),
+        "links": links.get("links", 0),
+        "stale_links": links.get("stale_links", model.get("stale_links", 0)),
+        "median_seconds_since_change": links.get("median_seconds_since_change"),
+        "last_reason": model.get("last_reason"),
+    }
+
+
 class ThreadSenseBase(CoordinatorEntity, SensorEntity):
     _attr_has_entity_name = True
 
@@ -90,7 +109,8 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
                 "confidence": room.confidence if room else "unavailable",
                 "link_count": room.link_count if room else 0,
                 "basis": "unvalidated heuristic", "simulated": self._data.get("simulated", False),
-                "source_status": self._data.get("status")}
+                "source_status": self._data.get("status"),
+                **_room_details(self.coordinator, self._data, self._room_id)}
 
 
 class ThreadSenseRoomStateSensor(ThreadSenseBase):
@@ -122,4 +142,5 @@ class ThreadSenseRoomStateSensor(ThreadSenseBase):
                 "confidence": room.confidence if room else "unavailable",
                 "link_count": room.link_count if room else 0,
                 "basis": "unvalidated heuristic", "simulated": self._data.get("simulated", False),
-                "source_status": self._data.get("status")}
+                "source_status": self._data.get("status"),
+                **_room_details(self.coordinator, self._data, self._room_id)}

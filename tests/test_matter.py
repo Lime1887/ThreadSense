@@ -5,8 +5,8 @@ from types import SimpleNamespace
 from homeassistant.core import HomeAssistant
 
 from custom_components.threadsense.collectors.matter import (
-    NEIGHBOR_TABLE_PATH, ROUTE_TABLE_PATH, MatterNeighborReader,
-    MatterNodeSnapshot, neighbor_rows)
+    NEIGHBOR_TABLE_PATH, REFRESH_PATHS, ROUTE_TABLE_PATH, MatterNeighborReader,
+    MatterNodeSnapshot, cluster_attribute_path, neighbor_rows)
 from custom_components.threadsense.coordinator import ThreadSenseCoordinator
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -160,9 +160,11 @@ class _FakeMatterClient:
     def __init__(self):
         self.tables = {}
         self.extra_attributes = {}
+        self.endpoints = {}
 
     def get_nodes(self):
         return [SimpleNamespace(node_id=node_id, available=True,
+                                endpoints=self.endpoints.get(node_id, {}),
                                 node_data=SimpleNamespace(attributes={
                                     **({NEIGHBOR_TABLE_PATH: table}
                                        if table is not None else {}),
@@ -306,22 +308,23 @@ async def test_matter_table_refresh_pulls_fresh_values_on_demand(tmp_path):
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
 
     first = await coordinator._async_update_data()
-    # Neighbor and route tables are refreshed per node per interval.
-    assert calls == [(5, NEIGHBOR_TABLE_PATH), (5, ROUTE_TABLE_PATH)]
-    assert first["table_refreshes"] == 2
+    # Neighbor/route tables plus the two activity counters are refreshed
+    # per node per interval.
+    assert calls == [(5, path) for path in REFRESH_PATHS]
+    assert first["table_refreshes"] == len(REFRESH_PATHS)
     assert first["nodes_refreshed"] == 1
 
     # Within the per-node interval the node is not refreshed again; the
     # unchanged table still counts as a measurement, not a stale link.
     second = await coordinator._async_update_data()
-    assert calls == [(5, NEIGHBOR_TABLE_PATH), (5, ROUTE_TABLE_PATH)]
+    assert calls == [(5, path) for path in REFRESH_PATHS]
     assert second["status"] == "measured"
     assert second["diagnostic"].startswith("0 changed")
 
     # Once due again, the refresh delivers a new measurement.
     coordinator._matter_refresh_at.clear()
     third = await coordinator._async_update_data()
-    assert len(calls) == 4
+    assert len(calls) == 2 * len(REFRESH_PATHS)
     assert "1 changed" in third["diagnostic"]
 
 
@@ -335,8 +338,8 @@ async def test_matter_table_refresh_failures_do_not_break_the_poll(tmp_path):
     client.refresh_attribute = boom
     data = await _matter_coordinator(HomeAssistant(str(tmp_path)), client)._async_update_data()
     assert data["status"] == "measured"
-    # One failed read per table attribute; the poll itself still succeeds.
-    assert data["table_refresh_failures"] == 2
+    # One failed read per refreshed attribute; the poll itself still succeeds.
+    assert data["table_refresh_failures"] == len(REFRESH_PATHS)
 
 
 async def test_matter_table_refresh_skipped_on_old_server_schema(tmp_path):
@@ -519,7 +522,206 @@ async def test_single_node_refresh_failure_keeps_mapping_and_capture(tmp_path):
     data = await coordinator._async_update_data()
 
     assert data["status"] == "measured"
-    assert data["table_refresh_failures"] == 2  # both tables of node 6 failed
+    assert data["table_refresh_failures"] == len(REFRESH_PATHS)  # all reads of node 6 failed
     assert data["link_rooms"]
     model = coordinator.room_models.get("kitchen")
     assert model is not None
+
+
+async def test_room_link_stats_and_model_progress_are_exported(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    data = await coordinator._async_update_data()
+    await coordinator._async_update_data()
+
+    stats = data["room_links"]
+    assert stats["kitchen"]["links"] == 1
+    assert stats["kitchen"]["stale_links"] == 0
+    assert stats["kitchen"]["median_seconds_since_change"] is not None
+
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    assert diag["room_links"]["kitchen"]["links"] == 1
+    model = diag["room_models"]["kitchen"]
+    assert model["min_baseline"] > 0
+    assert "capture_remaining" in model and "stale_links" in model
+
+
+# -- node identity & extra diagnostics --------------------------------------
+
+
+def test_mac_ext_candidates_covers_mac48_eui64_and_garbage():
+    from custom_components.threadsense.coordinator import _mac_ext_candidates
+
+    mac48 = _mac_ext_candidates("AA:BB:CC:DD:EE:FF")
+    assert len(mac48) == 2  # EUI-64 with and without U/L bit flip
+    eui = bytes.fromhex("aabbcc") + b"\xff\xfe" + bytes.fromhex("ddeeff")
+    assert int.from_bytes(eui, "big") in mac48
+    assert _mac_ext_candidates("1122334455667788") == [0x1122334455667788]
+    assert _mac_ext_candidates(None) == []
+    assert _mac_ext_candidates("not-an-address") == []
+
+
+async def test_node_identity_resolves_link_target_room_and_scope(tmp_path):
+    # node_diagnostics() gives each node's MAC; matched against a neighbor
+    # row's ExtAddress it reveals which node — and thus which room — a link
+    # actually points at, enabling intra/inter-room classification.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+
+    async def node_diagnostics(node_id):
+        # Node 9's MAC matches node 5's neighbor ExtAddress -> the link
+        # points at matter-9, which sits in "office".
+        macs = {5: "0000000000000002", 9: "1122334455667788"}
+        return SimpleNamespace(network_type=SimpleNamespace(value="thread"),
+                               mac_address=macs[node_id], ip_adresses=["fd00::1"])
+
+    client.node_diagnostics = node_diagnostics
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                      link_rooms="", room_areas=["kitchen", "office"])
+    coordinator._matter_observers = lambda *a, **k: [
+        _observer("matter-5", "kitchen"), _observer("matter-9", "office")]
+
+    data = await coordinator._async_update_data()
+
+    link = next(iter(data["links"]))
+    assert link.startswith("matter-5:")
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    signal = diag["link_signals"][link]
+    assert signal["target_node"] == "matter-9"
+    assert signal["target_room"] == "office"
+    assert signal["link_scope"] == "inter_room"
+    assert diag["room_links"]["kitchen"]["inter_room_links"] == 1
+
+
+async def test_node_identity_marks_unmatched_and_same_room_links(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+
+    async def node_diagnostics(node_id):
+        # Node 9's MAC does not match any observed ExtAddress; node 5's own
+        # neighbor points back at itself -> intra-room link.
+        macs = {5: "1122334455667788", 9: "0000000000000001"}
+        return SimpleNamespace(network_type=None, mac_address=macs[node_id],
+                               ip_adresses=[])
+
+    client.node_diagnostics = node_diagnostics
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                      link_rooms="", room_areas=["kitchen"])
+    coordinator._matter_observers = lambda *a, **k: [
+        _observer("matter-5", "kitchen"), _observer("matter-9", "kitchen")]
+
+    data = await coordinator._async_update_data()
+
+    link = next(iter(data["links"]))
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    signal = diag["link_signals"][link]
+    # The neighbor ext matches node 5's own reported MAC -> same room.
+    assert signal["target_node"] == "matter-5"
+    assert signal["link_scope"] == "intra_room"
+
+    # A link whose target cannot be resolved stays explicitly unknown.
+    client.tables = {5: [_row(ext=0xDEADBEEFCAFEF00D)], 9: []}
+    await coordinator._async_update_data()
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    scopes = {s.get("link_scope") for s in diag["link_signals"].values()}
+    assert "unknown_target" in scopes
+
+
+async def test_extra_diagnostics_are_exported_as_context_only(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    client.extra_attributes = {
+        "0/51/1": 3,          # GeneralDiagnostics RebootCount (0x0033)
+        "0/51/2": 12345,      # UpTime
+        "0/54/4": -55,        # WiFi RSSI (0x0036) — context, never a sample
+    }
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    data = await coordinator._async_update_data()
+
+    extras = data["device_diagnostics"]
+    assert extras["matter-5"]["general_diagnostics"]["reboot_count"] == 3
+    assert extras["matter-5"]["general_diagnostics"]["up_time"] == 12345
+    assert extras["matter-5"]["wifi_diagnostics"]["rssi"] == -55
+    # Wi-Fi RSSI must never be mistaken for a Thread link measurement.
+    assert all("wifi" not in key for key in data["links"])
+
+
+async def test_node_identity_failures_are_retried_not_fatal(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    calls = []
+
+    async def boom(node_id):
+        calls.append(node_id)
+        raise RuntimeError("diagnostics unavailable")
+
+    client.node_diagnostics = boom
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    data = await coordinator._async_update_data()
+
+    assert data["status"] == "measured"
+    assert calls == [5]
+    assert coordinator._node_identity == {}
+    assert 5 in coordinator._node_identity_failed
+
+
+async def test_refresh_results_in_cluster_objects_drive_samples(tmp_path):
+    # Regression: python-matter-server's refresh_attribute writes into
+    # endpoint.clusters, NOT node_data.attributes (which only server
+    # subscriptions update). Reading only the raw attribute dict made every
+    # on-demand refresh invisible — the live "values never change" bug.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row(last=-62)]}
+    struct = SimpleNamespace(
+        extAddress=0x1122334455667788, age=4, rloc16=1, linkFrameCounter=100,
+        mleFrameCounter=10, lqi=3, averageRssi=-63, lastRssi=-62,
+        frameErrorRate=0, messageErrorRate=0, rxOnWhenIdle=True,
+        fullThreadDevice=True, fullNetworkData=True, isChild=False)
+    cluster = SimpleNamespace(neighborTable=[struct], routeTable=None,
+                              txTotalCount=100, rxTotalCount=200)
+    endpoint = SimpleNamespace(
+        clusters={0x0035: cluster},
+        get_cluster=lambda cid, c=cluster: c if cid == 0x0035 else None)
+    client.endpoints = {5: [endpoint]}
+
+    neighbor_updates = iter([-60, -58])
+    tx_updates = iter([140, 180])
+
+    async def refresh(node_id, path):
+        # Emulate the real client: the read result lands in the structured
+        # cluster object, not in node_data.attributes.
+        if path == NEIGHBOR_TABLE_PATH:
+            struct.lastRssi = next(neighbor_updates)
+            struct.linkFrameCounter += 150
+        elif path == cluster_attribute_path(0x0016):
+            cluster.txTotalCount = next(tx_updates)
+        elif path == cluster_attribute_path(0x0027):
+            cluster.rxTotalCount += 60
+
+    client.refresh_attribute = refresh
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    coordinator._matter_observers = lambda *a, **k: [_observer("matter-5", "kitchen")]
+
+    data = await coordinator._async_update_data()
+
+    assert data["status"] == "measured"
+    link = next(iter(data["links"]))
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    # The structured neighbor row was parsed into a link signal; the first
+    # poll already sees the refresh result (-60, not the stale -62).
+    assert diag["link_signals"][link]["last_rssi_dbm"] == -60
+    # Activity counters surface per node.
+    assert data["node_activity"]["matter-5"]["tx_total_count"] == 140
+    assert data["node_activity"]["matter-5"]["rx_total_count"] == 260
+
+    # Next due refresh: the cluster object changed -> counted as changed.
+    coordinator._matter_refresh_at.clear()
+    data = await coordinator._async_update_data()
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    assert "1 changed" in data["diagnostic"]
+    assert diag["link_signals"][link]["last_rssi_dbm"] == -58
+    assert data["node_activity"]["matter-5"]["tx_total_count"] == 180

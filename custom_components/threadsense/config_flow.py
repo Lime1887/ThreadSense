@@ -110,6 +110,26 @@ _FEED_URL_HINT = (
     "insufficient_thread_diagnostics."
 )
 
+_SCAN_INTERVAL_HINT = (
+    "How often ThreadSense polls the diagnostics source (2-3600 s). Shorter "
+    "intervals react faster but increase Matter/feed traffic; the Matter "
+    "source additionally refreshes each node's tables at most once per "
+    "minute, so values themselves update slower than this interval."
+)
+
+_OCCUPIED_THRESHOLD_HINT = (
+    "Room score (0.0-1.0) at or above which a room counts as occupied "
+    "(0.3-0.9). Lower values detect motion more easily but also react to "
+    "ordinary RF noise; higher values need stronger evidence."
+)
+
+_AUTO_BASELINE_HINT = (
+    "Commissioning shortcut: once a room has enough link evidence, an empty "
+    "baseline capture starts automatically instead of via the per-room "
+    "Capture buttons. Only enable while the rooms are actually empty — the "
+    "baseline is learned from whatever is measured during the window."
+)
+
 
 def _opt(key, default):
     return vol.Optional(key, default=default)
@@ -253,4 +273,7 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                                     description_placeholders={
                                         "room_areas_hint": _ROOM_AREAS_HINT,
                                         "link_rooms_hint": _LINK_ROOMS_HINT,
-                                        "feed_url_hint": _FEED_URL_HINT})
+                                        "feed_url_hint": _FEED_URL_HINT,
+                                        "scan_interval_hint": _SCAN_INTERVAL_HINT,
+                                        "occupied_threshold_hint": _OCCUPIED_THRESHOLD_HINT,
+                                        "auto_baseline_hint": _AUTO_BASELINE_HINT})

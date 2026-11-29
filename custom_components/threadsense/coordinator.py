@@ -16,12 +16,16 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .areas import matching_area_id
-from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, MATTER_SOURCE_ID,
+from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
+                                GENERAL_DIAGNOSTICS_ATTRIBUTES,
+                                GENERAL_DIAGNOSTICS_CLUSTER, MATTER_SOURCE_ID,
                                 NEIGHBOR_TABLE_ATTRIBUTE, NEIGHBOR_TABLE_PATH,
-                                ROUTE_TABLE_ATTRIBUTE, ROUTE_TABLE_PATH,
+                                REFRESH_PATHS, ROUTE_TABLE_ATTRIBUTE, ROUTE_TABLE_PATH,
                                 THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
+                                WIFI_DIAGNOSTICS_ATTRIBUTES,
+                                WIFI_NETWORK_DIAGNOSTICS_CLUSTER,
                                 MatterNeighborReader, MatterNodeSnapshot,
-                                cluster_attribute_path, observer_id)
+                                _ext_key, cluster_attribute_path, observer_id)
 from .collectors.neighbors import parse_feed_payload
 from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL,
@@ -79,6 +83,33 @@ LINK_MISS_LIMIT = 2
 MATTER_NODE_REFRESH_MIN_INTERVAL = 60.0
 MATTER_REFRESH_PER_POLL = 4
 MATTER_REFRESH_TIMEOUT = 8.0
+# node_diagnostics() resolves interface type/MAC/IPs per node; identity is
+# static, so each node is queried once (failures retried after a delay).
+NODE_IDENTITY_PER_POLL = 4
+NODE_IDENTITY_RETRY_SECONDS = 300.0
+
+
+def _mac_ext_candidates(mac: object) -> list[int]:
+    """Candidate EUI-64 values for a MAC/address string.
+
+    Thread neighbor ``ExtAddress`` is an EUI-64; diagnostics may report a
+    MAC-48 (insert ``FF:FE`` and optionally flip the U/L bit) or already an
+    EUI-64. All plausible encodings are returned for best-effort matching.
+    """
+    if mac is None:
+        return []
+    digits = "".join(ch for ch in str(mac) if ch in "0123456789abcdefABCDEF")
+    try:
+        if len(digits) == 12:
+            raw = bytes.fromhex(digits)
+            eui = raw[:3] + b"\xff\xfe" + raw[3:]
+            return sorted({int.from_bytes(eui, "big"),
+                           int.from_bytes(bytes([raw[0] ^ 0x02]) + eui[1:], "big")})
+        if len(digits) == 16:
+            return [int(digits, 16)]
+    except ValueError:
+        pass
+    return []
 
 
 class ThreadSenseCoordinator(DataUpdateCoordinator):
@@ -106,6 +137,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # diagnostics export or the room entities' context.
         self._last_link_rooms: dict[str, str] = {}
         self._link_signals: dict[str, dict] = {}
+        # node_id -> {"network_type", "ext_candidates", "ip_count"} resolved
+        # once via node_diagnostics(); _node_identity_failed throttles retries.
+        self._node_identity: dict[int, dict] = {}
+        self._node_identity_failed: dict[int, float] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -272,9 +307,50 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       "baseline_samples": len(m._baseline),
                       "occupied_samples": len(m._occupied),
                       "occupied_reference": m.occupied_reference_ready,
+                      "min_baseline": m.min_baseline,
+                      "capture_remaining": m._capture_remaining,
                       "stale_links": stale_by_room.get(rid, 0),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
                 for rid, m in self.room_models.items()}
+
+    def _room_link_stats(self) -> dict:
+        """Per-room link coverage: totals, stale count and change cadence.
+
+        ``median_seconds_since_change`` shows how fast the room's links
+        actually report new values — the honest answer to "why does nothing
+        change" when Thread diagnostics are sparse.
+        """
+        freshness = (self.matter_reader.link_freshness(dt_util.utcnow())
+                     if self._is_matter() else {})
+        stats: dict[str, dict] = {}
+        for link_id, state in self.links.items():
+            room = self._last_link_rooms.get(link_id)
+            if not room:
+                continue
+            entry = stats.setdefault(room, {"links": 0, "stale_links": 0,
+                                            "intra_room_links": 0,
+                                            "inter_room_links": 0,
+                                            "unresolved_links": 0,
+                                            "_change_ages": []})
+            entry["links"] += 1
+            if "stale" in state.flags:
+                entry["stale_links"] += 1
+            scope = (self._link_signals.get(link_id) or {}).get("link_scope")
+            if scope == "intra_room":
+                entry["intra_room_links"] += 1
+            elif scope == "inter_room":
+                entry["inter_room_links"] += 1
+            elif scope in ("unknown_target", "unassigned_target"):
+                entry["unresolved_links"] += 1
+            fresh = freshness.get(link_id) or {}
+            age = fresh.get("seconds_since_change")
+            if age is not None:
+                entry["_change_ages"].append(float(age))
+        for entry in stats.values():
+            ages = entry.pop("_change_ages")
+            entry["median_seconds_since_change"] = (
+                round(sorted(ages)[len(ages) // 2], 1) if ages else None)
+        return stats
 
     # -- link/room resolution -------------------------------------------------
 
@@ -501,6 +577,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "links": dict(self.links), "rooms": {},
                 "link_rooms": dict(self._last_link_rooms),
                 "data_quality": round(quality, 4), "context": self._room_context(),
+                "room_links": self._room_link_stats(),
                 "diagnostic": diagnostic, "collector_available": False, "simulated": False,
                 **extra}
 
@@ -523,6 +600,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         await self._maybe_save_models()
         if isinstance(data, dict):
             data["context"] = self._room_context()
+            data["room_links"] = self._room_link_stats()
         return data
 
     async def _update_feed(self) -> dict:
@@ -625,6 +703,38 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         return attributes if isinstance(attributes, dict) else {}
 
     @staticmethod
+    def _cluster_object(node, cluster_id: int):
+        """Structured cluster object from ``node.endpoints``.
+
+        ``refresh_attribute`` writes its result here — into
+        ``endpoint.clusters`` — *not* into ``node_data.attributes``, which is
+        only fed by server-side attribute subscriptions. The diagnostics
+        cluster is not subscribed, so the structured view is the only place
+        on-demand reads become visible.
+        """
+        endpoints = getattr(node, "endpoints", None) or {}
+        values = endpoints.values() if isinstance(endpoints, dict) else endpoints
+        for endpoint in values:
+            get_cluster = getattr(endpoint, "get_cluster", None)
+            if get_cluster is not None:
+                try:
+                    cluster = get_cluster(cluster_id)
+                except Exception:  # noqa: BLE001 - tolerate odd endpoint shapes
+                    cluster = None
+                if cluster is not None:
+                    return cluster
+            clusters = getattr(endpoint, "clusters", None)
+            if isinstance(clusters, dict):
+                cluster = clusters.get(cluster_id)
+                if cluster is not None:
+                    return cluster
+        return None
+
+    @staticmethod
+    def _cluster_value_present(value) -> bool:
+        return value is not None and type(value).__name__ != "NullValue"
+
+    @staticmethod
     def _segment_matches(text, target: int) -> bool:
         """True when a path segment denotes ``target`` in decimal or hex.
 
@@ -652,6 +762,15 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         ``0/53/7`` and ``0/35/7`` spellings resolve to cluster 0x0035, and
         ``0x7``/``07`` spellings resolve to attribute 7.
         """
+        cluster_obj = (self._cluster_object(node, cluster)
+                       if cluster == THREAD_NETWORK_DIAGNOSTICS_CLUSTER else None)
+        field = CLUSTER_SCALAR_FIELDS.get(attribute)
+        # For the diagnostics cluster prefer the structured view: it carries
+        # on-demand refresh_attribute results the raw attribute dict lacks.
+        if cluster_obj is not None and field is not None:
+            value = getattr(cluster_obj, field, None)
+            if self._cluster_value_present(value):
+                return value
         attributes = self._node_attributes(node)
         for spelling in (f"0/{cluster}/{attribute}",
                          f"0/0x{cluster:x}/0x{attribute:x}"):
@@ -669,11 +788,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _neighbor_table(self, node):
         """The node's NeighborTable attribute value (cluster 0x0035, attr 0x0007)."""
+        # Prefer the structured cluster object: refresh_attribute updates it,
+        # while node_data.attributes only changes via server subscriptions.
+        cluster = self._cluster_object(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
+        table = getattr(cluster, "neighborTable", None) if cluster is not None else None
+        if table is not None:
+            return list(table)
         return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
                                        NEIGHBOR_TABLE_ATTRIBUTE)
 
     def _route_table(self, node):
         """The node's RouteTable attribute value (cluster 0x0035, attr 0x0008)."""
+        cluster = self._cluster_object(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
+        table = getattr(cluster, "routeTable", None) if cluster is not None else None
+        if table is not None:
+            return list(table)
         return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
                                        ROUTE_TABLE_ATTRIBUTE)
 
@@ -709,10 +838,98 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     node_id=node.node_id, available=bool(getattr(node, "available", False)),
                     neighbor_table=self._neighbor_table(node),
                     route_table=self._route_table(node),
-                    network=self._network_attributes(node)))
+                    network=self._network_attributes(node),
+                    extra_diagnostics=self._extra_diagnostics(node)))
             except Exception:  # noqa: BLE001 - skip one malformed node, keep the rest
                 _LOGGER.debug("skipping malformed Matter node", exc_info=True)
         return snapshots
+
+    def _extra_diagnostics(self, node) -> dict | None:
+        """General/Wi-Fi diagnostics cluster attributes, cache-only.
+
+        Context for the diagnostics export only: these describe the node's
+        own interfaces, not Thread link measurements, so they never feed
+        samples.
+        """
+        result: dict = {}
+        for name, attrs, cluster in (
+            ("general_diagnostics", GENERAL_DIAGNOSTICS_ATTRIBUTES,
+             GENERAL_DIAGNOSTICS_CLUSTER),
+            ("wifi_diagnostics", WIFI_DIAGNOSTICS_ATTRIBUTES,
+             WIFI_NETWORK_DIAGNOSTICS_CLUSTER),
+        ):
+            values = {}
+            for key, attribute_id in attrs.items():
+                value = self._cluster_attribute(node, cluster, attribute_id)
+                if value is not None:
+                    values[key] = _jsonable(value)
+            if values:
+                result[name] = values
+        return result or None
+
+    async def _refresh_node_identities(self, client, nodes) -> None:
+        """Resolve network type + MAC candidates per node, once, bounded.
+
+        ``node_diagnostics`` performs interface/IP lookups, so it is only
+        called for nodes not yet resolved (failures retried after a delay).
+        """
+        resolver = getattr(client, "node_diagnostics", None)
+        if resolver is None:
+            return
+        now = time.monotonic()
+        pending = [
+            node for node in nodes
+            if getattr(node, "available", False)
+            and getattr(node, "node_id", None) is not None
+            and node.node_id not in self._node_identity
+            and now - self._node_identity_failed.get(node.node_id, -1e9)
+            >= NODE_IDENTITY_RETRY_SECONDS
+        ]
+        for node in pending[:NODE_IDENTITY_PER_POLL]:
+            try:
+                info = await asyncio.wait_for(
+                    resolver(node.node_id), timeout=MATTER_REFRESH_TIMEOUT)
+                network_type = getattr(info, "network_type", None)
+                self._node_identity[node.node_id] = {
+                    "network_type": getattr(network_type, "value", network_type),
+                    "ext_candidates": _mac_ext_candidates(
+                        getattr(info, "mac_address", None)),
+                    "ip_count": len(getattr(info, "ip_adresses", None) or []),
+                }
+            except Exception:  # noqa: BLE001 - identity lookup must not stall polling
+                self._node_identity_failed[node.node_id] = now
+
+    def _annotate_link_targets(self, nodes, link_rooms, link_ext) -> None:
+        """Resolve each link's ExtAddress to a Matter node and its room.
+
+        Best-effort: neighbor ExtAddresses may be random and not match any
+        known node; those links are marked ``unknown_target``.
+        """
+        ext_to_node = {}
+        for node_id, identity in self._node_identity.items():
+            for candidate in identity.get("ext_candidates") or []:
+                ext_to_node.setdefault(candidate, node_id)
+        observer_rooms = self._observer_room_map(nodes)
+        for link, room in link_rooms.items():
+            entry = self._link_signals.setdefault(link, {})
+            target_node = ext_to_node.get(_ext_key(link_ext.get(link)))
+            target_room = (observer_rooms.get(observer_id(target_node))
+                           if target_node is not None else None)
+            if target_node is None:
+                scope = "unknown_target"
+            elif target_room is None:
+                scope = "unassigned_target"
+            elif target_room == room:
+                scope = "intra_room"
+            else:
+                scope = "inter_room"
+            entry["target_node"] = (observer_id(target_node)
+                                    if target_node is not None else None)
+            entry["target_room"] = target_room
+            entry["link_scope"] = scope
+        for link in list(self._link_signals):
+            if link not in link_rooms:
+                self._link_signals.pop(link, None)
 
     async def _refresh_matter_tables(self, client, nodes) -> dict:
         """Pull fresh NeighborTable/RouteTable values into the Matter cache.
@@ -748,7 +965,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         due.sort()
         for _, node_id in due[:MATTER_REFRESH_PER_POLL]:
             stats["nodes_refreshed"] += 1
-            for path in (NEIGHBOR_TABLE_PATH, ROUTE_TABLE_PATH):
+            for path in REFRESH_PATHS:
                 stats["table_refreshes"] += 1
                 try:
                     await asyncio.wait_for(
@@ -772,6 +989,34 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         summary["nodes_reporting"] = sum(1 for snap in snapshots if snap.network)
         return summary
 
+    @staticmethod
+    def _matter_extra_summary(snapshots) -> dict:
+        """Per-node General/Wi-Fi diagnostics context, if anything reports."""
+        extra = {f"matter-{snap.node_id}": snap.extra_diagnostics
+                 for snap in snapshots if snap.extra_diagnostics}
+        return extra or {}
+
+    @staticmethod
+    def _matter_node_activity(snapshots) -> dict:
+        """Per-node Thread activity counters (TX/RX totals, error counts).
+
+        These cumulative counters are the liveness signal that actually
+        moves with mesh traffic; exported per node so sparse neighbor
+        tables can be cross-checked against real on-air activity.
+        """
+        keys = {"overrun_count", "attach_attempt_count",
+                "partition_id_change_count", "parent_change_count",
+                "tx_total_count", "tx_unicast_count", "tx_ack_requested_count",
+                "tx_acked_count", "tx_retry_count", "tx_err_cca_count",
+                "rx_total_count", "rx_unicast_count", "rx_data_count",
+                "rx_err_sec_count", "rx_err_fcs_count"}
+        activity = {}
+        for snap in snapshots:
+            counters = {k: v for k, v in (snap.network or {}).items() if k in keys}
+            if counters:
+                activity[f"matter-{snap.node_id}"] = counters
+        return activity
+
     async def _update_matter(self) -> dict:
         """Read Thread diagnostics from HA's Matter attribute cache.
 
@@ -788,6 +1033,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         client = self._matter_client()
         refresh_stats = (await self._refresh_matter_tables(client, nodes)
                          if client is not None else {})
+        if client is not None:
+            await self._refresh_node_identities(client, nodes)
         snapshots = self._matter_snapshots(nodes)
         result = self.matter_reader.poll(snapshots, now=dt_util.utcnow())
         if result.nodes_with_neighbor_table:
@@ -804,6 +1051,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                               "changed_links": result.changed_links,
                               "last_poll_age_seconds": last_poll_age,
                               "network": self._matter_network_summary(snapshots),
+                              "device_diagnostics": self._matter_extra_summary(snapshots),
+                              "node_activity": self._matter_node_activity(snapshots),
                               **refresh_stats}
         if not result.nodes_with_neighbor_table:
             self._note_poll_link_ids(())
@@ -824,6 +1073,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 **self._matter_stats)
         link_rooms = self._effective_link_rooms(nodes)
         self._last_link_rooms = dict(link_rooms)
+        self._annotate_link_targets(nodes, link_rooms,
+                                    self.matter_reader.link_ext_addresses)
         raw_rooms = self._aggregate_rooms(link_rooms)
         rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:
@@ -923,6 +1174,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "link_signals": self._link_signals_summary(),
             "signal_values_included": True,
             "context": data.get("context") or self._room_context(),
+            "room_links": data.get("room_links") or self._room_link_stats(),
             "feed_configured": bool(self._diagnostics_url()),
             "room_models": self.room_model_states(),
             "model_version": MODEL_VERSION,

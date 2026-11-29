@@ -34,7 +34,7 @@ import logging
 from typing import Any, Iterable
 
 from ..core.samples import SignalSample
-from ..core.thread_diagnostics import parse_neighbor_table
+from ..core.thread_diagnostics import neighbor_token, parse_neighbor_table
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,12 +54,76 @@ CLUSTER_ATTRIBUTE_IDS = {
     "extended_pan_id": 0x0004,
     "mesh_local_prefix": 0x0005,
     "overrun_count": 0x0006,
+    "partition_id": 0x0009,
+    "data_version": 0x000B,
+    "stable_data_version": 0x000C,
+    "leader_router_id": 0x000D,
+    "child_role_count": 0x000F,
+    "router_role_count": 0x0010,
+    "leader_role_count": 0x0011,
+    "attach_attempt_count": 0x0012,
+    "partition_id_change_count": 0x0013,
+    "parent_change_count": 0x0015,
+    "tx_total_count": 0x0016,
+    "tx_unicast_count": 0x0017,
+    "tx_ack_requested_count": 0x0019,
+    "tx_acked_count": 0x001A,
+    "tx_retry_count": 0x0021,
+    "tx_err_cca_count": 0x0024,
+    "rx_total_count": 0x0027,
+    "rx_unicast_count": 0x0028,
+    "rx_data_count": 0x002A,
+    "rx_err_sec_count": 0x0035,
+    "rx_err_fcs_count": 0x0036,
 }
-
-
+# Cluster-object attribute names for the same ids, used when reading the
+# structured ``endpoint.clusters`` view that ``refresh_attribute`` updates.
+CLUSTER_SCALAR_FIELDS = {
+    0x0000: "channel", 0x0001: "routingRole", 0x0002: "networkName",
+    0x0003: "panId", 0x0004: "extendedPanId", 0x0005: "meshLocalPrefix",
+    0x0006: "overrunCount", 0x0009: "partitionId", 0x000B: "dataVersion",
+    0x000C: "stableDataVersion", 0x000D: "leaderRouterId",
+    0x000F: "childRoleCount", 0x0010: "routerRoleCount",
+    0x0011: "leaderRoleCount", 0x0012: "attachAttemptCount",
+    0x0013: "partitionIdChangeCount", 0x0015: "parentChangeCount",
+    0x0016: "txTotalCount", 0x0017: "txUnicastCount",
+    0x0019: "txAckRequestedCount", 0x001A: "txAckedCount",
+    0x0021: "txRetryCount", 0x0024: "txErrCcaCount",
+    0x0027: "rxTotalCount", 0x0028: "rxUnicastCount",
+    0x002A: "rxDataCount", 0x0035: "rxErrSecCount",
+    0x0036: "rxErrFcsCount",
+}
 def cluster_attribute_path(attribute_id: int) -> str:
     """Attribute path for a diagnostics-cluster scalar, e.g. ``0/53/0``."""
     return f"0/{THREAD_NETWORK_DIAGNOSTICS_CLUSTER}/{attribute_id}"
+
+
+# Attributes actively refreshed each interval. The two total counters are
+# the cheapest liveness signal: they move with any Thread traffic.
+ACTIVITY_COUNTER_IDS = (0x0016, 0x0027)
+REFRESH_PATHS = (NEIGHBOR_TABLE_PATH, ROUTE_TABLE_PATH) + tuple(
+    cluster_attribute_path(attribute_id) for attribute_id in ACTIVITY_COUNTER_IDS)
+
+
+# Other diagnostics clusters read opportunistically from the attribute
+# cache. These are context only — never Thread sensing measurements.
+GENERAL_DIAGNOSTICS_CLUSTER = 0x0033
+WIFI_NETWORK_DIAGNOSTICS_CLUSTER = 0x0036
+GENERAL_DIAGNOSTICS_ATTRIBUTES = {
+    "reboot_count": 0x0001,
+    "up_time": 0x0002,
+    "total_operational_hours": 0x0003,
+    "boot_reason": 0x0004,
+}
+WIFI_DIAGNOSTICS_ATTRIBUTES = {
+    "channel_number": 0x0003,
+    "rssi": 0x0004,
+    "beacon_lost_count": 0x0005,
+    "packet_unicast_rx_count": 0x0009,
+    "packet_unicast_tx_count": 0x000A,
+    "current_max_rate": 0x000B,
+    "overrun_count": 0x000C,
+}
 
 
 # NeighborTableStruct field tags (Matter Thread Network Diagnostics cluster)
@@ -119,6 +183,9 @@ _ROUTE_CAMEL_TAGS = {
     "lqiOut": 6,
     "age": 7,
     "linkEstablished": 8,
+    # CHIP SDK struct spellings differ in case for these two fields.
+    "LQIIn": 5,
+    "LQIOut": 6,
 }
 # Numeric fields checked against the ranges ``SignalSample`` accepts, so one
 # malformed row degrades to "missing" instead of raising. OpenThread reports
@@ -156,10 +223,19 @@ def _struct_rows(value: Any, field_names: dict[int, str],
         return None
     rows: list[dict[str, Any]] = []
     for entry in value:
-        if not isinstance(entry, dict):
+        if isinstance(entry, dict):
+            pairs = entry.items()
+        elif hasattr(entry, "__dict__") or hasattr(entry, "__dataclass_fields__"):
+            # Structured cluster object (e.g. NeighborTableStruct) as stored
+            # by python-matter-server's endpoint.clusters after a
+            # refresh_attribute read; fields carry CHIP SDK names.
+            pairs = ((name, getattr(entry, name, None)) for name in camel)
+        else:
             continue
         row: dict[str, Any] = {}
-        for key, raw in entry.items():
+        for key, raw in pairs:
+            if raw is None or type(raw).__name__ == "NullValue":
+                raw = None
             tag = _tag(key, camel)
             if tag not in field_names:
                 continue
@@ -239,6 +315,7 @@ class MatterNodeSnapshot:
     neighbor_table: Any = None
     route_table: Any = None
     network: dict[str, Any] | None = None
+    extra_diagnostics: dict[str, Any] | None = None
 
 
 @dataclass
@@ -281,6 +358,10 @@ class MatterNeighborReader:
         self._last_change: dict[str, datetime] = {}
         self._last_seen: dict[str, datetime] = {}
         self.updates: dict[str, int] = {}
+        # link_id -> normalized ExtAddress, kept internally so the
+        # coordinator can resolve which Matter node a link points at.
+        # Never exported: link ids deliberately stay opaque.
+        self.link_ext_addresses: dict[str, Any] = {}
 
     def poll(self, nodes: Iterable[MatterNodeSnapshot], *, now: datetime) -> MatterPollResult:
         result = MatterPollResult()
@@ -300,6 +381,11 @@ class MatterNeighborReader:
                 result.nodes_with_route_table += 1
                 result.routes_seen += len(routes)
                 rows = merge_route_metrics(rows, routes)
+            ext_by_link = {
+                f"{observer_id(node.node_id)}:{neighbor_token(row.get('ExtAddress'))}":
+                    _ext_key(row.get("ExtAddress"))
+                for row in rows if row.get("ExtAddress") is not None
+            }
             try:
                 samples = parse_neighbor_table(observer_id(node.node_id), rows,
                                                timestamp=now, source_id=MATTER_SOURCE_ID)
@@ -325,12 +411,16 @@ class MatterNeighborReader:
                     result.unchanged_links += 1
                 result.samples.append(sample)
                 result.observed_link_ids.add(link)
+                ext = ext_by_link.get(link)
+                if ext is not None:
+                    self.link_ext_addresses[link] = ext
         for link in list(self._fingerprints):
             if link not in seen:
                 self._fingerprints.pop(link, None)
                 self._last_change.pop(link, None)
                 self._last_seen.pop(link, None)
                 self.updates.pop(link, None)
+                self.link_ext_addresses.pop(link, None)
         return result
 
     def link_freshness(self, now: datetime) -> dict[str, dict[str, float | int]]:

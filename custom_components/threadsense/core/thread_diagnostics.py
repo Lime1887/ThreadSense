@@ -134,8 +134,12 @@ def _bounded(value: Any, low: float, high: float) -> float | None:
     return number
 
 
-def _opaque_neighbor(value: Any) -> str:
+def neighbor_token(value: Any) -> str:
     """Stable non-literal address token to keep MAC/EUI out of derived IDs."""
     import hashlib
 
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+
+
+def _opaque_neighbor(value: Any) -> str:
+    return neighbor_token(value)

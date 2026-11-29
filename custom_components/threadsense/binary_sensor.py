@@ -8,6 +8,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
 from .core.rooms import entity_rooms
+from .sensor import _room_details
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
@@ -55,4 +56,5 @@ class ThreadSenseRoomOccupancy(CoordinatorEntity, BinarySensorEntity):
                 "label": room.label if room else "unknown",
                 "confidence": room.confidence if room else "unavailable",
                 "basis": "unvalidated heuristic", "simulated": data.get("simulated", False),
-                "source_status": data.get("status")}
+                "source_status": data.get("status"),
+                **_room_details(self.coordinator, data, self._room_id)}
