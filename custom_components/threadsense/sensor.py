@@ -44,6 +44,11 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "occupied_samples": model.get("occupied_samples", 0),
         "min_baseline": model.get("min_baseline"),
         "capture_remaining": model.get("capture_remaining"),
+        "capture_samples": model.get("capture_samples"),
+        "capture_elapsed_seconds": model.get("capture_elapsed_seconds"),
+        "capture_min_seconds": model.get("capture_min_seconds"),
+        "capture_links_covered": model.get("capture_links_covered"),
+        "capture_links_total": model.get("capture_links_total"),
         "next_step": model.get("next_step"),
         "eval": model.get("eval"),
         "top_links": ([{"link": link, "weight": weight}

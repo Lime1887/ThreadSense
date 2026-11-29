@@ -10,6 +10,7 @@
 - Thread-only availability is conditional: existing endpoints must expose fresh neighbor RSSI/LQI diagnostics at useful cadence. A single border router sees only its own neighbors, so per-room coverage needs several diagnostic-capable observers; unsupported or sparse networks must stay unavailable.
 - The HA integration supports area-based room selection with per-room models and `.storage` persistence; the Matter path maps observers through device areas automatically, while the feed path relies on manual link mapping. Neither path has been validated against a live Thread installation.
 - The occupancy score is an unvalidated heuristic, not a calibrated probability. Rooms stay `unknown` until an explicit empty baseline (or the explicit auto-baseline commissioning option) exists; occupied reference calibration is optional.
+  Calibration sessions verify link coverage, not the declared room state: the integration cannot prove the room was actually empty or that a person moved through it — coverage only proves the devices reported fresh diagnostics during the session.
 - The HA integration has component-level tests but has not been validated end-to-end in a live HA installation.
 
 ## Sensing constraints

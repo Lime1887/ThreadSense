@@ -140,14 +140,18 @@ Every room behaves like its own configurable presence sensor:
   For Matter they are fed automatically by the devices assigned to each area; for the feed source use the manual link mapping.
 - The options page (**Configure**) holds the global settings: monitored areas, scan interval, occupied threshold and auto-baseline.
   Per-room threshold overrides from earlier versions are still honored if present in the config entry.
-- Per room there are three buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present) and **Reset model**.
+- Per room there are four buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present), **Abort capture** and **Reset model**.
   Two-point calibration gives the model both reference distributions; with only the empty baseline it falls back to deviation scoring.
+- A capture is a **measurement session**, not a single button press: pressing a capture button starts a timed session (minimum 10 minutes, maximum 60) during which the room must stay in the declared state — keep it empty for *empty*, and move around inside it for *occupied*.
+  The session only commits once at least 80% of the room's links have reported a fresh diagnostics change during the session, proving the devices were actually heard; after 60 minutes it commits anyway and is flagged `partial_coverage` in diagnostics.
+  Session progress (`capture_elapsed_seconds`, `capture_links_covered`/`capture_links_total`, `capture_samples`) is visible in sensor attributes, button attributes and diagnostics (`room_models`).
+- Session samples **append** to the reference instead of wiping it: the rolling window (120 samples) slides old data out naturally, so each session improves the model rather than resetting it.
+  **Abort capture** discards only the session buffer — an existing calibration is never destroyed by a stray press, and **Reset model** remains the explicit full wipe.
 - A room stays `unknown` until an empty baseline is captured, either explicitly with the button or through *Auto baseline capture* (options).
   Auto capture is only a commissioning shortcut: enable it while the room is actually empty, because the first eligible samples become the baseline.
   The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
-- Occupied calibration is optional but recommended: declare the room occupied for ~30 eligible samples.
+- Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
-  Re-running **Capture empty baseline** replaces the old empty reference.
 - Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v3`).
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.

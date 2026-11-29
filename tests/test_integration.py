@@ -342,6 +342,7 @@ def _stored_model(room_id="kitchen"):
     model.request_capture("empty")
     for _ in range(model.min_baseline):
         model.update(0.2, eligible=True)
+    model.complete_capture()
     return {"version": 1, "models": {room_id: model.to_dict()}}
 
 

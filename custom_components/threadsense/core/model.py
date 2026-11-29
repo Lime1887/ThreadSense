@@ -74,6 +74,11 @@ class RoomPresenceModel:
     _occupied: deque = field(default_factory=deque, repr=False)
     _capture_remaining: int = 0
     _ineligible_streak: int = 0
+    # Samples collected during the current measurement session. They are
+    # committed into the reference deque only when the session completes
+    # (duration + link coverage), so an aborted press never destroys or
+    # contaminates an existing calibration.
+    _capture_buffer: deque = field(default_factory=deque, repr=False)
     # Diagnostics of the most recent successful score evaluation; transient,
     # deliberately not persisted. ``None`` while no score was produced.
     last_eval: dict | None = field(default=None, repr=False)
@@ -87,23 +92,51 @@ class RoomPresenceModel:
     # -- calibration control ---------------------------------------------------
 
     def request_capture(self, kind: str = "empty") -> None:
-        """Start a user-declared calibration window.
+        """Start a user-declared measurement session.
 
         ``kind="empty"``: room must be empty. ``kind="occupied"``: someone must
         be present. Both are explicit user declarations, never automatic.
+
+        The existing reference is kept until the session completes: samples
+        accumulate in ``_capture_buffer`` and are committed by
+        ``complete_capture``. Aborting or restarting simply discards the
+        buffer — calibration is never destroyed by a stray press.
         """
         if kind not in ("empty", "occupied"):
             kind = "empty"
-        target = self._occupied if kind == "occupied" else self._baseline
-        target.clear()
         self.state = "capturing"
         self.capture_kind = kind
+        self._capture_buffer.clear()
         self._capture_remaining = self.min_baseline
         self.last_reason = f"{kind}_capture_requested"
+
+    def complete_capture(self) -> None:
+        """Commit the session buffer into the reference deque."""
+        if self.state != "capturing" or not self._capture_buffer:
+            return
+        target = self._occupied if self.capture_kind == "occupied" else self._baseline
+        target.extend(self._capture_buffer)
+        self._capture_buffer.clear()
+        enough_empty = len(self._baseline) >= self.min_baseline
+        self.state = "ready" if (self.capture_kind == "empty" or enough_empty) else "learning"
+        self.last_reason = f"{self.capture_kind}_capture_complete"
+        self.capture_kind = "empty"
+        self._capture_remaining = 0
+
+    def abort_capture(self) -> None:
+        """Discard the session buffer and return to the previous state."""
+        if self.state != "capturing":
+            return
+        self._capture_buffer.clear()
+        self._capture_remaining = 0
+        self.state = "ready" if self.baseline_ready else "learning"
+        self.capture_kind = "empty"
+        self.last_reason = "capture_aborted"
 
     def reset(self) -> None:
         self._baseline.clear()
         self._occupied.clear()
+        self._capture_buffer.clear()
         self._capture_remaining = 0
         self._ineligible_streak = 0
         self.state = "learning"
@@ -142,14 +175,9 @@ class RoomPresenceModel:
         return self._score(value)
 
     def _capture_sample(self, value: float) -> None:
-        target = self._occupied if self.capture_kind == "occupied" else self._baseline
-        target.append(value)
-        self._capture_remaining -= 1
-        if self._capture_remaining <= 0:
-            enough_empty = len(self._baseline) >= self.min_baseline
-            self.state = "ready" if (self.capture_kind == "empty" or enough_empty) else "learning"
-            self.last_reason = f"{self.capture_kind}_capture_complete"
-            self.capture_kind = "empty"
+        self._capture_buffer.append(value)
+        self._capture_remaining = max(
+            0, self.min_baseline - len(self._capture_buffer))
 
     def _drift_track(self, value: float) -> None:
         """Only samples close to the baseline median may update a ready baseline.
@@ -225,6 +253,7 @@ class RoomPresenceModel:
         return {"version": MODEL_VERSION, "room_id": self.room_id, "state": self.state,
                 "capture_kind": self.capture_kind, "baseline": list(self._baseline),
                 "occupied": list(self._occupied), "capture_remaining": self._capture_remaining,
+                "capture_buffer": list(self._capture_buffer),
                 "baseline_window": self.baseline_window, "min_baseline": self.min_baseline,
                 "quality_gate": self.quality_gate, "threshold": self.threshold,
                 "stale_after": self.stale_after, "last_reason": self.last_reason}
@@ -248,5 +277,8 @@ class RoomPresenceModel:
         model._occupied = deque(_vals("occupied")[-model.baseline_window:],
                                 maxlen=model.baseline_window)
         model._capture_remaining = int(data.get("capture_remaining", 0))
+        model._capture_buffer = deque(
+            _vals("capture_buffer")[-model.baseline_window:],
+            maxlen=model.baseline_window)
         model.last_reason = str(data.get("last_reason", "restored"))
         return model

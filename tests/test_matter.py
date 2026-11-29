@@ -1,4 +1,5 @@
 """Matter Thread Network Diagnostics collector. All neighbor data is synthetic."""
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -7,7 +8,8 @@ from homeassistant.core import HomeAssistant
 from custom_components.threadsense.collectors.matter import (
     NEIGHBOR_TABLE_PATH, REFRESH_PATHS, ROUTE_TABLE_PATH, MatterNeighborReader,
     MatterNodeSnapshot, cluster_attribute_path, neighbor_rows)
-from custom_components.threadsense.coordinator import ThreadSenseCoordinator
+from custom_components.threadsense.coordinator import (
+    CAPTURE_MAX_SECONDS, CAPTURE_MIN_SECONDS, ThreadSenseCoordinator)
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -770,3 +772,103 @@ async def test_room_model_states_hint_empty_capture_after_occupied_reference(tmp
 
     model._baseline.extend([0.1] * model.min_baseline)
     assert coordinator.room_model_states()["kitchen"]["next_step"] is None
+
+
+async def test_orphaned_uncalibrated_models_are_pruned_but_calibrated_kept(tmp_path):
+    # demo_room-style leftovers (not configured, no links, never calibrated)
+    # are dropped on load; a calibrated model for a removed room is kept.
+    from custom_components.threadsense.core.model import RoomPresenceModel
+
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)),
+                                      _FakeMatterClient(),
+                                      link_rooms="", room_areas=["kitchen"])
+    orphan = RoomPresenceModel(room_id="demo_room")
+    orphan._baseline.append(0.1)
+    calibrated = RoomPresenceModel(room_id="removed_room")
+    calibrated._baseline.extend([0.1] * calibrated.min_baseline)
+    coordinator.room_models = {"demo_room": orphan, "removed_room": calibrated,
+                               "kitchen": RoomPresenceModel(room_id="kitchen")}
+
+    coordinator._prune_orphaned_models()
+
+    assert "demo_room" not in coordinator.room_models
+    assert "removed_room" in coordinator.room_models
+    assert "kitchen" in coordinator.room_models
+
+
+async def test_capture_session_waits_for_min_duration_and_link_updates(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()  # seed link -> room mapping
+    model = coordinator._model_for("kitchen")
+    model.min_baseline = 3
+
+    coordinator.request_baseline_capture("kitchen", "empty")
+    session = coordinator._capture_sessions["kitchen"]
+    assert session["kind"] == "empty"
+
+    # Enough buffered samples but the session is still young: no commit.
+    for _ in range(3):
+        await coordinator._async_update_data()
+    assert len(model._capture_buffer) >= 3
+    assert model.state == "capturing"
+
+    # Past the minimum duration, but no room link reported a fresh value yet.
+    session["started"] = time.monotonic() - CAPTURE_MIN_SECONDS - 1
+    await coordinator._async_update_data()
+    assert model.state == "capturing"
+    state = coordinator.room_model_states()["kitchen"]
+    assert state["capture_links_total"] == 1
+    assert state["capture_links_covered"] == 0
+
+    # The device finally reports a changed neighbor row -> coverage met.
+    client.tables = {5: [_row(last=-70)]}
+    await coordinator._async_update_data()
+    assert model.state == "ready"
+    assert len(model._baseline) >= 3
+    assert "kitchen" not in coordinator._capture_sessions
+
+
+async def test_capture_session_commits_partial_after_max_duration(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+    model = coordinator._model_for("kitchen")
+    model.min_baseline = 3
+    coordinator.request_baseline_capture("kitchen", "empty")
+    for _ in range(3):
+        await coordinator._async_update_data()
+
+    # Max duration reached with zero link coverage: commit anyway, flagged.
+    coordinator._capture_sessions["kitchen"]["started"] = (
+        time.monotonic() - CAPTURE_MAX_SECONDS - 1)
+    await coordinator._async_update_data()
+    assert model.state == "ready"
+    assert "partial_coverage" in model.last_reason
+
+
+async def test_capture_request_and_abort_never_wipe_existing_reference(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+    model = coordinator._model_for("kitchen")
+    model.min_baseline = 3
+    model._baseline.extend([0.1] * 3)
+    model.state = "ready"
+
+    coordinator.request_baseline_capture("kitchen", "occupied")
+    # Requesting a session must not clear the calibrated baseline.
+    assert list(model._baseline) == [0.1] * 3
+    for _ in range(3):
+        await coordinator._async_update_data()
+    assert len(model._capture_buffer) == 3
+
+    coordinator.abort_room_capture("kitchen")
+    assert model.state == "ready"
+    assert list(model._baseline) == [0.1] * 3
+    assert len(model._occupied) == 0
+    assert "kitchen" not in coordinator._capture_sessions
+    assert model.last_reason == "capture_aborted"

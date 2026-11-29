@@ -1,4 +1,6 @@
 """Tests for the per-room presence model."""
+from collections import deque
+
 from custom_components.threadsense.core.model import (
     MODEL_VERSION,
     RoomPresenceModel,
@@ -15,6 +17,8 @@ def test_model_stays_unknown_until_baseline_ready():
     out = _feed(m, [0.05] * 4)
     assert all(o["label"] == "unknown" for o in out)
     assert out[-1]["model_state"] == "capturing"
+    m.update(0.05, eligible=True)
+    m.complete_capture()
     out = m.update(0.05, eligible=True)
     assert out["model_state"] == "ready"
     assert out["label"] in {"clear", "occupied"}
@@ -27,6 +31,10 @@ def test_capture_window_marks_baseline_and_scores_deviations():
     assert m.state == "capturing"
     for _ in range(5):
         m.update(0.02, eligible=True)
+    # Samples stay buffered until the session commits; a stray press can no
+    # longer wipe the reference.
+    assert m.state == "capturing"
+    m.complete_capture()
     assert m.state == "ready"
     # A large sustained deviation must score as occupied.
     out = m.update(0.9, eligible=True)
@@ -42,6 +50,7 @@ def test_ineligible_samples_freeze_learning_and_eventually_stale():
     m.request_capture("empty")
     for _ in range(3):
         m.update(0.05, eligible=True)
+    m.complete_capture()
     assert m.state == "ready"
     for _ in range(4):
         out = m.update(None, eligible=False)
@@ -58,6 +67,7 @@ def test_drift_track_never_learns_anomalous_values():
     m.request_capture("empty")
     for _ in range(5):
         m.update(0.02, eligible=True)
+    m.complete_capture()
     before = list(m._baseline)
     # Occupied-like values must not enter the baseline.
     for _ in range(10):
@@ -70,6 +80,7 @@ def _empty_room_model(rng):
     m.request_capture("empty")
     for _ in range(m.min_baseline):
         m.update(0.5 + rng.gauss(0, 0.1), eligible=True)
+    m.complete_capture()
     return m
 
 
@@ -99,6 +110,7 @@ def test_drift_track_follows_slow_drift_in_both_directions():
         m.request_capture("empty")
         for _ in range(5):
             m.update(0.5, eligible=True)
+        m.complete_capture()
         level = 0.5
         for _ in range(200):
             level += step
@@ -121,6 +133,7 @@ def test_serialization_roundtrip():
     m.request_capture()
     for _ in range(5):
         m.update(0.03, eligible=True)
+    m.complete_capture()
     m2 = RoomPresenceModel.from_dict(m.to_dict())
     assert m2.room_id == "r"
     assert m2.state == "ready"
@@ -135,11 +148,13 @@ def test_occupied_reference_improves_two_point_classification():
     m.request_capture("empty")
     for _ in range(5):
         m.update(0.02, eligible=True)
+    m.complete_capture()
     assert m.state == "ready"
     # Occupied calibration window.
     m.request_capture("occupied")
     for _ in range(5):
         m.update(0.9, eligible=True)
+    m.complete_capture()
     assert m.occupied_reference_ready
     # Values near the occupied reference must classify occupied even though
     # they are far above the *empty* baseline too.
@@ -155,9 +170,11 @@ def test_occupied_capture_does_not_replace_empty_baseline():
     m.request_capture("empty")
     for _ in range(5):
         m.update(0.02, eligible=True)
+    m.complete_capture()
     m.request_capture("occupied")
     for _ in range(5):
         m.update(0.9, eligible=True)
+    m.complete_capture()
     # Empty baseline must still be intact: mid-range values stay clear-ish,
     # not instantly occupied.
     out = m.update(0.4, eligible=True)
@@ -169,20 +186,61 @@ def test_capture_kind_roundtrip():
     m.request_capture("occupied")
     for _ in range(3):
         m.update(0.8, eligible=True)
+    m.complete_capture()
     m2 = RoomPresenceModel.from_dict(m.to_dict())
     assert m2.occupied_reference_ready
     assert len(m2._baseline) == 0  # occupied capture never fills empty baseline
 
 
-def test_empty_recalibration_replaces_old_baseline():
+def test_recalibration_appends_session_samples_instead_of_wiping():
+    # A new measurement session extends the reference; the rolling window
+    # slides old samples out naturally instead of resetting to zero.
     m = RoomPresenceModel(room_id="r", min_baseline=5)
     m.request_capture("empty")
     for _ in range(5):
         m.update(0.02, eligible=True)
+    m.complete_capture()
     m.request_capture("empty")
     for _ in range(5):
         m.update(0.4, eligible=True)
-    assert list(m._baseline) == [0.4] * 5
+    m.complete_capture()
+    assert list(m._baseline) == [0.02] * 5 + [0.4] * 5
+
+
+def test_abort_capture_discards_buffer_and_keeps_reference():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(5):
+        m.update(0.02, eligible=True)
+    m.complete_capture()
+    before = list(m._baseline)
+
+    m.request_capture("occupied")
+    for _ in range(3):
+        m.update(0.9, eligible=True)
+    m.abort_capture()
+    assert m.state == "ready"
+    assert list(m._baseline) == before
+    assert len(m._occupied) == 0
+    assert m._capture_buffer == deque()
+
+
+def test_request_capture_keeps_reference_until_session_commits():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(5):
+        m.update(0.02, eligible=True)
+    m.complete_capture()
+
+    m.request_capture("empty")
+    # Mid-session the old baseline is still intact and scoring continues
+    # against it only after commit; the buffer holds new samples separately.
+    for _ in range(3):
+        m.update(0.4, eligible=True)
+    assert list(m._baseline) == [0.02] * 5
+    assert len(m._capture_buffer) == 3
+    m.complete_capture()
+    assert list(m._baseline) == [0.02] * 5 + [0.4] * 3
 
 
 def test_occupied_capture_without_empty_baseline_stays_unknown():
@@ -190,6 +248,7 @@ def test_occupied_capture_without_empty_baseline_stays_unknown():
     m.request_capture("occupied")
     for _ in range(3):
         m.update(0.9, eligible=True)
+    m.complete_capture()
     assert m.state == "learning"
     out = m.update(0.9, eligible=True)
     assert out["label"] == "unknown"
@@ -197,6 +256,7 @@ def test_occupied_capture_without_empty_baseline_stays_unknown():
     m.request_capture("empty")
     for _ in range(3):
         m.update(0.05, eligible=True)
+    m.complete_capture()
     assert m.state == "ready"
 
 
@@ -205,6 +265,7 @@ def test_last_eval_exposes_score_inputs_for_transparency():
     m.request_capture("empty")
     for _ in range(3):
         m.update(0.1, eligible=True)
+    m.complete_capture()
     assert m.state == "ready"
 
     out = m.update(0.1, eligible=True)

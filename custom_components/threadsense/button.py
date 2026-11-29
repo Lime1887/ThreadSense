@@ -15,6 +15,7 @@ from .core.rooms import entity_rooms
 _KINDS = {
     "empty": ("capture_baseline", "Capture empty baseline"),
     "occupied": ("capture_occupied", "Capture occupied baseline"),
+    "abort": ("abort_capture", "Abort capture"),
     "reset": ("reset_model", "Reset model"),
 }
 
@@ -49,6 +50,8 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
     async def async_press(self) -> None:
         if self._kind == "reset":
             self.coordinator.reset_room_model(self._room_id)
+        elif self._kind == "abort":
+            self.coordinator.abort_room_capture(self._room_id)
         else:
             self.coordinator.request_baseline_capture(self._room_id, self._kind)
 
@@ -69,6 +72,15 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
                 "baseline_samples": room_state.get("baseline_samples", 0),
                 "occupied_samples": room_state.get("occupied_samples", 0),
                 "capture_remaining": room_state.get("capture_remaining"),
+                "capture_samples": room_state.get("capture_samples"),
+                # Session progress: elapsed vs. required minutes, and how
+                # many of the room's links have reported fresh diagnostics.
+                "capture_elapsed_seconds": room_state.get(
+                    "capture_elapsed_seconds"),
+                "capture_min_seconds": room_state.get("capture_min_seconds"),
+                "capture_links_covered": room_state.get(
+                    "capture_links_covered"),
+                "capture_links_total": room_state.get("capture_links_total"),
                 "stale_links": room_state.get("stale_links", 0),
                 "basis": "unvalidated heuristic",
                 "simulated": data.get("simulated", False)}

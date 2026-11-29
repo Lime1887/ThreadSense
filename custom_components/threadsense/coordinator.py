@@ -5,6 +5,7 @@ import asyncio
 from datetime import timedelta
 import json
 import logging
+import math
 import time
 
 import aiohttp
@@ -33,8 +34,9 @@ from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
 from .core.model import MODEL_VERSION, RoomPresenceModel
-from .core.rooms import (configured_room_ids, entry_value, normalize_room_id,
-                         resolve_link_room, room_link_assignments)
+from .core.rooms import (configured_room_ids, entity_rooms, entry_value,
+                         normalize_room_id, resolve_link_room,
+                         room_link_assignments)
 from .core.samples import RoomState
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,6 +89,12 @@ MATTER_REFRESH_TIMEOUT = 8.0
 # static, so each node is queried once (failures retried after a delay).
 NODE_IDENTITY_PER_POLL = 4
 NODE_IDENTITY_RETRY_SECONDS = 300.0
+# Measurement sessions: a capture must run at least this long and have this
+# fraction of the room's links report a fresh value change before it may
+# commit; after the max duration it commits anyway, flagged partial.
+CAPTURE_MIN_SECONDS = 600.0
+CAPTURE_MAX_SECONDS = 3600.0
+CAPTURE_MIN_LINK_COVERAGE = 0.8
 
 
 def _mac_ext_candidates(mac: object) -> list[int]:
@@ -141,6 +149,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # once via node_diagnostics(); _node_identity_failed throttles retries.
         self._node_identity: dict[int, dict] = {}
         self._node_identity_failed: dict[int, float] = {}
+        # room_id -> {"started", "kind", "link_updates"} for running
+        # measurement sessions; transient, re-registered after restarts.
+        self._capture_sessions: dict[str, dict] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -243,6 +254,29 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     self.room_models[str(room_id)] = RoomPresenceModel.from_dict(model_data)
                 except (TypeError, ValueError):
                     _LOGGER.debug("skipping malformed stored model for %s", room_id)
+        self._prune_orphaned_models()
+
+    def _prune_orphaned_models(self) -> None:
+        """Drop stored models for rooms that no longer exist anywhere.
+
+        A model is orphaned when its room is neither a configured/entity room
+        nor referenced by link assignments, and it never collected a full
+        reference — typically leftovers like ``demo_room``. Calibrated models
+        are always kept: removing a room from the config does not silently
+        destroy work the user may re-add later.
+        """
+        try:
+            keep = set(entity_rooms(self.entry)) | set(self.link_rooms.values())
+        except Exception:  # noqa: BLE001 - never break model loading
+            return
+        for room_id in list(self.room_models):
+            model = self.room_models[room_id]
+            if (room_id not in keep and model.state != "capturing"
+                    and len(model._baseline) < model.min_baseline
+                    and len(model._occupied) < model.min_baseline):
+                del self.room_models[room_id]
+                self._models_dirty = True
+                _LOGGER.info("pruned orphaned room model %s", room_id)
 
     async def _save_models(self, *, force: bool = False) -> None:
         if not self._models_dirty:
@@ -285,7 +319,34 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         ``kind="empty"`` requires the room to be empty; ``kind="occupied"``
         requires someone to be present. Both are explicit declarations.
         """
-        self._model_for(room_id).request_capture(kind)
+        model = self._model_for(room_id)
+        model.request_capture(kind)
+        self._capture_sessions[room_id] = self._start_capture_session(room_id, kind)
+        self._models_dirty = True
+        self._schedule_model_save()
+
+    def _start_capture_session(self, room_id: str, kind: str) -> dict:
+        """Snapshot the room's links and their update counters.
+
+        Completion requires each covered link's ``updates`` counter to have
+        increased during the session — proof the device actually reported
+        fresh diagnostics, not just that we re-polled the same values.
+        """
+        link_updates = {}
+        if self._is_matter():
+            updates = self.matter_reader.updates
+            for link_id, room in self._last_link_rooms.items():
+                if room == room_id:
+                    link_updates[link_id] = updates.get(link_id, 0)
+        return {"started": time.monotonic(), "kind": kind,
+                "link_updates": link_updates}
+
+    def abort_room_capture(self, room_id: str) -> None:
+        """User-cancelled measurement session: buffer discarded, reference kept."""
+        model = self.room_models.get(room_id)
+        if model is not None:
+            model.abort_capture()
+        self._capture_sessions.pop(room_id, None)
         self._models_dirty = True
         self._schedule_model_save()
 
@@ -303,12 +364,24 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             room = self._last_link_rooms.get(link_id)
             if room and "stale" in state.flags:
                 stale_by_room[room] = stale_by_room.get(room, 0) + 1
-        return {rid: {"state": m.state, "capture_kind": m.capture_kind,
+        states = {}
+        for rid, m in self.room_models.items():
+            session = self._capture_sessions.get(rid)
+            covered = total = elapsed = None
+            if session is not None:
+                elapsed = round(time.monotonic() - session["started"], 1)
+                covered, total = self._capture_coverage(rid, session)
+            states[rid] = {"state": m.state, "capture_kind": m.capture_kind,
                       "baseline_samples": len(m._baseline),
                       "occupied_samples": len(m._occupied),
                       "occupied_reference": m.occupied_reference_ready,
                       "min_baseline": m.min_baseline,
                       "capture_remaining": m._capture_remaining,
+                      "capture_samples": len(m._capture_buffer),
+                      "capture_elapsed_seconds": elapsed,
+                      "capture_min_seconds": CAPTURE_MIN_SECONDS,
+                      "capture_links_covered": covered,
+                      "capture_links_total": total,
                       "stale_links": stale_by_room.get(rid, 0),
                       # An occupied reference without an empty baseline can
                       # never score; tell the user which capture comes next.
@@ -320,7 +393,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       # explained: value vs. baseline in robust-SD units.
                       "eval": m.last_eval,
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
-                for rid, m in self.room_models.items()}
+        return states
 
     def _room_link_stats(self) -> dict:
         """Per-room link coverage: totals, stale count and change cadence.
@@ -414,6 +487,42 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                            None, ("no_links_assigned",))
         return rooms
 
+    def _capture_coverage(self, room_id: str, session: dict) -> tuple[int, int]:
+        """(covered, total) room links that reported a fresh value this session."""
+        current = self.matter_reader.updates if self._is_matter() else {}
+        covered = total = 0
+        for link_id, start_count in session["link_updates"].items():
+            total += 1
+            if current.get(link_id, 0) > start_count:
+                covered += 1
+        return covered, total
+
+    def _maybe_complete_capture(self, room_id: str, model: RoomPresenceModel) -> None:
+        """Commit a measurement session once duration, samples and link
+        coverage requirements are met (or the max duration forces it)."""
+        session = self._capture_sessions.get(room_id)
+        if session is None:
+            # Capture state survived a restart: re-register with a fresh
+            # timer and link snapshot rather than losing the session.
+            session = self._start_capture_session(room_id, model.capture_kind)
+            self._capture_sessions[room_id] = session
+        elapsed = time.monotonic() - session["started"]
+        if elapsed < CAPTURE_MIN_SECONDS:
+            return
+        if len(model._capture_buffer) < model.min_baseline:
+            return
+        covered, total = self._capture_coverage(room_id, session)
+        required = (math.ceil(total * CAPTURE_MIN_LINK_COVERAGE)
+                    if total else 0)
+        if covered < required and elapsed < CAPTURE_MAX_SECONDS:
+            return
+        partial = covered < required
+        model.complete_capture()
+        if partial:
+            model.last_reason = f"{session['kind']}_capture_complete_partial_coverage"
+        self._capture_sessions.pop(room_id, None)
+        self._models_dirty = True
+
     def _apply_room_models(self, raw_rooms: dict[str, RoomState], *, eligible: bool) -> dict[str, RoomState]:
         """Pass each room's aggregate score through its presence model."""
         result: dict[str, RoomState] = {}
@@ -428,8 +537,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             if (self._auto_baseline() and room_id != UNASSIGNED_ROOM
                     and model.state == "learning" and sample_eligible):
                 model.request_capture()
+                self._capture_sessions[room_id] = self._start_capture_session(
+                    room_id, "empty")
                 self._models_dirty = True
             out = model.update(value, eligible=sample_eligible)
+            if model.state == "capturing":
+                self._maybe_complete_capture(room_id, model)
             result[room_id] = RoomState(
                 room_id=room_id,
                 probability=out["probability"],
