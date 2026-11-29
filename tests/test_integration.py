@@ -169,6 +169,45 @@ async def test_options_flow_shows_form_with_current_values():
     assert shown["step_id"] == "init"
 
 
+async def test_options_flow_rejects_non_http_feed_url():
+    entry = _entry(data={"source": "thread_neighbor_feed",
+                         "diagnostics_url": "http://feed.local/feed.json"})
+    flow = _options_flow(entry)
+    shown = await flow.async_step_init({
+        "diagnostics_url": "ftp://evil.example/feed",
+        "link_rooms": "", "room_areas": [], "scan_interval": 5,
+        "occupied_threshold": 0.55, "auto_baseline": False,
+    })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["errors"]["base"] == "invalid_feed_url"
+
+    created = await flow.async_step_init({
+        "diagnostics_url": "  http://feed.local/feed.json  ",
+        "link_rooms": "", "room_areas": [], "scan_interval": 5,
+        "occupied_threshold": 0.55, "auto_baseline": False,
+    })
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["data"]["diagnostics_url"] == "http://feed.local/feed.json"
+
+
+async def test_config_flow_details_without_pending_restarts_user_step():
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_loaded_entries=lambda _d: [],
+            async_entries=lambda domain: [],
+            async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+            flow=SimpleNamespace(async_progress_by_handler=lambda *a, **k: []),
+        ),
+    )
+    flow.handler = "threadsense"
+    flow.flow_id = "flow-test"
+    flow.context = {}
+    result = await flow.async_step_details({"room_areas": []})
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"
+
+
 async def test_config_flow_details_step_creates_entry_with_rooms():
     flow = ThreadSenseConfigFlow()
     flow.hass = SimpleNamespace(
@@ -437,3 +476,34 @@ async def test_room_context_includes_entities_via_device_area(tmp_path, monkeypa
     entities = context["kitchen"]["entities"]
     assert entities["binary_sensor.kitchen_door"]["state"] == "on"
     assert "binary_sensor.other_door" not in entities
+
+
+async def test_room_entity_attributes_do_not_raise(tmp_path):
+    """Regression: _room_details referenced an undefined ``room`` variable,
+    which made every state-attribute write raise NameError in production."""
+    from custom_components.threadsense.sensor import (
+        ThreadSenseRoomScoreSensor, ThreadSenseRoomStateSensor,
+        ThreadSenseCalibrationSensor, _room_details)
+    from custom_components.threadsense.binary_sensor import ThreadSenseRoomOccupancy
+
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(data={"room_areas": ["kitchen"]})
+    coordinator = _coordinator(hass, entry)
+    coordinator.data = {"status": "measured", "rooms": {}, "links": {},
+                        "link_rooms": {}, "room_links": {}, "simulated": False}
+
+    for ent in (ThreadSenseRoomScoreSensor(coordinator, entry, "kitchen", "Kitchen"),
+                ThreadSenseRoomStateSensor(coordinator, entry, "kitchen", "Kitchen"),
+                ThreadSenseCalibrationSensor(coordinator, entry, "kitchen", "Kitchen"),
+                ThreadSenseRoomOccupancy(coordinator, entry, "kitchen", "Kitchen")):
+        attrs = ent.extra_state_attributes
+        assert attrs["room"] == "kitchen"
+        # Score/state/occupancy carry capture_status; calibration carries
+        # the equivalent instruction/detail/last_capture_result keys.
+        assert ("capture_status" in attrs) or ("instruction" in attrs)
+    # And with a populated room carrying top_links.
+    coordinator.data["rooms"]["kitchen"] = RoomState(
+        "kitchen", 0.5, "clear", "heuristic", 2, 0.9, None, (),
+        top_links=(("matter-5:1", 0.7),))
+    details = _room_details(coordinator, coordinator.data, "kitchen")
+    assert details["top_links"] == [{"link": "matter-5:1", "weight": 0.7}]

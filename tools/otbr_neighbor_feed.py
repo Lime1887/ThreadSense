@@ -322,7 +322,10 @@ def serve(factory: Callable[[], dict[str, Any]], host: str, port: int,
         def log_message(self, fmt: str, *log_args: Any) -> None:
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % log_args))
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class _FeedHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True  # don't let a stuck client block shutdown
+
+    server = _FeedHTTPServer((host, port), Handler)
     sys.stderr.write(f"serving ThreadSense feed on http://{host}:{port}/feed.json\n")
     try:
         server.serve_forever()

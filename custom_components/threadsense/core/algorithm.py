@@ -42,11 +42,15 @@ class LinkProcessor:
             raise ValueError("baseline_window must cover minimum_samples and history_window >= 2")
         self._baseline: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self.baseline_window))
         self._history: dict[str, deque[SignalSample]] = defaultdict(lambda: deque(maxlen=self.history_window))
+        # link_id -> "rssi" | "lqi": the two scales (dBm vs. 0-255) overlap,
+        # so a link that switches between them must restart, not blend.
+        self._units: dict[str, str] = {}
 
     def forget(self, link_id: str) -> None:
         """Drop all state for a link that is no longer observed."""
         self._baseline.pop(link_id, None)
         self._history.pop(link_id, None)
+        self._units.pop(link_id, None)
 
     @property
     def tracked_links(self) -> int:
@@ -56,6 +60,15 @@ class LinkProcessor:
         value = sample.rssi_dbm if sample.rssi_dbm is not None else float(sample.lqi)
         history = self._history[sample.link_id]
         baseline_values = self._baseline[sample.link_id]
+        unit = "rssi" if sample.rssi_dbm is not None else "lqi"
+        unit_changed = self._units.get(sample.link_id) not in (None, unit)
+        if unit_changed:
+            # RSSI (dBm) and LQI (0-255) are different scales that overlap;
+            # mixing them in one baseline fabricates deviations. Restart this
+            # link's statistics honestly instead of blending units.
+            baseline_values.clear()
+            history.clear()
+        self._units[sample.link_id] = unit
         center, raw_mad = robust_mad(baseline_values)
         # Robust standardized residual; an epsilon prevents division by zero.
         deviation = None if center is None or len(baseline_values) < self.minimum_samples else (value - center) / max(MAD_SCALE * (raw_mad or 0.0), 1.0)
@@ -68,6 +81,8 @@ class LinkProcessor:
         quality = self._sample_quality(history)
         b, mad = robust_mad(baseline_values)
         flags = list(sample.quality_flags)
+        if unit_changed:
+            flags.append("signal_unit_changed")
         if len(baseline_values) < self.minimum_samples:
             flags.append("baseline_learning")
         if quality < 0.5:

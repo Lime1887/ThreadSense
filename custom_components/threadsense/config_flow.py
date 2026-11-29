@@ -37,6 +37,8 @@ def discovered_feed_url(host, port, raw_path) -> str | None:
     """
     if isinstance(raw_path, bytes):
         raw_path = raw_path.decode("utf-8", "replace")
+    if isinstance(host, bytes):
+        host = host.decode("utf-8", "replace")
     path = raw_path if (isinstance(raw_path, str) and _SAFE_FEED_PATH.fullmatch(raw_path)
                         and "//" not in raw_path) else DEFAULT_FEED_PATH
     host = str(host or "").rstrip(".").strip("[]")
@@ -201,6 +203,10 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_details(self, user_input=None):
         """Pick the rooms (HA areas) and, for the feed source, its URL."""
         pending = self._pending()
+        if CONF_NAME not in pending:
+            # Reached without the user step (e.g. a restarted flow); restart
+            # cleanly instead of crashing on a missing entry title.
+            return await self.async_step_user()
         source = pending.get(CONF_SOURCE, MATTER_SOURCE)
         errors = {}
         if user_input is not None:
@@ -254,13 +260,33 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
     def _value(self, key, default=None):
         return entry_value(self.config_entry, key, default)
 
+    @staticmethod
+    def _valid_feed_url(url: str) -> bool | None:
+        """``None`` = empty (allowed: reports unavailable), else scheme check."""
+        if not url:
+            return None
+        return url.startswith(("http://", "https://"))
+
     async def async_step_init(self, user_input=None):
+        errors = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            source = self._value(CONF_SOURCE, MATTER_SOURCE)
+            if source == FEED_SOURCE:
+                url = (user_input.get(CONF_DIAGNOSTICS_URL) or "").strip()
+                valid = self._valid_feed_url(url)
+                if valid is False:
+                    errors["base"] = "invalid_feed_url"
+                else:
+                    user_input = {**user_input, CONF_DIAGNOSTICS_URL: url}
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
         source = self._value(CONF_SOURCE, MATTER_SOURCE)
         is_feed = source == FEED_SOURCE
+        areas = self._value(CONF_ROOM_AREAS, []) or []
+        if isinstance(areas, str):
+            areas = [areas]
         schema_dict = {
-            vol.Optional(CONF_ROOM_AREAS, default=list(self._value(CONF_ROOM_AREAS, []) or [])):
+            vol.Optional(CONF_ROOM_AREAS, default=list(areas)):
                 selector.AreaSelector(selector.AreaSelectorConfig(multiple=True)),
             _opt(CONF_LINK_ROOMS, default=self._value(CONF_LINK_ROOMS, "")): str,
             _scan_interval_key(self._value(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)): _SCAN_INTERVAL_VALUE,
@@ -271,6 +297,7 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
             schema_dict[vol.Required(CONF_DIAGNOSTICS_URL,
                                      default=self._value(CONF_DIAGNOSTICS_URL, ""))] = str
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema_dict),
+                                    errors=errors,
                                     description_placeholders={
                                         "room_areas_hint": _ROOM_AREAS_HINT,
                                         "link_rooms_hint": _LINK_ROOMS_HINT,

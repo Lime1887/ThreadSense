@@ -30,6 +30,9 @@
     }
   },
   "options": {
+    "error": {
+      "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://."
+    },
     "step": {
       "init": {
         "title": "ThreadSense options",

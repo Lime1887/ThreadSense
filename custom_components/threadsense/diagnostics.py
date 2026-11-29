@@ -5,7 +5,8 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
 
-TO_REDACT = {"host", "token", "password", "credentials"}
+TO_REDACT = {"host", "token", "password", "credentials",
+             "url", "feed_url", "diagnostics_url"}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry):

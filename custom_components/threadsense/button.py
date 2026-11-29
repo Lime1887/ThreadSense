@@ -1,6 +1,8 @@
 """Per-room baseline control buttons (empty/occupied calibration, reset)."""
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -10,7 +12,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .areas import room_label
 from .const import DOMAIN
 from .core.model import MODEL_VERSION, capture_status
-from .core.rooms import entity_rooms
+from .core.rooms import safe_entity_rooms
+
+_LOGGER = logging.getLogger(__name__)
 
 _KINDS = {
     "empty": ("capture_baseline", "Capture empty baseline"),
@@ -23,12 +27,17 @@ _KINDS = {
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
     entities = []
-    for room in entity_rooms(entry):
+    for room in safe_entity_rooms(entry):
         if room == "unassigned":
             continue
         label = room_label(hass, room)
         for kind in _KINDS:
-            entities.append(ThreadSenseBaselineButton(coordinator, entry, room, label, kind))
+            try:
+                entities.append(ThreadSenseBaselineButton(
+                    coordinator, entry, room, label, kind))
+            except Exception:  # noqa: BLE001 - one bad room must not orphan all
+                _LOGGER.exception("failed to create %s button for room %s",
+                                  kind, room)
     async_add_entities(entities)
 
 

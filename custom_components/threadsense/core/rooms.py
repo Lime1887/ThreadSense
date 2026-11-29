@@ -134,3 +134,15 @@ def entity_rooms(entry) -> list[str]:
     if (matter_source or mapping or len(result) > 1) and "unassigned" not in result:
         result.append("unassigned")
     return result
+
+
+def safe_entity_rooms(entry) -> list[str]:
+    """``entity_rooms`` that can never raise.
+
+    Platform setup uses this so a malformed config entry degrades to the
+    ``unassigned`` bucket instead of orphaning every entity on reload.
+    """
+    try:
+        return entity_rooms(entry)
+    except Exception:  # noqa: BLE001 - entity creation must not fail wholesale
+        return ["unassigned"]

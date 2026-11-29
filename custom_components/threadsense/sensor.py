@@ -1,6 +1,8 @@
 """ThreadSense numeric entities."""
 from __future__ import annotations
 
+import logging
+
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE
@@ -11,23 +13,29 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
 from .core.model import capture_status
-from .core.rooms import entity_rooms
+from .core.rooms import safe_entity_rooms
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    rooms = entity_rooms(entry)
+    rooms = safe_entity_rooms(entry)
     labels = {room: room_label(hass, room) for room in rooms}
     entities = [ThreadSenseQualitySensor(coordinator, entry)]
+    area_pairs = []
     for room in rooms:
-        entities.append(ThreadSenseRoomScoreSensor(coordinator, entry, room, labels[room]))
-        entities.append(ThreadSenseRoomStateSensor(coordinator, entry, room, labels[room]))
-        entities.append(ThreadSenseCalibrationSensor(coordinator, entry, room, labels[room]))
+        for kind, cls in (("score", ThreadSenseRoomScoreSensor),
+                          ("state", ThreadSenseRoomStateSensor),
+                          ("calibration", ThreadSenseCalibrationSensor)):
+            try:
+                entities.append(cls(coordinator, entry, room, labels[room]))
+                area_pairs.append((f"{entry.entry_id}_{_entity_key(room, kind)}", room))
+            except Exception:  # noqa: BLE001 - one bad room must not orphan all
+                _LOGGER.exception("failed to create %s for room %s",
+                                  cls.__name__, room)
     async_add_entities(entities)
-    hass.async_create_task(async_assign_room_areas(
-        hass, "sensor", DOMAIN,
-        [(f"{entry.entry_id}_{_entity_key(room, kind)}", room)
-         for room in rooms for kind in ("score", "state", "calibration")]))
+    hass.async_create_task(async_assign_room_areas(hass, "sensor", DOMAIN, area_pairs))
 
 
 def _entity_key(room_id: str, kind: str) -> str:
@@ -40,6 +48,7 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
              else {}).get(room_id, {})
     status = capture_status(model)
     links = (data.get("room_links") or {}).get(room_id, {})
+    room = (data.get("rooms") or {}).get(room_id)
     return {
         "capture_status": status["status"],
         "capture_instruction": status["instruction"],

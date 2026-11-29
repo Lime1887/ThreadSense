@@ -1,4 +1,6 @@
 """ThreadSense per-room occupancy classification entities."""
+import logging
+
 from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySensorDeviceClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -7,18 +9,27 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
 from .const import DOMAIN
-from .core.rooms import entity_rooms
+from .core.rooms import safe_entity_rooms
 from .sensor import _room_details
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    rooms = entity_rooms(entry)
-    async_add_entities([ThreadSenseRoomOccupancy(coordinator, entry, room, room_label(hass, room))
-                        for room in rooms])
+    rooms = safe_entity_rooms(entry)
+    entities = []
+    area_pairs = []
+    for room in rooms:
+        try:
+            entities.append(ThreadSenseRoomOccupancy(
+                coordinator, entry, room, room_label(hass, room)))
+            area_pairs.append((f"{entry.entry_id}_{_occupancy_key(room)}", room))
+        except Exception:  # noqa: BLE001 - one bad room must not orphan all
+            _LOGGER.exception("failed to create occupancy sensor for room %s", room)
+    async_add_entities(entities)
     hass.async_create_task(async_assign_room_areas(
-        hass, "binary_sensor", DOMAIN,
-        [(f"{entry.entry_id}_{_occupancy_key(room)}", room) for room in rooms]))
+        hass, "binary_sensor", DOMAIN, area_pairs))
 
 
 def _occupancy_key(room_id: str) -> str:

@@ -91,6 +91,27 @@ def test_step_on_one_link_among_many_quiet_links_is_detected():
     assert labels.count("occupied") >= 0.8 * len(labels)
 
 
+def test_signal_unit_switch_restarts_link_statistics():
+    # A link that reports RSSI (dBm) on some polls and only LQI (0-255) on
+    # others must not blend the two scales in one baseline: the second scale
+    # would fabricate huge deviations. The unit switch resets the link's
+    # statistics and flags the transition.
+    processor = LinkProcessor()
+    for i in range(10):
+        processor.add(sample(-60 + (i % 2), i))
+    switched = processor.add(SignalSample(
+        "test", "link-a",
+        datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=10),
+        lqi=200.0))
+    assert "signal_unit_changed" in switched.flags
+    assert "baseline_learning" in switched.flags
+    assert switched.baseline == 200.0
+    # And switching back to RSSI resets again rather than reusing LQI stats.
+    back = processor.add(sample(-60, 11))
+    assert "signal_unit_changed" in back.flags
+    assert back.baseline == -60.0
+
+
 def test_occupancy_without_features_is_unknown_not_clear():
     state = infer_shadow_occupancy("room", [])
     assert state.probability is None
