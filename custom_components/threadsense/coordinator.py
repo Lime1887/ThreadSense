@@ -260,10 +260,19 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._schedule_model_save()
 
     def room_model_states(self) -> dict[str, dict]:
+        # Links whose neighbor rows carry the ``stale`` flag (the device has
+        # not been heard from for a long time) cannot feed a capture; expose
+        # the count so a room stuck in ``capturing`` shows why.
+        stale_by_room: dict[str, int] = {}
+        for link_id, state in self.links.items():
+            room = self._last_link_rooms.get(link_id)
+            if room and "stale" in state.flags:
+                stale_by_room[room] = stale_by_room.get(room, 0) + 1
         return {rid: {"state": m.state, "capture_kind": m.capture_kind,
                       "baseline_samples": len(m._baseline),
                       "occupied_samples": len(m._occupied),
                       "occupied_reference": m.occupied_reference_ready,
+                      "stale_links": stale_by_room.get(rid, 0),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
                 for rid, m in self.room_models.items()}
 
@@ -422,8 +431,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         train the room model by themselves.
         """
         try:
+            from homeassistant.helpers import device_registry as dr
             from homeassistant.helpers import entity_registry as er
             registry = er.async_get(self.hass)
+            devices = dr.async_get(self.hass)
         except Exception:  # noqa: BLE001 - context is best-effort
             return {}
         context: dict[str, dict] = {}
@@ -437,12 +448,24 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             if not area_id:
                 continue
             try:
-                entity_ids = list(registry.async_entities_for_area(area_id))
+                entity_ids = set(registry.async_entities_for_area(area_id))
             except Exception:  # noqa: BLE001 - older registries lack the helper
-                entity_ids = [eid for eid, reg in getattr(registry, "entities", {}).items()
-                              if getattr(reg, "area_id", None) == area_id]
+                entity_ids = set()
+            # Most entities inherit their area from the device rather than
+            # carrying an explicit area_id, so include devices assigned to
+            # the area as well.
+            try:
+                area_device_ids = {device.id for device in
+                                   dr.async_entries_for_area(devices, area_id)}
+            except Exception:  # noqa: BLE001
+                area_device_ids = set()
+            if area_device_ids:
+                for entity_id, reg_entry in getattr(registry, "entities", {}).items():
+                    if (getattr(reg_entry, "area_id", None) in (None, area_id)
+                            and getattr(reg_entry, "device_id", None) in area_device_ids):
+                        entity_ids.add(entity_id)
             entities: dict[str, dict] = {}
-            for entity_id in entity_ids:
+            for entity_id in sorted(entity_ids):
                 if len(entities) >= self._CONTEXT_MAX_ENTITIES:
                     break
                 domain = entity_id.split(".", 1)[0]

@@ -402,3 +402,37 @@ async def test_auto_baseline_never_captures_the_unassigned_bucket(tmp_path):
     coordinator._apply_room_models({"unassigned": raw}, eligible=True)
 
     assert coordinator.room_models["unassigned"].state == "learning"
+
+
+async def test_room_context_includes_entities_via_device_area(tmp_path, monkeypatch):
+    """Entities that only inherit their area from the device must appear."""
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    area = SimpleNamespace(area_id="kitchen", name="Kitchen")
+    monkeypatch.setattr(ar, "async_get", lambda _h: SimpleNamespace(
+        async_list_areas=lambda: [area],
+        async_get_area=lambda aid: area if aid == "kitchen" else None))
+    monkeypatch.setattr(dr, "async_get", lambda _h: SimpleNamespace())
+    monkeypatch.setattr(dr, "async_entries_for_area",
+                        lambda _reg, _a: [SimpleNamespace(id="dev1")])
+    door = SimpleNamespace(area_id=None, device_id="dev1", platform="mqtt")
+    other = SimpleNamespace(area_id=None, device_id="dev9", platform="mqtt")
+    registry = SimpleNamespace(
+        async_entities_for_area=lambda _a: [],
+        entities={"binary_sensor.kitchen_door": door,
+                  "binary_sensor.other_door": other},
+        async_get=lambda _eid: door)
+    monkeypatch.setattr(er, "async_get", lambda _h: registry)
+
+    hass = HomeAssistant(str(tmp_path))
+    hass.states.async_set("binary_sensor.kitchen_door", "on", {})
+    hass.states.async_set("binary_sensor.other_door", "off", {})
+    coordinator = _coordinator(hass, _entry(data={"room_areas": ["kitchen"]}))
+
+    context = coordinator._room_context()
+
+    entities = context["kitchen"]["entities"]
+    assert entities["binary_sensor.kitchen_door"]["state"] == "on"
+    assert "binary_sensor.other_door" not in entities
