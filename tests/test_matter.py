@@ -872,3 +872,68 @@ async def test_capture_request_and_abort_never_wipe_existing_reference(tmp_path)
     assert len(model._occupied) == 0
     assert "kitchen" not in coordinator._capture_sessions
     assert model.last_reason == "capture_aborted"
+
+
+async def test_refresh_profile_switches_during_capture_sessions(tmp_path):
+    from custom_components.threadsense.coordinator import (
+        MATTER_NODE_REFRESH_CAPTURE_INTERVAL, MATTER_NODE_REFRESH_MIN_INTERVAL,
+        MATTER_REFRESH_PER_POLL, MATTER_REFRESH_PER_POLL_CAPTURE)
+
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)),
+                                      _FakeMatterClient())
+    interval, per_poll = coordinator._refresh_profile()
+    assert (interval, per_poll) == (MATTER_NODE_REFRESH_MIN_INTERVAL,
+                                    MATTER_REFRESH_PER_POLL)
+
+    coordinator._capture_sessions["kitchen"] = {"started": time.monotonic(),
+                                                "kind": "empty",
+                                                "link_updates": {}}
+    interval, per_poll = coordinator._refresh_profile()
+    assert (interval, per_poll) == (MATTER_NODE_REFRESH_CAPTURE_INTERVAL,
+                                    MATTER_REFRESH_PER_POLL_CAPTURE)
+
+
+async def test_orphaned_capturing_model_without_session_is_pruned(tmp_path):
+    # demo_room-style leftovers restored as "capturing" have no live session
+    # and can never collect links — they must not be protected forever.
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)),
+                                      _FakeMatterClient(),
+                                      link_rooms="", room_areas=["kitchen"])
+    orphan = coordinator._model_for("demo_room")
+    orphan.request_capture("empty")
+    orphan._capture_buffer.append(0.1)
+    coordinator.room_models["kitchen"] = coordinator._model_for("kitchen")
+
+    coordinator._prune_orphaned_models()
+
+    assert "demo_room" not in coordinator.room_models
+    # A capturing orphan WITH a live session is still protected.
+    orphan2 = coordinator._model_for("demo_room2")
+    orphan2.request_capture("empty")
+    coordinator._capture_sessions["demo_room2"] = {
+        "started": time.monotonic(), "kind": "empty", "link_updates": {}}
+    coordinator._prune_orphaned_models()
+    assert "demo_room2" in coordinator.room_models
+
+
+async def test_capture_session_times_out_when_links_never_deliver_samples(tmp_path):
+    # If a room's links die mid-session the buffer stalls below min_baseline;
+    # past the max duration the session must end honestly, not hang forever.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+    model = coordinator._model_for("kitchen")
+    model.min_baseline = 30
+    coordinator.request_baseline_capture("kitchen", "empty")
+    # Only 2 eligible samples arrive, then nothing more.
+    await coordinator._async_update_data()
+    await coordinator._async_update_data()
+
+    coordinator._capture_sessions["kitchen"]["started"] = (
+        time.monotonic() - CAPTURE_MAX_SECONDS - 1)
+    await coordinator._async_update_data()
+
+    assert model.state != "capturing"
+    assert model.last_reason == "capture_timeout_insufficient_samples"
+    assert "kitchen" not in coordinator._capture_sessions

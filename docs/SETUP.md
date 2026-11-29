@@ -145,6 +145,7 @@ Every room behaves like its own configurable presence sensor:
 - A capture is a **measurement session**, not a single button press: pressing a capture button starts a timed session (minimum 10 minutes, maximum 60) during which the room must stay in the declared state — keep it empty for *empty*, and move around inside it for *occupied*.
   The session only commits once at least 80% of the room's links have reported a fresh diagnostics change during the session, proving the devices were actually heard; after 60 minutes it commits anyway and is flagged `partial_coverage` in diagnostics.
   Session progress (`capture_elapsed_seconds`, `capture_links_covered`/`capture_links_total`, `capture_samples`) is visible in sensor attributes, button attributes and diagnostics (`room_models`).
+  While any session runs, node diagnostics refresh faster (every ~15 s, 12 nodes per poll) so sleepy devices are more likely to be heard inside the session window; normal operation stays at ~30 s / 6 nodes per poll.
 - Session samples **append** to the reference instead of wiping it: the rolling window (120 samples) slides old data out naturally, so each session improves the model rather than resetting it.
   **Abort capture** discards only the session buffer — an existing calibration is never destroyed by a stray press, and **Reset model** remains the explicit full wipe.
 - A room stays `unknown` until an empty baseline is captured, either explicitly with the button or through *Auto baseline capture* (options).

@@ -38,8 +38,12 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
     """Model progress and link coverage for one room, for state attributes."""
     model = (coordinator.room_model_states() if hasattr(coordinator, "room_model_states")
              else {}).get(room_id, {})
+    status = capture_status(model)
     links = (data.get("room_links") or {}).get(room_id, {})
     return {
+        "capture_status": status["status"],
+        "capture_instruction": status["instruction"],
+        "last_capture_result": status["last_capture_result"],
         "model_state": model.get("state", "learning"),
         "capture_kind": model.get("capture_kind"),
         "baseline_samples": model.get("baseline_samples", 0),

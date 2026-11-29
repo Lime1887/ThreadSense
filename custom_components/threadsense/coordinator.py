@@ -16,7 +16,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .areas import matching_area_id
+from .areas import matching_area_id, room_label
 from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
                                 GENERAL_DIAGNOSTICS_ATTRIBUTES,
                                 GENERAL_DIAGNOSTICS_CLUSTER, MATTER_SOURCE_ID,
@@ -33,7 +33,7 @@ from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
-from .core.model import MODEL_VERSION, RoomPresenceModel
+from .core.model import MODEL_VERSION, RoomPresenceModel, capture_status
 from .core.rooms import (configured_room_ids, entity_rooms, entry_value,
                          normalize_room_id, resolve_link_room,
                          room_link_assignments)
@@ -95,6 +95,11 @@ NODE_IDENTITY_RETRY_SECONDS = 300.0
 CAPTURE_MIN_SECONDS = 600.0
 CAPTURE_MAX_SECONDS = 3600.0
 CAPTURE_MIN_LINK_COVERAGE = 0.8
+# During an active capture session the per-node diagnostics refresh runs
+# faster so sleepy devices are more likely to be heard inside the session
+# window; normal operation stays conservative to protect battery devices.
+MATTER_NODE_REFRESH_CAPTURE_INTERVAL = 15.0
+MATTER_REFRESH_PER_POLL_CAPTURE = 12
 
 
 def _mac_ext_candidates(mac: object) -> list[int]:
@@ -271,7 +276,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return
         for room_id in list(self.room_models):
             model = self.room_models[room_id]
-            if (room_id not in keep and model.state != "capturing"
+            # A capturing model is only protected while it has a live
+            # session; an orphaned "capturing" leftover (no session can ever
+            # start for a room with no links) is still pruned.
+            if (room_id not in keep
+                    and (model.state != "capturing"
+                         or room_id not in self._capture_sessions)
                     and len(model._baseline) < model.min_baseline
                     and len(model._occupied) < model.min_baseline):
                 del self.room_models[room_id]
@@ -347,6 +357,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if model is not None:
             model.abort_capture()
         self._capture_sessions.pop(room_id, None)
+        self._notify_capture(room_id, "aborted", "capture session discarded")
         self._models_dirty = True
         self._schedule_model_save()
 
@@ -510,6 +521,15 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if elapsed < CAPTURE_MIN_SECONDS:
             return
         if len(model._capture_buffer) < model.min_baseline:
+            if elapsed >= CAPTURE_MAX_SECONDS:
+                # Links died mid-session: waiting longer cannot help, so end
+                # the session honestly instead of hanging in "capturing".
+                model.abort_capture()
+                model.last_reason = "capture_timeout_insufficient_samples"
+                self._capture_sessions.pop(room_id, None)
+                self._notify_capture(room_id, "timed out",
+                                     "not enough fresh samples were collected")
+                self._models_dirty = True
             return
         covered, total = self._capture_coverage(room_id, session)
         required = (math.ceil(total * CAPTURE_MIN_LINK_COVERAGE)
@@ -521,7 +541,24 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if partial:
             model.last_reason = f"{session['kind']}_capture_complete_partial_coverage"
         self._capture_sessions.pop(room_id, None)
+        self._notify_capture(
+            room_id,
+            "finished" if not partial else "finished with partial link coverage",
+            f"{session['kind']} baseline committed")
         self._models_dirty = True
+
+    def _notify_capture(self, room_id: str, outcome: str, detail: str) -> None:
+        """Surface capture-session outcomes as a persistent notification."""
+        try:
+            from homeassistant.components import persistent_notification
+            label = room_label(self.hass, room_id) if room_id != UNASSIGNED_ROOM else room_id
+            persistent_notification.async_create(
+                self.hass, f"ThreadSense calibration ({label}): {outcome}",
+                f"The {detail} for {label}.",
+                notification_id=f"threadsense_capture_{room_id}")
+        except Exception:  # noqa: BLE001 - notification must never break polling
+            _LOGGER.debug("capture notification failed for %s", room_id,
+                          exc_info=True)
 
     def _apply_room_models(self, raw_rooms: dict[str, RoomState], *, eligible: bool) -> dict[str, RoomState]:
         """Pass each room's aggregate score through its presence model."""
@@ -708,6 +745,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 **extra}
 
     async def _async_update_data(self):
+        poll_started = time.monotonic()
         await self._ensure_models_loaded()
         # Options may change the room mapping or feed URL; re-read each cycle.
         self.link_rooms = self._configured_link_rooms()
@@ -727,6 +765,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if isinstance(data, dict):
             data["context"] = self._room_context()
             data["room_links"] = self._room_link_stats()
+            # How long one coordinator cycle actually took — separates
+            # "poll interval" from "work done per poll" in diagnostics.
+            data["poll_seconds"] = round(time.monotonic() - poll_started, 3)
         return data
 
     async def _update_feed(self) -> dict:
@@ -1083,6 +1124,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # read_attribute requires api schema 9; older servers stay
             # cache-only rather than failing every node every minute.
             return stats
+        interval, per_poll = self._refresh_profile()
         now = time.monotonic()
         due = []
         for node in nodes:
@@ -1090,10 +1132,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             if node_id is None or not getattr(node, "available", False):
                 continue
             last = self._matter_refresh_at.get(node_id)
-            if last is None or now - last >= MATTER_NODE_REFRESH_MIN_INTERVAL:
+            if last is None or now - last >= interval:
                 due.append((last if last is not None else 0.0, node_id))
         due.sort()
-        for _, node_id in due[:MATTER_REFRESH_PER_POLL]:
+        for _, node_id in due[:per_poll]:
             stats["nodes_refreshed"] += 1
             stats["table_refreshes"] += len(REFRESH_PATHS)
             try:
@@ -1108,6 +1150,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # Mark attempted either way so a dead node is not hammered every poll.
             self._matter_refresh_at[node_id] = now
         return stats
+
+    def _refresh_profile(self) -> tuple[float, int]:
+        """(min interval seconds, nodes per poll) for diagnostics refreshes.
+
+        Faster while any capture session is running so link coverage can
+        accumulate inside the session window; conservative otherwise.
+        """
+        if self._capture_sessions:
+            return MATTER_NODE_REFRESH_CAPTURE_INTERVAL, MATTER_REFRESH_PER_POLL_CAPTURE
+        return MATTER_NODE_REFRESH_MIN_INTERVAL, MATTER_REFRESH_PER_POLL
 
     @staticmethod
     def _matter_network_summary(snapshots) -> dict:
@@ -1308,8 +1360,29 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             })
         return observers
 
+    def _expected_entities(self) -> dict:
+        """Entity unique-ids this integration creates, for diagnostics.
+
+        Entity registry names depend on HA's slugification, so this lists
+        the stable unique-id suffixes per room instead — enough to verify
+        that e.g. the calibration sensor exists at all.
+        """
+        rooms = [r for r in entity_rooms(self.entry) if r != UNASSIGNED_ROOM]
+        per_room = {}
+        for room in rooms:
+            per_room[room] = {
+                "sensors": [f"{self.entry.entry_id}_room_{room}_{kind}"
+                            for kind in ("score", "state", "calibration")],
+                "buttons": [f"{self.entry.entry_id}_room_{room}_{kind}"
+                            for kind in ("capture_baseline", "capture_occupied",
+                                         "abort_capture", "reset_model")],
+            }
+        return {"data_quality": f"{self.entry.entry_id}_data_quality",
+                "rooms": per_room}
+
     async def async_get_config_entry_diagnostics(self):
         data = self.data or {}
+        interval, per_poll = self._refresh_profile()
         return {
             "source": entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE),
             "coordinator_status": data.get("status", "not_ready"),
@@ -1330,7 +1403,24 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "room_states": self._room_states_summary(data),
             "feed_configured": bool(self._diagnostics_url()),
             "room_models": self.room_model_states(),
+            # Plain-language calibration view: status, instruction and last
+            # session outcome per room, ready to render on a dashboard card.
+            "capture_status": {rid: capture_status(m)
+                               for rid, m in self.room_model_states().items()},
             "model_version": MODEL_VERSION,
+            # Timing transparency: how long the last coordinator cycle took
+            # versus the configured interval, and the effective per-node
+            # diagnostics refresh cadence.
+            "poll": {
+                "last_duration_seconds": data.get("poll_seconds"),
+                "scan_interval_seconds": self._scan_interval(self.entry),
+                "node_refresh_min_interval_seconds": interval,
+                "node_refresh_per_poll": per_poll,
+                "capture_sessions_active": len(self._capture_sessions),
+            },
+            # Entities this integration creates per room, so a missing card
+            # can be told apart from a missing entity.
+            "entities": self._expected_entities(),
             # Matter source only: which nodes can be mapped to rooms, the
             # network summary, and per-link change vs. poll freshness.
             "matter": ({**self._matter_stats,
