@@ -165,6 +165,25 @@ def test_occupied_reference_improves_two_point_classification():
     assert out["label"] == "clear"
 
 
+def test_overlapping_references_are_flagged_as_weak_separation():
+    # An "occupied" capture recorded while the room was actually empty must
+    # not silently look calibrated: the score would hover near the midpoint.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(5):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(5):
+        m.update(0.42, eligible=True)  # same room state, mislabeled capture
+    m.complete_capture()
+    out = m.update(0.4, eligible=True)
+    assert "occupied_reference" in out["evidence"]
+    assert "weak_reference_separation" in out["evidence"]
+    assert m.last_eval["reference_separation"] is not None
+    assert m.last_eval["reference_separation"] < 1.0
+
+
 def test_occupied_capture_does_not_replace_empty_baseline():
     m = RoomPresenceModel(room_id="r", min_baseline=5)
     m.request_capture("empty")

@@ -47,12 +47,14 @@ def test_static_offset_after_baseline_keeps_feature_high():
     processor = LinkProcessor()
     for i in range(10):
         processor.add(sample(-62.0, i))
-    state = processor.add(sample(-57.0, 10))
+    # A sustained offset well beyond routine mesh drift must stay evidence;
+    # the feature margin requires roughly 6 dB on a stable link.
+    state = processor.add(sample(-50.0, 10))
     assert state.normalized_deviation is not None and state.normalized_deviation > 3
     assert state.feature is not None and state.feature > 0.8
     # A sustained offset must not decay back to a low change-only feature.
     for i in range(11, 18):
-        state = processor.add(sample(-57.0, i))
+        state = processor.add(sample(-50.0, i))
     assert state.feature is not None and state.feature > 0.8
 
 
@@ -69,7 +71,7 @@ def _quiet_links(processor, n_links, steps, rng, offset=lambda i, k: 0.0):
 
 def test_quiet_links_do_not_add_up_to_occupied():
     # Many links each showing only quantisation jitter must stay clear; the
-    # noisy-OR aggregate used to saturate (10 links: 100% occupied).
+    # top-links aggregate used to saturate (10 links: 100% occupied).
     import random
 
     occupied = 0
@@ -79,15 +81,18 @@ def test_quiet_links_do_not_add_up_to_occupied():
     assert occupied == 0
 
 
-def test_step_on_one_link_among_many_quiet_links_is_detected():
+def test_step_on_links_among_many_quiet_links_is_detected():
+    # A body shadow perturbs several mesh links at once; the room aggregate
+    # averages the strongest links, so single-link motion in a large mesh is
+    # intentionally weak evidence.
     import random
 
-    def person_on_link_0(i, k):
-        return -6.0 if k == 0 and i >= 300 else 0.0
+    def person_on_links(i, k):
+        return -10.0 if k < 4 and i >= 300 else 0.0
 
     labels = [infer_shadow_occupancy("room", states).label
               for i, states in _quiet_links(LinkProcessor(), 10, 330, random.Random(1),
-                                            person_on_link_0) if i >= 300]
+                                            person_on_links) if i >= 300]
     assert labels.count("occupied") >= 0.8 * len(labels)
 
 
@@ -136,6 +141,27 @@ def test_occupied_threshold_changes_label():
     assert strict.probability == loose.probability
     assert strict.label == "clear"
     assert loose.label == "occupied"
+
+
+def test_link_weights_scale_room_evidence():
+    # Unresolved/inter-room links are down-weighted so they cannot dominate
+    # a room's aggregate the way fully-attributed links do.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"l{i}", 8, -60, 1, -65, -3, 0.9, f, now)
+              for i, f in enumerate((0.7, 0.3))]
+    rooms = {"l0": "r", "l1": "r"}
+    full = aggregate_links(states, rooms)["r"]
+    assert full.probability == pytest.approx((0.7 * 0.9 + 0.3 * 0.9) / 2)
+    # Down-weighting the stronger link lowers the top-links mean.
+    weighted = aggregate_links(states, rooms,
+                               link_weights={"l0": 0.5, "l1": 1.0})["r"]
+    assert weighted.probability == pytest.approx((0.7 * 0.9 * 0.5 + 0.3 * 0.9) / 2)
+    assert weighted.probability < full.probability
+    # A weight of exactly 0 removes the link from the usable set entirely.
+    none_left = infer_shadow_occupancy("r", states,
+                                       link_weights={"l0": 0.0, "l1": 0.0})
+    assert none_left.label == "unknown"
+    assert none_left.link_count == 0
 
 
 def test_infer_shadow_occupancy_reports_top_contributing_links():

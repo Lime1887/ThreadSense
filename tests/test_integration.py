@@ -419,6 +419,24 @@ async def test_legacy_store_is_adopted_once_and_saved_per_entry(tmp_path):
     assert "kitchen" in coordinator._model_store.saved["models"]
 
 
+async def test_stored_model_from_older_version_is_reset(tmp_path):
+    # The room aggregate distribution changed (scope-weighted links), so a
+    # baseline learned on the old scale must not keep producing scores.
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = ThreadSenseCoordinator(hass, _entry(data={"room_areas": ["kitchen"]}))
+    stored = _stored_model("kitchen")
+    stored["models"]["kitchen"]["version"] = "room-presence-v3"
+    coordinator._model_store = _FakeStore(stored)
+    coordinator._legacy_model_store = _FakeStore(None)
+
+    await coordinator._ensure_models_loaded()
+
+    model = coordinator.room_models["kitchen"]
+    assert model.state == "learning"
+    assert model.last_reason == "model_version_changed_recalibrate"
+    assert coordinator._models_dirty
+
+
 async def test_baseline_capture_is_saved_without_waiting_for_a_poll(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     coordinator = _coordinator(hass, _entry())

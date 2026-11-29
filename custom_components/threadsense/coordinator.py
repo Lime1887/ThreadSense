@@ -100,6 +100,20 @@ CAPTURE_MIN_LINK_COVERAGE = 0.8
 # window; normal operation stays conservative to protect battery devices.
 MATTER_NODE_REFRESH_CAPTURE_INTERVAL = 15.0
 MATTER_REFRESH_PER_POLL_CAPTURE = 12
+# Per-link evidence weight by measured link scope (see
+# ``_annotate_link_targets``). Only ``intra_room`` links — observer and
+# resolved target in the same room — fully evidence that room. Inter-room
+# links cross the room boundary and count half; links whose target could
+# not be resolved to any Matter node/device-area are down-weighted because
+# in a dense mesh they mostly measure whole-house noise, not the room.
+# Links without scope info (feed source) keep the default weight of 1.0.
+_LINK_SCOPE_WEIGHTS = {
+    "intra_room": 1.0,
+    "inter_room": 0.5,
+    "unknown_target": 0.25,
+    "unassigned_target": 0.25,
+    "unassigned_link": 0.25,
+}
 
 
 def _mac_ext_candidates(mac: object) -> list[int]:
@@ -256,9 +270,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for room_id, model_data in (data or {}).get("models", {}).items():
             if isinstance(model_data, dict):
                 try:
-                    self.room_models[str(room_id)] = RoomPresenceModel.from_dict(model_data)
+                    model = RoomPresenceModel.from_dict(model_data)
                 except (TypeError, ValueError):
                     _LOGGER.debug("skipping malformed stored model for %s", room_id)
+                    continue
+                if str(model_data.get("version")) != MODEL_VERSION:
+                    # The aggregation/scoring semantics changed, so stored
+                    # baselines are on the old scale and would produce
+                    # misleading scores. Reset to an honest learning state;
+                    # the user recalibrates via the capture buttons.
+                    model.reset()
+                    model.last_reason = "model_version_changed_recalibrate"
+                    self._models_dirty = True
+                    _LOGGER.info("room model %s reset: stored version %r != %s",
+                                 room_id, model_data.get("version"), MODEL_VERSION)
+                self.room_models[str(room_id)] = model
         self._prune_orphaned_models()
 
     def _prune_orphaned_models(self) -> None:
@@ -487,10 +513,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             rooms[link_id] = room or fallback
         return rooms
 
-    def _aggregate_rooms(self, link_rooms: dict[str, str]) -> dict[str, RoomState]:
+    def _aggregate_rooms(self, link_rooms: dict[str, str],
+                         link_weights: dict[str, float] | None = None) -> dict[str, RoomState]:
         """Aggregate links and emit an explicit unknown state per configured room."""
         rooms = aggregate_links(self.links.values(), link_rooms,
-                                occupied_threshold=self._occupied_threshold())
+                                occupied_threshold=self._occupied_threshold(),
+                                link_weights=link_weights)
         configured = set(link_rooms.values()) | set(self._configured_room_ids())
         for room_id in configured:
             if room_id not in rooms:
@@ -1298,7 +1326,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._annotate_link_targets(link_rooms,
                                     self.matter_reader.link_ext_addresses,
                                     observer_rooms)
-        raw_rooms = self._aggregate_rooms(link_rooms)
+        link_weights = {
+            link: _LINK_SCOPE_WEIGHTS.get(
+                (self._link_signals.get(link) or {}).get("link_scope"), 1.0)
+            for link in link_rooms
+        }
+        raw_rooms = self._aggregate_rooms(link_rooms, link_weights)
         rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:
             self.latest_sample = result.samples[-1]

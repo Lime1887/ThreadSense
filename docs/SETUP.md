@@ -153,7 +153,12 @@ Every room behaves like its own configurable presence sensor:
   The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
 - Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
-- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v3`).
+- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v4`).
+- Room aggregation weights links by measured scope (same-room links count fully, inter-room links half, unresolved-target links a quarter) and scores a room by the mean evidence of its five strongest links — a noisy-OR over dozens of mesh links saturated near 1.0 even when quiet, so motion could never lift the score.
+  Single-link motion in a large mesh is intentionally weak evidence; the aggregate responds when several links are perturbed together, which is how a body shadow actually appears.
+  Per-link evidence requires a sustained deviation beyond routine mesh noise, so a few dB of ordinary drift no longer counts as presence.
+  When the empty and occupied references overlap (e.g. a capture recorded under the wrong room state), the model flags `weak_reference_separation` in its evidence instead of silently scoring near the midpoint.
+  When the model version changes, stored baselines are reset to `learning` (`model_version_changed_recalibrate`) because the score distribution changed — re-run the captures after upgrading.
 - The **`<area> calibration`** sensor is the commissioning display: its state is a plain-language status and its attributes carry `instruction` (what to do right now), `detail` (live session progress) and `last_capture_result` (finished / partial coverage / aborted / reset).
   Put it on a dashboard card next to the capture buttons — it explains every step and reports the outcome.
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).

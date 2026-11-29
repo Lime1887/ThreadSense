@@ -18,8 +18,11 @@ from collections import deque
 from dataclasses import dataclass, field
 import math
 
-# v3: symmetric drift-tracking band (stored v2 baselines load unchanged).
-MODEL_VERSION = "room-presence-v3"
+# v4: link-scope-weighted room aggregation and top-links mean scoring —
+# stored v3 baselines are reset on load because the aggregate score
+# distribution changed.
+# v3: symmetric drift-tracking band.
+MODEL_VERSION = "room-presence-v4"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
@@ -202,6 +205,7 @@ class RoomPresenceModel:
                                 ("baseline_empty",))
         evidence = ["room_presence_model", MODEL_VERSION]
         occupied_median = None
+        separation = None
         if len(self._occupied) >= self.min_baseline:
             med_o, mad_o = _robust_stats(self._occupied)
             d_empty = _dist(value, med_e, mad_e)
@@ -210,7 +214,16 @@ class RoomPresenceModel:
             # pushes the score up; equal distance sits at ~0.5.
             z = (d_empty - d_occ) * 0.75
             occupied_median = med_o
+            # How far apart the two references sit in robust-SD units. A
+            # capture recorded under the wrong room state (e.g. "occupied"
+            # while actually empty) produces overlapping references; the
+            # score then hovers near the midpoint and silently looks fine.
+            # Flag that instead of hiding it.
+            separation = abs(med_o - med_e) / max(
+                1.4826 * max(mad_e or 0.0, mad_o or 0.0), _EPS)
             evidence.append("occupied_reference")
+            if separation < 1.0:
+                evidence.append("weak_reference_separation")
         else:
             z = (value - med_e) / max(1.4826 * (mad_e or 0.0), _EPS) - 1.0
         probability = 1.0 / (1.0 + math.exp(-z))
@@ -224,6 +237,8 @@ class RoomPresenceModel:
             "baseline_spread": round(mad_e or 0.0, 4),
             "occupied_median": (round(occupied_median, 4)
                                 if occupied_median is not None else None),
+            "reference_separation": (round(separation, 3)
+                                     if separation is not None else None),
             "score_logit": round(z, 3),
         }
         return self._result(probability, label, "model_v2_heuristic", "ready", tuple(evidence))
