@@ -69,6 +69,7 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "top_links": ([{"link": link, "weight": weight}
                        for link, weight in room.top_links]
                       if room else []),
+        "evidence": list(room.evidence) if room else [],
         "links": links.get("links", 0),
         "stale_links": links.get("stale_links", model.get("stale_links", 0)),
         "median_seconds_since_change": links.get("median_seconds_since_change"),

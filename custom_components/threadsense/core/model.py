@@ -28,6 +28,11 @@ DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
 DEFAULT_STALE_AFTER = 10
 _EPS = 0.2
+# Scoring distances use a much smaller floor than drift tracking: the room
+# aggregate's typical spread is ~0.02-0.05, so the drift floor (0.2, sized
+# for the old noisy-OR aggregate) would compress every distance ~5x and make
+# even a value sitting exactly on the occupied reference score ~0.53.
+_SCORE_EPS = 0.05
 # Drift tracking admits a sample only within this many robust SDs of the
 # baseline median, on either side.
 DRIFT_ADMISSION_Z = 0.5
@@ -52,7 +57,7 @@ def _robust_stats(values) -> tuple[float | None, float | None]:
 
 
 def _dist(value: float, med: float, mad: float | None) -> float:
-    return abs(value - med) / max(1.4826 * (mad or 0.0), _EPS)
+    return abs(value - med) / max(1.4826 * (mad or 0.0), _SCORE_EPS)
 
 
 @dataclass
@@ -220,12 +225,12 @@ class RoomPresenceModel:
             # score then hovers near the midpoint and silently looks fine.
             # Flag that instead of hiding it.
             separation = abs(med_o - med_e) / max(
-                1.4826 * max(mad_e or 0.0, mad_o or 0.0), _EPS)
+                1.4826 * max(mad_e or 0.0, mad_o or 0.0), _SCORE_EPS)
             evidence.append("occupied_reference")
             if separation < 1.0:
                 evidence.append("weak_reference_separation")
         else:
-            z = (value - med_e) / max(1.4826 * (mad_e or 0.0), _EPS) - 1.0
+            z = (value - med_e) / max(1.4826 * (mad_e or 0.0), _SCORE_EPS) - 1.0
         probability = 1.0 / (1.0 + math.exp(-z))
         probability = round(min(0.99, max(0.01, probability)), 4)
         label = "occupied" if probability >= self.threshold else "clear"

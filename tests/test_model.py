@@ -75,26 +75,28 @@ def test_drift_track_never_learns_anomalous_values():
     assert list(m._baseline) == before
 
 
-def _empty_room_model(rng):
+def _empty_room_model(rng, sigma=0.1):
     m = RoomPresenceModel(room_id="r")
     m.request_capture("empty")
     for _ in range(m.min_baseline):
-        m.update(0.5 + rng.gauss(0, 0.1), eligible=True)
+        m.update(0.5 + rng.gauss(0, sigma), eligible=True)
     m.complete_capture()
     return m
 
 
 def test_drift_track_does_not_ratchet_baseline_down_on_empty_room():
     # Synthetic, deterministic empty-room noise around a fixed level.
+    # σ=0.03 matches the observed room-aggregate spread (~0.02-0.05 MAD);
+    # the old σ=0.1 was calibrated to the pre-v4 noisy-OR aggregate.
     import random
     from statistics import median
 
     rng = random.Random(3)
-    m = _empty_room_model(rng)
+    m = _empty_room_model(rng, sigma=0.03)
     captured = median(m._baseline)
     occupied = 0
     for _ in range(2000):
-        out = m.update(0.5 + rng.gauss(0, 0.1), eligible=True)
+        out = m.update(0.5 + rng.gauss(0, 0.03), eligible=True)
         occupied += out["label"] == "occupied"
     # A one-sided band let the median slide from ~0.48 to ~0.34 here and
     # labelled 12.5% of empty samples occupied.
@@ -182,6 +184,26 @@ def test_overlapping_references_are_flagged_as_weak_separation():
     assert "weak_reference_separation" in out["evidence"]
     assert m.last_eval["reference_separation"] is not None
     assert m.last_eval["reference_separation"] < 1.0
+
+
+def test_small_reference_gap_still_scores_occupied():
+    # Regression: the scoring distance floor must match the aggregate's real
+    # spread (~0.05), not the drift floor (0.2). With the old floor a value
+    # sitting exactly on the occupied reference scored ~0.53 -> clear.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(5):
+        m.update(0.40, eligible=True)
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(5):
+        m.update(0.45, eligible=True)
+    m.complete_capture()
+    out = m.update(0.45, eligible=True)
+    assert out["label"] == "occupied"
+    assert out["probability"] > 0.6
+    out = m.update(0.40, eligible=True)
+    assert out["label"] == "clear"
 
 
 def test_occupied_capture_does_not_replace_empty_baseline():
