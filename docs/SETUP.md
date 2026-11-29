@@ -45,7 +45,8 @@ No URL, bridge or extra hardware is needed.
 - Matter devices may implement the optional **Thread Network Diagnostics** cluster (0x0035).
   Its `NeighborTable` attribute (0x0007) on endpoint 0 lists each direct Thread neighbor with `AverageRssi`, `LastRssi`, `LQI`, `Age` and frame counters.
 - Home Assistant's Matter integration keeps every node's attributes cached from the Matter Server subscription.
-  ThreadSense reads that cache on each scan; it sends no Matter reads of its own and adds no radio traffic.
+  ThreadSense reads that cache on each scan.
+  The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues a few bounded on-demand `NeighborTable` reads per scan (round-robin, at most once per minute per node, ~4 nodes per poll) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
 - A cached row only becomes a new sample when its RSSI, LQI, age or frame counters change.
   Re-reading an unchanged cache is not a measurement.
   Between reports, the last room states are held; a link whose row has not changed for 10 minutes ages out.

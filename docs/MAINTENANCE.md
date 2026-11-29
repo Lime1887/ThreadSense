@@ -15,7 +15,7 @@ It never writes to other integrations, exposes ports, or transfers data off-box.
 | Entity registry / states | Sensors and binary sensors under the ThreadSense device | Removed automatically when the entry is deleted |
 | Diagnostics | Redacted payload only (`signal_values_included: false`) | No raw RF values or secrets are included |
 
-The Matter source performs no network calls of its own: it reads the attribute cache Home Assistant's Matter integration already maintains.
+The Matter source reads the attribute cache Home Assistant's Matter integration maintains and supplements it with a few bounded on-demand `NeighborTable` reads per poll (round-robin, each node at most once per minute) because the cache does not subscribe to the diagnostics cluster.
 The `thread_neighbor_feed` source polls only the user-configured HTTP(S) URL; no OTBR connection is opened.
 
 In `thread_neighbor_feed` mode the integration polls a user-configured HTTP(S) URL that returns a JSON array (or `{"nodes": [...]}`) of neighbor-diagnostics nodes.

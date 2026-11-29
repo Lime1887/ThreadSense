@@ -2,7 +2,9 @@
 
 ## Current implementation status
 
-- The Matter collector reads Thread Network Diagnostics neighbor tables from Home Assistant's Matter attribute cache, so every Matter node that implements the cluster is an observer. It has not been validated against a live Thread installation: many Matter devices do not implement the cluster, and how often a neighbor table is actually reported depends on the device and the Matter Server subscription, not on the ThreadSense scan interval.
+- The Matter collector reads Thread Network Diagnostics neighbor tables from Home Assistant's Matter attribute cache, so every Matter node that implements the cluster is an observer.
+  The cache is passive — nothing subscribes to the diagnostics cluster — so the coordinator supplements it with bounded on-demand `NeighborTable` reads (at most 4 nodes per poll, each node at most once per minute) to keep values fresh.
+  It has not been validated against a live Thread installation: many Matter devices do not implement the cluster, and reads can fail or be slow on sleepy or unreachable nodes (those polls simply contribute no new samples).
 - The integration can also poll a user-supplied neighbor-diagnostics JSON feed; `tools/otbr_neighbor_feed.py` can produce that feed from `ot-ctl neighbor table`, but it only exposes the neighbor table of the host it runs on. The OTBR adapter remains diagnostic-only and never fabricates RSSI or CSI.
 - Thread-only availability is conditional: existing endpoints must expose fresh neighbor RSSI/LQI diagnostics at useful cadence. A single border router sees only its own neighbors, so per-room coverage needs several diagnostic-capable observers; unsupported or sparse networks must stay unavailable.
 - The HA integration supports area-based room selection with per-room models and `.storage` persistence; the Matter path maps observers through device areas automatically, while the feed path relies on manual link mapping. Neither path has been validated against a live Thread installation.

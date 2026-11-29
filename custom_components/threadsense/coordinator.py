@@ -1,6 +1,7 @@
 """HA coordinator that turns normalized samples into link and room states."""
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import json
 import logging
@@ -55,6 +56,14 @@ MODEL_SAVE_INTERVAL = 30.0
 # A link absent from consecutive successful polls is dropped after this many
 # misses so stale LinkState objects cannot keep feeding room aggregates.
 LINK_MISS_LIMIT = 2
+# HA's Matter attribute cache is passive: attributes only refresh when the
+# Matter Server reports them, and nothing subscribes to the Thread Network
+# Diagnostics cluster — without explicit reads the neighbor tables are a
+# static snapshot that ages out. ``refresh_attribute`` pulls fresh values on
+# demand; these bounds keep the extra Thread traffic small.
+MATTER_NODE_REFRESH_MIN_INTERVAL = 60.0
+MATTER_REFRESH_PER_POLL = 4
+MATTER_REFRESH_TIMEOUT = 8.0
 
 
 class ThreadSenseCoordinator(DataUpdateCoordinator):
@@ -76,6 +85,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self.matter_reader = MatterNeighborReader()
         self._matter_cache: tuple[dict, dict] | None = None
         self._matter_stats: dict = {}
+        self._matter_refresh_at: dict[int, float] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -351,7 +361,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if source == FEED_SOURCE:
             data = await self._update_feed()
         elif source == MATTER_SOURCE:
-            data = self._update_matter()
+            data = await self._update_matter()
         else:
             # Legacy entries configured with the removed simulator source land
             # here: report unavailable instead of inventing samples.
@@ -520,7 +530,47 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("skipping malformed Matter node", exc_info=True)
         return snapshots
 
-    def _update_matter(self) -> dict:
+    async def _refresh_matter_tables(self, client, nodes) -> dict:
+        """Pull fresh NeighborTable values into the Matter attribute cache.
+
+        Returns per-poll counters for diagnostics. Nodes are refreshed
+        round-robin, at most once per ``MATTER_NODE_REFRESH_MIN_INTERVAL`` and
+        at most ``MATTER_REFRESH_PER_POLL`` per poll, so Thread traffic stays
+        bounded regardless of network size or scan interval.
+        """
+        stats = {"table_refreshes": 0, "table_refresh_failures": 0}
+        refresh = getattr(client, "refresh_attribute", None)
+        if refresh is None:
+            return stats
+        info = getattr(client, "server_info", None)
+        schema = getattr(info, "schema_version", None)
+        if schema is not None and schema < 9:
+            # read_attribute requires api schema 9; older servers stay
+            # cache-only rather than failing every node every minute.
+            return stats
+        now = time.monotonic()
+        due = []
+        for node in nodes:
+            node_id = getattr(node, "node_id", None)
+            if node_id is None or not getattr(node, "available", False):
+                continue
+            last = self._matter_refresh_at.get(node_id)
+            if last is None or now - last >= MATTER_NODE_REFRESH_MIN_INTERVAL:
+                due.append((last if last is not None else 0.0, node_id))
+        due.sort()
+        for _, node_id in due[:MATTER_REFRESH_PER_POLL]:
+            stats["table_refreshes"] += 1
+            try:
+                await asyncio.wait_for(
+                    refresh(node_id, NEIGHBOR_TABLE_PATH), MATTER_REFRESH_TIMEOUT)
+            except Exception:  # noqa: BLE001 - one unreachable node must not stall the rest
+                stats["table_refresh_failures"] += 1
+                _LOGGER.debug("NeighborTable refresh failed for node %s", node_id, exc_info=True)
+            # Mark attempted either way so a dead node is not hammered every poll.
+            self._matter_refresh_at[node_id] = now
+        return stats
+
+    async def _update_matter(self) -> dict:
         """Read Thread neighbor tables from HA's Matter attribute cache."""
         nodes = self._matter_nodes()
         if nodes is None:
@@ -528,9 +578,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._matter_cache = None
             return self._unavailable("Home Assistant Matter integration is not loaded",
                                      source=MATTER_SOURCE)
+        client = self._matter_client()
+        refresh_stats = (await self._refresh_matter_tables(client, nodes)
+                         if client is not None else {})
         result = self.matter_reader.poll(self._matter_snapshots(nodes), now=dt_util.utcnow())
         self._matter_stats = {"nodes": result.nodes_seen, "nodes_available": result.nodes_available,
-                              "nodes_with_neighbor_table": result.nodes_with_neighbor_table}
+                              "nodes_with_neighbor_table": result.nodes_with_neighbor_table,
+                              **refresh_stats}
         if not result.nodes_with_neighbor_table:
             self._note_poll_link_ids(())
             self._matter_cache = None

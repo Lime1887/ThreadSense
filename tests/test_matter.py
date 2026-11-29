@@ -228,6 +228,69 @@ async def test_area_change_recomputes_rooms_without_new_neighbor_rows(tmp_path):
     assert held["rooms"]["kitchen"].link_count == 0
 
 
+async def test_matter_table_refresh_pulls_fresh_values_on_demand(tmp_path):
+    # HA's attribute cache is passive for this cluster; refresh_attribute is
+    # the bounded on-demand read that keeps the snapshot live.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row(last=-62, link_fc=100)]}
+    calls = []
+
+    updates = iter([_row(last=-63, link_fc=200), _row(last=-64, link_fc=300)])
+
+    async def refresh(node_id, path):
+        calls.append((node_id, path))
+        # The real client mutates the cached node in place; emulate that so
+        # nodes fetched earlier in the same poll see the fresh table.
+        client.tables[node_id][0].update(next(updates))
+
+    client.refresh_attribute = refresh
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    first = await coordinator._async_update_data()
+    assert calls == [(5, NEIGHBOR_TABLE_PATH)]
+    assert first["table_refreshes"] == 1
+
+    # Within the per-node interval the node is not refreshed again.
+    second = await coordinator._async_update_data()
+    assert calls == [(5, NEIGHBOR_TABLE_PATH)]
+    assert second["diagnostic"].startswith("0 new")
+
+    # Once due again, the refresh delivers a new measurement.
+    coordinator._matter_refresh_at.clear()
+    third = await coordinator._async_update_data()
+    assert len(calls) == 2
+    assert "1 new" in third["diagnostic"]
+
+
+async def test_matter_table_refresh_failures_do_not_break_the_poll(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+
+    async def boom(node_id, path):
+        raise RuntimeError("device unreachable")
+
+    client.refresh_attribute = boom
+    data = await _matter_coordinator(HomeAssistant(str(tmp_path)), client)._async_update_data()
+    assert data["status"] == "measured"
+    assert data["table_refresh_failures"] == 1
+
+
+async def test_matter_table_refresh_skipped_on_old_server_schema(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    client.server_info = SimpleNamespace(schema_version=8)
+    calls = []
+
+    async def refresh(node_id, path):
+        calls.append(node_id)
+
+    client.refresh_attribute = refresh
+    data = await _matter_coordinator(HomeAssistant(str(tmp_path)), client)._async_update_data()
+    assert data["status"] == "measured"
+    assert calls == []
+    assert data["table_refreshes"] == 0
+
+
 async def test_explicit_link_mapping_wins_over_device_area(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
