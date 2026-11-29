@@ -43,15 +43,16 @@ Requires the Home Assistant **Matter** integration with your Matter-over-Thread 
 No URL, bridge or extra hardware is needed.
 
 - Matter devices may implement the optional **Thread Network Diagnostics** cluster (0x0035).
-  Its `NeighborTable` attribute (0x0007) on endpoint 0 lists each direct Thread neighbor with `AverageRssi`, `LastRssi`, `LQI`, `Age` and frame counters.
+  Its `NeighborTable` attribute (0x0007) on endpoint 0 lists each direct Thread neighbor with `ExtAddress`, `Rloc16`, `Age`, `LinkFrameCounter`, `MleFrameCounter`, `LQI`, `AverageRssi`, `LastRssi`, `FrameErrorRate`, `MessageErrorRate` and device flags.
+  `RouteTable` (0x0008) adds per-destination `PathCost` and directional LQI where the node supports it, and the cluster's scalar attributes (`Channel`, `RoutingRole`, `NetworkName`, `PanId`, `ExtendedPanId`, `MeshLocalPrefix`, `OverrunCount`) describe the network itself.
 - Home Assistant's Matter integration keeps every node's attributes cached from the Matter Server subscription.
   ThreadSense reads that cache on each scan.
-  The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues a few bounded on-demand `NeighborTable` reads per scan (round-robin, at most once per minute per node, ~4 nodes per poll) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
-- A cached row only becomes a new sample when its RSSI, LQI, age or frame counters change.
-  Re-reading an unchanged cache is not a measurement.
-  Between reports, the last room states are held; a link whose row has not changed for 10 minutes ages out.
-  Offline nodes are ignored.
+  The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues a few bounded on-demand attribute reads per scan (round-robin, at most once per minute per node, ~4 nodes per poll covering neighbor and route tables) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
+- Every row present in a successfully read table is a measurement, including unchanged values — a quiet empty room legitimately reports the same numbers for hours.
+  Value changes are tracked separately and shown in diagnostics as `seconds_since_change`, while `seconds_since_seen`/`last_poll_age_seconds` show whether the source is still being polled.
+  Offline nodes are ignored; nodes without an HA area map their links to `unassigned` without blocking the rest.
 - Each node is an observer named `matter-<node_id>`, so links look like `matter-5:<hash>`.
+- Existing Home Assistant entities in a room's area (motion, door/window, light, switch states) are exported as read-only context in diagnostics to help interpret RF changes; they never train the room model by themselves.
 
 ### How rooms are fed (Matter)
 

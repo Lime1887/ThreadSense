@@ -13,9 +13,9 @@ It never writes to other integrations, exposes ports, or transfers data off-box.
 | `.storage/threadsense_room_models.<entry_id>` | Per-room presence-model baselines for one config entry (versioned, small) | Delete to reset that entry's learned baselines; removed automatically when the entry is deleted |
 | `.storage/threadsense_room_models` | Legacy shared store from earlier releases | Read once to seed a new per-entry store, then unused; safe to delete after upgrading |
 | Entity registry / states | Sensors and binary sensors under the ThreadSense device | Removed automatically when the entry is deleted |
-| Diagnostics | Redacted payload only (`signal_values_included: false`) | No raw RF values or secrets are included |
+| Diagnostics | Redacted payload with per-link signal metrics (`signal_values_included: true`, `link_signals`) and room context entity states | RF values are the measured diagnostics only; no secrets are included |
 
-The Matter source reads the attribute cache Home Assistant's Matter integration maintains and supplements it with a few bounded on-demand `NeighborTable` reads per poll (round-robin, each node at most once per minute) because the cache does not subscribe to the diagnostics cluster.
+The Matter source reads the attribute cache Home Assistant's Matter integration maintains and supplements it with a few bounded on-demand `NeighborTable`/`RouteTable` reads per poll (round-robin, each node at most once per minute) because the cache does not subscribe to the diagnostics cluster.
 The `thread_neighbor_feed` source polls only the user-configured HTTP(S) URL; no OTBR connection is opened.
 
 In `thread_neighbor_feed` mode the integration polls a user-configured HTTP(S) URL that returns a JSON array (or `{"nodes": [...]}`) of neighbor-diagnostics nodes.

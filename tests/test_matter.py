@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from homeassistant.core import HomeAssistant
 
 from custom_components.threadsense.collectors.matter import (
-    NEIGHBOR_TABLE_PATH, MatterNeighborReader, MatterNodeSnapshot, neighbor_rows)
+    NEIGHBOR_TABLE_PATH, ROUTE_TABLE_PATH, MatterNeighborReader,
+    MatterNodeSnapshot, neighbor_rows)
 from custom_components.threadsense.coordinator import ThreadSenseCoordinator
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -23,8 +24,28 @@ def test_neighbor_rows_maps_tags_and_sdk_names():
     assert rows[0]["ExtAddress"] == 0x1122334455667788
     assert rows[0]["LastRssi"] == -62 and rows[0]["AverageRssi"] == -63
     assert rows[0]["LQI"] == 3 and rows[0]["Age"] == 4
+    # Full NeighborTableStruct coverage: error rates, RLOC16 and device flags.
+    assert rows[0]["Rloc16"] == 0x1800
+    assert rows[0]["MessageErrorRate"] == 0
+    assert rows[0]["RxOnWhenIdle"] is True and rows[0]["IsChild"] is False
     assert rows[1] == {"ExtAddress": 7, "LastRssi": -70, "LQI": 2}
     assert rows[2] == {"ExtAddress": 9, "LastRssi": -71}
+
+
+def test_route_rows_and_merge_route_metrics():
+    from custom_components.threadsense.collectors.matter import merge_route_metrics, route_rows
+
+    routes = route_rows([{"0": 0x1122334455667788, "1": 0x1800, "2": 3, "3": 1,
+                          "4": 2, "5": 200, "6": 180, "7": 9, "8": True}])
+    assert routes[0]["PathCost"] == 2 and routes[0]["LQIIn"] == 200
+    neighbors = neighbor_rows([_row()])
+    merged = merge_route_metrics(neighbors, routes)
+    assert merged[0]["PathCost"] == 2
+    assert merged[0]["LinkQualityIn"] == 200 and merged[0]["LinkQualityOut"] == 180
+    # Direct neighbor fields win over route estimates when both exist.
+    direct = neighbor_rows([{**_row(), "9": None}])
+    direct[0]["PathCost"] = 7
+    assert merge_route_metrics(direct, routes)[0]["PathCost"] == 7
 
 
 def test_neighbor_rows_absent_attribute_is_none_and_invalid_rssi_is_missing():
@@ -45,15 +66,22 @@ def test_out_of_range_lqi_is_missing_and_does_not_abort_other_nodes():
     assert all(s.lqi is None for s in result.samples if s.link_id.startswith("matter-2"))
 
 
-def test_duplicate_neighbor_rows_do_not_look_changed_every_poll():
+def test_duplicate_neighbor_rows_count_once_per_poll():
     reader = MatterNeighborReader()
     node = MatterNodeSnapshot(5, True, [_row(last=-60), _row(last=-70)])
     assert len(reader.poll([node], now=T0).samples) == 1
+    # The duplicated row is deduplicated, but the surviving link is still a
+    # measurement on the next poll — just an unchanged one.
     again = reader.poll([node], now=T0 + timedelta(seconds=5))
-    assert again.samples == []
+    assert len(again.samples) == 1
+    assert again.changed_links == 0 and again.unchanged_links == 1
 
 
-def test_reader_emits_only_changed_rows_but_keeps_unchanged_links_observed():
+def test_reader_emits_a_sample_per_observed_row_every_poll():
+    """Unchanged rows are valid measurements (e.g. an empty room stays quiet).
+
+    Value *changes* are still counted separately for freshness diagnostics.
+    """
     reader = MatterNeighborReader()
     node = MatterNodeSnapshot(5, True, [_row()])
 
@@ -61,23 +89,49 @@ def test_reader_emits_only_changed_rows_but_keeps_unchanged_links_observed():
     assert len(first.samples) == 1
     assert first.samples[0].link_id.startswith("matter-5:")
     assert first.samples[0].rssi_dbm == -62
+    assert first.changed_links == 1
 
     same = reader.poll([node], now=T0 + timedelta(seconds=5))
-    assert same.samples == []
-    assert same.unchanged_links == 1
+    assert len(same.samples) == 1
+    assert same.changed_links == 0 and same.unchanged_links == 1
     assert same.observed_link_ids == {first.samples[0].link_id}
 
     changed = reader.poll([MatterNodeSnapshot(5, True, [_row(last=-68, link_fc=140)])],
                           now=T0 + timedelta(seconds=10))
     assert [s.rssi_dbm for s in changed.samples] == [-68]
+    assert changed.changed_links == 1
 
 
-def test_reader_ages_out_links_whose_row_never_changes():
-    reader = MatterNeighborReader(stale_after=60)
+def test_reader_observed_links_follow_row_presence_not_value_changes():
+    reader = MatterNeighborReader()
     node = MatterNodeSnapshot(5, True, [_row()])
     reader.poll([node], now=T0)
-    assert reader.poll([node], now=T0 + timedelta(seconds=30)).observed_link_ids
-    assert not reader.poll([node], now=T0 + timedelta(seconds=90)).observed_link_ids
+    # An unchanged table polled successfully stays observed indefinitely.
+    for step in (30, 300, 30000):
+        result = reader.poll([node], now=T0 + timedelta(seconds=step))
+        assert result.observed_link_ids, step
+        assert result.samples
+    # A node that goes offline or loses its table stops contributing links.
+    assert not reader.poll([MatterNodeSnapshot(5, False, [_row()])],
+                           now=T0 + timedelta(seconds=30001)).observed_link_ids
+    assert not reader.poll([MatterNodeSnapshot(5, True, None)],
+                           now=T0 + timedelta(seconds=30002)).observed_link_ids
+
+
+def test_reader_route_table_enriches_links_and_counts_coverage():
+    reader = MatterNeighborReader()
+    route = {"0": 0x1122334455667788, "1": 0x1800, "2": 3, "3": 1,
+             "4": 2, "5": 200, "6": 180, "7": 9, "8": True}
+    node = MatterNodeSnapshot(5, True, [_row()], route_table=[route])
+    result = reader.poll([node], now=T0)
+    assert result.nodes_with_route_table == 1 and result.routes_seen == 1
+    meta = result.samples[0].metadata
+    assert meta["path_cost"] == 2
+    assert meta["link_quality_in"] == 200 and meta["link_quality_out"] == 180
+    # A route-table value change counts as a link change.
+    route["4"] = 5
+    changed = reader.poll([node], now=T0 + timedelta(seconds=5))
+    assert changed.changed_links == 1
 
 
 def test_reader_skips_unavailable_nodes_and_counts_capability():
@@ -105,11 +159,14 @@ async def test_config_flow_rejects_matter_source_without_matter_integration():
 class _FakeMatterClient:
     def __init__(self):
         self.tables = {}
+        self.extra_attributes = {}
 
     def get_nodes(self):
         return [SimpleNamespace(node_id=node_id, available=True,
-                                node_data=SimpleNamespace(attributes=(
-                                    {NEIGHBOR_TABLE_PATH: table} if table is not None else {})))
+                                node_data=SimpleNamespace(attributes={
+                                    **({NEIGHBOR_TABLE_PATH: table}
+                                       if table is not None else {}),
+                                    **self.extra_attributes}))
                 for node_id, table in self.tables.items()]
 
 
@@ -140,36 +197,36 @@ async def test_matter_source_without_neighbor_tables_is_insufficient(tmp_path):
     assert data["nodes_with_neighbor_table"] == 0
 
 
-async def test_matter_source_maps_observer_to_room_and_holds_between_reports(tmp_path):
+async def test_matter_source_maps_observer_to_room_and_counts_unchanged_polls(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client, auto_baseline=True)
 
-    # A few genuine reports so the link has a feature and capture has begun.
-    for i in range(3):
-        client.tables = {5: [_row(last=-62 - (i % 2), link_fc=100 + i)]}
-        data = await coordinator._async_update_data()
+    # The first poll only seeds link history (no feature yet); from the
+    # second on, every successful poll — unchanged rows included — is a
+    # measurement, so an explicitly requested capture keeps collecting
+    # while the room is quiet instead of stalling on "no new report".
+    await coordinator._async_update_data()
+    data = await coordinator._async_update_data()
     assert data["status"] == "measured"
     link = next(iter(data["links"]))
     assert data["link_rooms"][link] == "kitchen"
     model = coordinator.room_models["kitchen"]
     assert model.state == "capturing"
-    remaining = model._capture_remaining
-    assert model._ineligible_streak == 0
+    assert model._capture_remaining == model.min_baseline - 1
 
-    # Polls with an unchanged cache neither drop the link nor feed the model
-    # a sample, so waiting for the next Matter report is not "missing data".
+    # Polls with an unchanged cache still feed the capture and keep the link.
     for _ in range(5):
         held = await coordinator._async_update_data()
+    assert held["status"] == "measured"
     assert link in held["links"]
-    assert held["rooms"] is data["rooms"]
-    assert model._capture_remaining == remaining
+    assert model._capture_remaining == model.min_baseline - 6
     assert model._ineligible_streak == 0
 
-    # A changed row is a new measurement and reaches the model.
+    # A changed row still counts as a new measurement.
     client.tables = {5: [_row(last=-62, link_fc=150)]}
     await coordinator._async_update_data()
-    assert model._capture_remaining == remaining - 1
+    assert model._capture_remaining == model.min_baseline - 7
 
 
 def _observer(observer, area_id):
@@ -240,26 +297,32 @@ async def test_matter_table_refresh_pulls_fresh_values_on_demand(tmp_path):
     async def refresh(node_id, path):
         calls.append((node_id, path))
         # The real client mutates the cached node in place; emulate that so
-        # nodes fetched earlier in the same poll see the fresh table.
-        client.tables[node_id][0].update(next(updates))
+        # nodes fetched earlier in the same poll see the fresh table. Only
+        # the neighbor table carries link measurements.
+        if path == NEIGHBOR_TABLE_PATH:
+            client.tables[node_id][0].update(next(updates))
 
     client.refresh_attribute = refresh
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
 
     first = await coordinator._async_update_data()
-    assert calls == [(5, NEIGHBOR_TABLE_PATH)]
-    assert first["table_refreshes"] == 1
+    # Neighbor and route tables are refreshed per node per interval.
+    assert calls == [(5, NEIGHBOR_TABLE_PATH), (5, ROUTE_TABLE_PATH)]
+    assert first["table_refreshes"] == 2
+    assert first["nodes_refreshed"] == 1
 
-    # Within the per-node interval the node is not refreshed again.
+    # Within the per-node interval the node is not refreshed again; the
+    # unchanged table still counts as a measurement, not a stale link.
     second = await coordinator._async_update_data()
-    assert calls == [(5, NEIGHBOR_TABLE_PATH)]
-    assert second["diagnostic"].startswith("0 new")
+    assert calls == [(5, NEIGHBOR_TABLE_PATH), (5, ROUTE_TABLE_PATH)]
+    assert second["status"] == "measured"
+    assert second["diagnostic"].startswith("0 changed")
 
     # Once due again, the refresh delivers a new measurement.
     coordinator._matter_refresh_at.clear()
     third = await coordinator._async_update_data()
-    assert len(calls) == 2
-    assert "1 new" in third["diagnostic"]
+    assert len(calls) == 4
+    assert "1 changed" in third["diagnostic"]
 
 
 async def test_matter_table_refresh_failures_do_not_break_the_poll(tmp_path):
@@ -272,7 +335,8 @@ async def test_matter_table_refresh_failures_do_not_break_the_poll(tmp_path):
     client.refresh_attribute = boom
     data = await _matter_coordinator(HomeAssistant(str(tmp_path)), client)._async_update_data()
     assert data["status"] == "measured"
-    assert data["table_refresh_failures"] == 1
+    # One failed read per table attribute; the poll itself still succeeds.
+    assert data["table_refresh_failures"] == 2
 
 
 async def test_matter_table_refresh_skipped_on_old_server_schema(tmp_path):
@@ -365,3 +429,97 @@ async def test_matter_observers_use_scoped_identifier_lookup(tmp_path, monkeypat
     assert observers[0]["device"] == "Hue bulb"
     assert observers[0]["area"] == "Kitchen"
     assert observers[0]["area_id"] == "kitchen"
+
+
+async def test_matter_source_reads_route_table_and_network_attributes(tmp_path):
+    from custom_components.threadsense.collectors.matter import (
+        ROUTE_TABLE_PATH, cluster_attribute_path)
+
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    client.extra_attributes = {
+        ROUTE_TABLE_PATH: [{"0": 0x1122334455667788, "1": 0x1800, "2": 3, "3": 1,
+                            "4": 2, "5": 200, "6": 180, "7": 9, "8": True}],
+        cluster_attribute_path(0x0000): 11,    # Channel
+        cluster_attribute_path(0x0001): 4,     # RoutingRole
+        cluster_attribute_path(0x0002): "ThreadSenseTest",
+    }
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    data = await coordinator._async_update_data()
+
+    assert data["status"] == "measured"
+    assert data["nodes_with_route_table"] == 1 and data["routes_seen"] == 1
+    assert data["network"]["channel"] == 11
+    assert data["network"]["network_name"] == "ThreadSenseTest"
+    # Route metrics are merged into the link's signal metadata.
+    meta = data["sample"].metadata
+    assert meta["path_cost"] == 2
+    assert meta["link_quality_in"] == 200 and meta["link_quality_out"] == 180
+    # Full NeighborTableStruct fields reach the sample metadata.
+    assert meta["message_error_rate"] == 0
+    assert meta["rloc16"] == 0x1800
+    assert meta["rx_on_when_idle"] is True and meta["is_child"] is False
+
+
+async def test_diagnostics_export_includes_signal_values(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+
+    diag = await coordinator.async_get_config_entry_diagnostics()
+
+    assert diag["signal_values_included"] is True
+    signals = diag["link_signals"]
+    assert signals, "expected per-link signal metrics in diagnostics"
+    entry = next(iter(signals.values()))
+    assert entry["last_rssi_dbm"] == -62 and entry["average_rssi_dbm"] == -63
+    assert entry["lqi"] == 3 and entry["last_poll_ok"] is True
+    assert "seconds_since_change" in entry and "seconds_since_seen" in entry
+    assert diag["matter"]["link_freshness"]
+    assert diag["context"] == {}
+
+
+async def test_failed_poll_preserves_link_room_mapping(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+
+    measured = await coordinator._async_update_data()
+    assert measured["status"] == "measured"
+    link_rooms = measured["link_rooms"]
+    assert link_rooms
+
+    # The node's table disappears: the poll degrades, but the last resolved
+    # mapping must survive instead of resetting to {}.
+    client.tables = {5: None}
+    degraded = await coordinator._async_update_data()
+    assert degraded["status"] == "insufficient_thread_diagnostics"
+    assert degraded["link_rooms"] == link_rooms
+    assert degraded["link_room_mapping" if "link_room_mapping" in degraded else "link_rooms"] == link_rooms
+
+
+async def test_single_node_refresh_failure_keeps_mapping_and_capture(tmp_path):
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 6: [_row(ext=0xAABBCCDDEEFF0011)]}
+    calls = []
+
+    async def flaky(node_id, path):
+        calls.append((node_id, path))
+        if node_id == 6:
+            raise RuntimeError("node unreachable")
+
+    client.refresh_attribute = flaky
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                    link_rooms="", room_areas=["kitchen"],
+                                    auto_baseline=True)
+    coordinator._matter_observers = lambda *a, **k: [_observer("matter-5", "kitchen")]
+
+    data = await coordinator._async_update_data()
+
+    assert data["status"] == "measured"
+    assert data["table_refresh_failures"] == 2  # both tables of node 6 failed
+    assert data["link_rooms"]
+    model = coordinator.room_models.get("kitchen")
+    assert model is not None

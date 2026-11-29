@@ -50,12 +50,18 @@ def parse_neighbor_table(
             "average_rssi_dbm": average,
             "last_rssi_dbm": latest,
             "age_seconds": age,
+            "rloc16": _bounded(row.get("Rloc16"), 0.0, 65535.0),
             "frame_error_rate": _number(row.get("FrameErrorRate")),
+            "message_error_rate": _number(row.get("MessageErrorRate")),
             "link_frame_counter": row.get("LinkFrameCounter"),
             "mle_frame_counter": row.get("MleFrameCounter"),
             "link_quality_in": _number(row.get("LinkQualityIn")),
             "link_quality_out": _number(row.get("LinkQualityOut")),
             "path_cost": _number(row.get("PathCost")),
+            "rx_on_when_idle": _bool(row.get("RxOnWhenIdle")),
+            "full_thread_device": _bool(row.get("FullThreadDevice")),
+            "full_network_data": _bool(row.get("FullNetworkData")),
+            "is_child": _bool(row.get("IsChild")),
         }
         samples.append(SignalSample(
             source_id=source_id,
@@ -93,6 +99,10 @@ def diagnostic_capability_summary(nodes: Iterable[dict[str, Any]]) -> dict[str, 
         "measured_direct_links": links,
         "has_any_measured_diagnostics": links > 0,
     }
+
+
+def _bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 def _number(value: Any) -> float | None:

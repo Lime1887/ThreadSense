@@ -15,9 +15,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .collectors.matter import (MATTER_SOURCE_ID, NEIGHBOR_TABLE_ATTRIBUTE,
-                                NEIGHBOR_TABLE_PATH, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
-                                MatterNeighborReader, MatterNodeSnapshot, observer_id)
+from .areas import matching_area_id
+from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, MATTER_SOURCE_ID,
+                                NEIGHBOR_TABLE_ATTRIBUTE, NEIGHBOR_TABLE_PATH,
+                                ROUTE_TABLE_ATTRIBUTE, ROUTE_TABLE_PATH,
+                                THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
+                                MatterNeighborReader, MatterNodeSnapshot,
+                                cluster_attribute_path, observer_id)
 from .collectors.neighbors import parse_feed_payload
 from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL,
@@ -53,6 +57,17 @@ def model_store_key(entry_id: str) -> str:
     """Per-entry storage key, so config entries cannot clobber each other."""
     return f"{DOMAIN}_room_models.{entry_id}"
 MODEL_SAVE_INTERVAL = 30.0
+
+
+def _jsonable(value):
+    """Best-effort JSON-safe conversion for cached Matter attribute values."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    return value
 # A link absent from consecutive successful polls is dropped after this many
 # misses so stale LinkState objects cannot keep feeding room aggregates.
 LINK_MISS_LIMIT = 2
@@ -83,9 +98,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._models_dirty = False
         self._last_model_save = 0.0
         self.matter_reader = MatterNeighborReader()
-        self._matter_cache: tuple[dict, dict] | None = None
         self._matter_stats: dict = {}
         self._matter_refresh_at: dict[int, float] = {}
+        self._matter_last_ok_at: float | None = None
+        # Last successfully resolved link->room mapping and per-link signal
+        # metrics, kept so a transient source failure does not blank the
+        # diagnostics export or the room entities' context.
+        self._last_link_rooms: dict[str, str] = {}
+        self._link_signals: dict[str, dict] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -344,14 +364,122 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for link_id in list(self._link_misses):
             if link_id not in self.links:
                 self._link_misses.pop(link_id, None)
+        for link_id in list(self._link_signals):
+            if link_id not in self.links:
+                self._link_signals.pop(link_id, None)
+
+    # -- per-link signal metrics & HA context -----------------------------------
+
+    _LINK_SIGNAL_KEYS = (
+        "last_rssi_dbm", "average_rssi_dbm", "frame_error_rate", "message_error_rate",
+        "age_seconds", "path_cost", "link_quality_in", "link_quality_out", "rloc16",
+        "rx_on_when_idle", "full_thread_device", "full_network_data", "is_child",
+    )
+
+    def _record_link_signals(self, samples) -> None:
+        """Store the latest measured metrics per link for diagnostics."""
+        now = dt_util.utcnow()
+        for sample in samples:
+            meta = sample.metadata or {}
+            entry = self._link_signals.setdefault(sample.link_id, {})
+            for key in self._LINK_SIGNAL_KEYS:
+                entry[key] = meta.get(key)
+            entry["rssi_dbm"] = sample.rssi_dbm
+            entry["lqi"] = sample.lqi
+            entry["source_id"] = sample.source_id
+            entry["last_poll_ok"] = True
+            entry["last_sample_at"] = now.isoformat()
+
+    def _mark_link_poll_results(self, seen_link_ids) -> None:
+        """Flag links missing from this poll's samples as not freshly measured."""
+        seen = {str(link_id) for link_id in seen_link_ids}
+        for link_id, entry in self._link_signals.items():
+            entry["last_poll_ok"] = link_id in seen
+
+    def _link_signals_summary(self) -> dict:
+        """Per-link signal metrics merged with reader freshness for export."""
+        freshness = (self.matter_reader.link_freshness(dt_util.utcnow())
+                     if self._is_matter() else {})
+        summary = {}
+        for link_id, entry in self._link_signals.items():
+            item = dict(entry)
+            fresh = freshness.get(link_id) or {}
+            item["seconds_since_change"] = fresh.get("seconds_since_change")
+            item["seconds_since_seen"] = fresh.get("seconds_since_seen")
+            item["updates"] = fresh.get("updates", 0)
+            summary[link_id] = item
+        return summary
+
+    _CONTEXT_DOMAINS = {"binary_sensor", "sensor", "switch", "light"}
+    _CONTEXT_MAX_ENTITIES = 40
+
+    def _room_context(self) -> dict:
+        """HA entity states per configured room, as diagnostics context.
+
+        Door/window, motion and light states are covariates that help
+        interpret RF changes (an open door changes attenuation) and support
+        manual empty/occupied labeling. They are context only: they never
+        train the room model by themselves.
+        """
+        try:
+            from homeassistant.helpers import entity_registry as er
+            registry = er.async_get(self.hass)
+        except Exception:  # noqa: BLE001 - context is best-effort
+            return {}
+        context: dict[str, dict] = {}
+        for room_id in self._configured_room_ids():
+            if room_id == UNASSIGNED_ROOM:
+                continue
+            try:
+                area_id = matching_area_id(self.hass, room_id)
+            except Exception:  # noqa: BLE001
+                area_id = None
+            if not area_id:
+                continue
+            try:
+                entity_ids = list(registry.async_entities_for_area(area_id))
+            except Exception:  # noqa: BLE001 - older registries lack the helper
+                entity_ids = [eid for eid, reg in getattr(registry, "entities", {}).items()
+                              if getattr(reg, "area_id", None) == area_id]
+            entities: dict[str, dict] = {}
+            for entity_id in entity_ids:
+                if len(entities) >= self._CONTEXT_MAX_ENTITIES:
+                    break
+                domain = entity_id.split(".", 1)[0]
+                if domain not in self._CONTEXT_DOMAINS:
+                    continue
+                try:
+                    reg_entry = registry.async_get(entity_id)
+                    if reg_entry is not None and getattr(reg_entry, "platform", None) == DOMAIN:
+                        continue  # never report our own entities as context
+                except Exception:  # noqa: BLE001
+                    pass
+                state = self.hass.states.get(entity_id)
+                if state is None:
+                    continue
+                entities[entity_id] = {"state": state.state,
+                                       "device_class": state.attributes.get("device_class")}
+            if entities:
+                context[room_id] = {"area_id": area_id, "entities": entities}
+        return context
 
     # -- sources ----------------------------------------------------------------
 
-    @staticmethod
-    def _unavailable(diagnostic: str, **extra) -> dict:
+    def _unavailable(self, diagnostic: str, **extra) -> dict:
+        """Unavailable payload that preserves the last known link context.
+
+        A transient source failure must not blank ``link_room_mapping`` or
+        drop already tracked links: the mapping and signal metrics survive
+        until a successful poll replaces them.
+        """
+        quality = (sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
+                   if self.links else 0.0)
         return {"source": "unknown", "status": "source_unavailable", "sample": None,
-                "links": {}, "rooms": {}, "link_rooms": {}, "data_quality": 0.0,
-                "diagnostic": diagnostic, "collector_available": False, "simulated": False, **extra}
+                "links": dict(self.links), "rooms": {},
+                "link_rooms": dict(self._last_link_rooms),
+                "data_quality": round(quality, 4), "context": self._room_context(),
+                "diagnostic": diagnostic, "collector_available": False, "simulated": False,
+                **extra}
 
     async def _async_update_data(self):
         await self._ensure_models_loaded()
@@ -370,6 +498,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 f"Data source '{source}' is not supported; reconfigure the entry "
                 "to Matter diagnostics or a neighbor feed", source=str(source))
         await self._maybe_save_models()
+        if isinstance(data, dict):
+            data["context"] = self._room_context()
         return data
 
     async def _update_feed(self) -> dict:
@@ -427,7 +557,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self.links[state.link_id] = state
         self.latest_sample = samples[-1]
         self._note_poll_link_ids(s.link_id for s in samples)
+        self._record_link_signals(samples)
+        self._mark_link_poll_results(s.link_id for s in samples)
         link_rooms = self._effective_link_rooms()
+        self._last_link_rooms = dict(link_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms)
         rooms = self._apply_room_models(raw_rooms, eligible=True)
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
@@ -488,25 +621,51 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         except (TypeError, ValueError):
             return False
 
-    def _neighbor_table(self, node):
-        """The node's NeighborTable attribute value, tolerant of path format.
+    def _cluster_attribute(self, node, cluster: int, attribute: int):
+        """One attribute of ``cluster`` on the node, tolerant of path format.
 
         Attribute paths look like ``<endpoint>/<cluster>/<attribute>``; the
-        cluster segment is matched as decimal or hex so both ``0/53/7`` and
-        ``0/35/7`` spellings resolve to cluster 0x0035.
+        cluster and attribute segments are matched as decimal or hex so both
+        ``0/53/7`` and ``0/35/7`` spellings resolve to cluster 0x0035, and
+        ``0x7``/``07`` spellings resolve to attribute 7.
         """
         attributes = self._node_attributes(node)
-        value = attributes.get(NEIGHBOR_TABLE_PATH)
-        if value is not None:
-            return value
+        for spelling in (f"0/{cluster}/{attribute}",
+                         f"0/0x{cluster:x}/0x{attribute:x}"):
+            value = attributes.get(spelling)
+            if value is not None:
+                return value
         for path, val in attributes.items():
             parts = str(path).split("/")
             if (len(parts) == 3
                     and self._segment_matches(parts[0], 0)
-                    and self._segment_matches(parts[1], THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
-                    and self._segment_matches(parts[2], NEIGHBOR_TABLE_ATTRIBUTE)):
+                    and self._segment_matches(parts[1], cluster)
+                    and self._segment_matches(parts[2], attribute)):
                 return val
         return None
+
+    def _neighbor_table(self, node):
+        """The node's NeighborTable attribute value (cluster 0x0035, attr 0x0007)."""
+        return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
+                                       NEIGHBOR_TABLE_ATTRIBUTE)
+
+    def _route_table(self, node):
+        """The node's RouteTable attribute value (cluster 0x0035, attr 0x0008)."""
+        return self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
+                                       ROUTE_TABLE_ATTRIBUTE)
+
+    def _network_attributes(self, node) -> dict | None:
+        """Scalar Thread Network Diagnostics attributes present on the node.
+
+        Values pass through ``_jsonable`` so binary/octet-string fields stay
+        JSON-serializable for the diagnostics export.
+        """
+        info = {}
+        for name, attribute in CLUSTER_ATTRIBUTE_IDS.items():
+            value = self._cluster_attribute(node, THREAD_NETWORK_DIAGNOSTICS_CLUSTER, attribute)
+            if value is not None:
+                info[name] = _jsonable(value)
+        return info or None
 
     def _matter_nodes(self):
         """All Matter client nodes, or ``None`` when Matter is not loaded."""
@@ -525,20 +684,26 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             try:
                 snapshots.append(MatterNodeSnapshot(
                     node_id=node.node_id, available=bool(getattr(node, "available", False)),
-                    neighbor_table=self._neighbor_table(node)))
+                    neighbor_table=self._neighbor_table(node),
+                    route_table=self._route_table(node),
+                    network=self._network_attributes(node)))
             except Exception:  # noqa: BLE001 - skip one malformed node, keep the rest
                 _LOGGER.debug("skipping malformed Matter node", exc_info=True)
         return snapshots
 
     async def _refresh_matter_tables(self, client, nodes) -> dict:
-        """Pull fresh NeighborTable values into the Matter attribute cache.
+        """Pull fresh NeighborTable/RouteTable values into the Matter cache.
 
         Returns per-poll counters for diagnostics. Nodes are refreshed
         round-robin, at most once per ``MATTER_NODE_REFRESH_MIN_INTERVAL`` and
-        at most ``MATTER_REFRESH_PER_POLL`` per poll, so Thread traffic stays
-        bounded regardless of network size or scan interval.
+        at most ``MATTER_REFRESH_PER_POLL`` nodes per poll (each contributing
+        one read per table attribute), so Thread traffic stays bounded
+        regardless of network size or scan interval. Each attribute read is
+        isolated: a single failing node or table never aborts the cycle, and
+        the node's cache entry is still marked attempted so a dead node is
+        not hammered every poll.
         """
-        stats = {"table_refreshes": 0, "table_refresh_failures": 0}
+        stats = {"table_refreshes": 0, "table_refresh_failures": 0, "nodes_refreshed": 0}
         refresh = getattr(client, "refresh_attribute", None)
         if refresh is None:
             return stats
@@ -559,64 +724,85 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 due.append((last if last is not None else 0.0, node_id))
         due.sort()
         for _, node_id in due[:MATTER_REFRESH_PER_POLL]:
-            stats["table_refreshes"] += 1
-            try:
-                await asyncio.wait_for(
-                    refresh(node_id, NEIGHBOR_TABLE_PATH), MATTER_REFRESH_TIMEOUT)
-            except Exception:  # noqa: BLE001 - one unreachable node must not stall the rest
-                stats["table_refresh_failures"] += 1
-                _LOGGER.debug("NeighborTable refresh failed for node %s", node_id, exc_info=True)
+            stats["nodes_refreshed"] += 1
+            for path in (NEIGHBOR_TABLE_PATH, ROUTE_TABLE_PATH):
+                stats["table_refreshes"] += 1
+                try:
+                    await asyncio.wait_for(
+                        refresh(node_id, path), MATTER_REFRESH_TIMEOUT)
+                except Exception:  # noqa: BLE001 - one read must not stall the rest
+                    stats["table_refresh_failures"] += 1
+                    _LOGGER.debug("diagnostics refresh failed for node %s path %s",
+                                  node_id, path, exc_info=True)
             # Mark attempted either way so a dead node is not hammered every poll.
             self._matter_refresh_at[node_id] = now
         return stats
 
+    @staticmethod
+    def _matter_network_summary(snapshots) -> dict:
+        """First non-null scalar diagnostics attribute per key, plus coverage."""
+        summary: dict = {}
+        for snap in snapshots:
+            for key, value in (snap.network or {}).items():
+                if key not in summary and value is not None:
+                    summary[key] = value
+        summary["nodes_reporting"] = sum(1 for snap in snapshots if snap.network)
+        return summary
+
     async def _update_matter(self) -> dict:
-        """Read Thread neighbor tables from HA's Matter attribute cache."""
+        """Read Thread diagnostics from HA's Matter attribute cache.
+
+        Every successfully read neighbor row is a measurement — including
+        unchanged values, which are exactly what an empty room produces — so
+        each poll feeds the link processors and room models. Value *changes*
+        are tracked separately for freshness diagnostics only.
+        """
         nodes = self._matter_nodes()
         if nodes is None:
             self._note_poll_link_ids(())
-            self._matter_cache = None
             return self._unavailable("Home Assistant Matter integration is not loaded",
                                      source=MATTER_SOURCE)
         client = self._matter_client()
         refresh_stats = (await self._refresh_matter_tables(client, nodes)
                          if client is not None else {})
-        result = self.matter_reader.poll(self._matter_snapshots(nodes), now=dt_util.utcnow())
+        snapshots = self._matter_snapshots(nodes)
+        result = self.matter_reader.poll(snapshots, now=dt_util.utcnow())
+        if result.nodes_with_neighbor_table:
+            self._matter_last_ok_at = time.monotonic()
+            last_poll_age = 0.0
+        elif self._matter_last_ok_at is not None:
+            last_poll_age = round(time.monotonic() - self._matter_last_ok_at, 1)
+        else:
+            last_poll_age = None
         self._matter_stats = {"nodes": result.nodes_seen, "nodes_available": result.nodes_available,
                               "nodes_with_neighbor_table": result.nodes_with_neighbor_table,
+                              "nodes_with_route_table": result.nodes_with_route_table,
+                              "routes_seen": result.routes_seen,
+                              "changed_links": result.changed_links,
+                              "last_poll_age_seconds": last_poll_age,
+                              "network": self._matter_network_summary(snapshots),
                               **refresh_stats}
         if not result.nodes_with_neighbor_table:
             self._note_poll_link_ids(())
-            self._matter_cache = None
             return self._unavailable(
                 f"None of {result.nodes_seen} Matter nodes exposes a Thread neighbor table",
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
-        links_before = set(self.links)
         for sample in result.samples:
             state = self.processor.add(sample)
             self.links[state.link_id] = state
         self._note_poll_link_ids(result.observed_link_ids)
+        self._record_link_signals(result.samples)
+        self._mark_link_poll_results(result.observed_link_ids)
         if not self.links:
-            self._matter_cache = None
             return self._unavailable(
-                "Thread neighbor tables have no fresh measured rows",
+                "Thread neighbor tables have no measured rows",
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
-        # Matter reports arrive far less often than the scan interval. Only a
-        # poll that brought new measurements, changed the link set or changed
-        # the link->room mapping (e.g. a device moved HA area) feeds the room
-        # models; in between, the last room states are kept so the models do
-        # not mistake waiting for a report as missing data.
         link_rooms = self._effective_link_rooms(nodes)
-        cached = self._matter_cache
-        mapping_changed = cached is not None and link_rooms != cached[1]
-        if result.samples or cached is None or set(self.links) != links_before or mapping_changed:
-            raw_rooms = self._aggregate_rooms(link_rooms)
-            rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
-        else:
-            rooms = cached[0]
-        self._matter_cache = (rooms, link_rooms)
+        self._last_link_rooms = dict(link_rooms)
+        raw_rooms = self._aggregate_rooms(link_rooms)
+        rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:
             self.latest_sample = result.samples[-1]
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
@@ -624,8 +810,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "sample": result.samples[-1] if result.samples else self.latest_sample,
                 "links": dict(self.links), "rooms": rooms, "link_rooms": link_rooms,
                 "data_quality": round(quality, 4),
-                "diagnostic": (f"{len(result.samples)} new and {result.unchanged_links} unchanged "
-                               f"neighbor rows from {result.nodes_with_neighbor_table} Matter nodes"),
+                "diagnostic": (f"{result.changed_links} changed and {result.unchanged_links} "
+                               f"unchanged neighbor rows from "
+                               f"{result.nodes_with_neighbor_table} Matter nodes"),
                 "simulated": False, **self._matter_stats}
 
     def _matter_observers(self, nodes=None) -> list[dict]:
@@ -694,6 +881,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "device": name, "area": area, "area_id": device.area_id if device else None,
                 "available": bool(getattr(node, "available", False)),
                 "neighbor_table": isinstance(self._neighbor_table(node), list),
+                "route_table": isinstance(self._route_table(node), list),
             })
         return observers
 
@@ -706,12 +894,17 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "data_quality": data.get("data_quality", 0.0),
             "sample_count": sum(s.sample_count for s in data.get("links", {}).values()),
             "link_room_mapping": data.get("link_rooms", {}),
+            # Measured per-link RF metrics (last/average RSSI, LQI, error
+            # rates, route cost, poll freshness) — real diagnostics values,
+            # never synthesized.
+            "link_signals": self._link_signals_summary(),
+            "signal_values_included": True,
+            "context": data.get("context") or self._room_context(),
             "feed_configured": bool(self._diagnostics_url()),
             "room_models": self.room_model_states(),
             "model_version": MODEL_VERSION,
-            "signal_values_included": False,
-            # Matter source only: which nodes can be mapped to rooms, and how
-            # often each neighbor row actually changes (the real cadence).
+            # Matter source only: which nodes can be mapped to rooms, the
+            # network summary, and per-link change vs. poll freshness.
             "matter": ({**self._matter_stats,
                         "observers": self._matter_observers(),
                         "link_freshness": self.matter_reader.link_freshness(dt_util.utcnow())}
