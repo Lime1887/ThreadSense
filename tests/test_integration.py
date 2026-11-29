@@ -377,3 +377,28 @@ async def test_legacy_store_is_adopted_once_and_saved_per_entry(tmp_path):
 
     await coordinator._maybe_save_models()
     assert "kitchen" in coordinator._model_store.saved["models"]
+
+
+async def test_baseline_capture_is_saved_without_waiting_for_a_poll(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry())
+    coordinator._model_store = _FakeStore(None)
+
+    coordinator.request_baseline_capture("kitchen")
+    await hass.async_block_till_done()
+
+    assert coordinator._model_store.saved is not None
+    assert coordinator._model_store.saved["models"]["kitchen"]["state"] == "capturing"
+    assert not coordinator._models_dirty
+
+
+async def test_auto_baseline_never_captures_the_unassigned_bucket(tmp_path):
+    # ``unassigned`` aggregates links that may belong to different rooms, so
+    # learning an "empty" baseline for it would be meaningless.
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry(data={"auto_baseline": True}))
+    raw = RoomState("unassigned", 0.9, "occupied", "heuristic", 3, 0.9, None, ())
+
+    coordinator._apply_room_models({"unassigned": raw}, eligible=True)
+
+    assert coordinator.room_models["unassigned"].state == "learning"

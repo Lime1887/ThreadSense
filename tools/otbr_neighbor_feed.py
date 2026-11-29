@@ -116,7 +116,9 @@ def parse_neighbor_table_output(text: str) -> list[dict[str, Any]]:
     differences (``Avg RSSI``/``Average RSSI``, optional flag columns).
     """
     headers, table_rows = _table_cells(text)
-    col_age = _find_col(headers, "age")
+    # "age" must match as a whole word: "Average RSSI" contains the substring
+    # "age" and would otherwise be picked as the age column.
+    col_age = next((i for i, h in enumerate(headers) if re.search(r"\bage\b", h)), None)
     col_avg = _find_col(headers, "avg", "rssi") or _find_col(headers, "average", "rssi")
     col_last = _find_col(headers, "last", "rssi")
     col_mac = _find_col(headers, "mac") or _find_col(headers, "extended")

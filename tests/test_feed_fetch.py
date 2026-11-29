@@ -108,6 +108,18 @@ async def test_feed_with_too_many_links_is_refused(tmp_path, monkeypatch):
     assert coordinator.processor.tracked_links == 0
 
 
+async def test_malformed_feed_payload_reports_unavailable(tmp_path, monkeypatch):
+    coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, json.dumps(_feed()).encode())
+
+    def boom(payload):
+        raise ValueError("malformed")
+
+    monkeypatch.setattr(coordinator_module, "parse_feed_payload", boom)
+    data = await coordinator._async_update_data()
+    assert data["status"] == "source_unavailable"
+    assert "malformed" in data["diagnostic"]
+
+
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):
     # Every poll invents brand-new neighbor ids.
     bodies = [json.dumps(_feed(20, prefix=f"p{poll}-")).encode() for poll in range(30)]

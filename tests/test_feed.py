@@ -56,6 +56,39 @@ def test_parse_feed_payload_marks_stale_rows():
     assert "stale" in samples[0].quality_flags
 
 
+def test_parse_feed_payload_treats_invalid_values_as_missing():
+    # OpenThread reports an unknown RSSI as 127; LQI scaling differs across
+    # stacks; json.loads accepts NaN literals. None of these may raise or be
+    # kept as measurements.
+    node = _node(rows=[
+        {"ExtAddress": "bad-last", "LastRssi": 127, "AverageRssi": -70, "LQI": 3},
+        {"ExtAddress": "bad-lqi", "LastRssi": -60, "LQI": 300},
+        {"ExtAddress": "nan", "LastRssi": float("nan"), "LQI": 3},
+        {"ExtAddress": "strings", "LastRssi": "-62", "LQI": "180"},
+    ])
+    samples = parse_feed_payload([node], timestamp=TS)
+    assert len(samples) == 4
+    assert any(s.rssi_dbm == -70.0 and s.lqi == 3.0 for s in samples)
+    assert any(s.rssi_dbm == -60.0 and s.lqi is None for s in samples)
+    assert any(s.rssi_dbm is None and s.lqi == 3.0 for s in samples)
+    assert any(s.rssi_dbm == -62.0 and s.lqi == 180.0 for s in samples)
+
+
+def test_parse_feed_payload_deduplicates_repeated_links():
+    node = _node(rows=[
+        {"ExtAddress": "aa", "LastRssi": -60},
+        {"ExtAddress": "aa", "LastRssi": -61},  # same neighbor listed twice
+        {"ExtAddress": "bb", "LastRssi": -70},
+    ])
+    samples = parse_feed_payload([node], timestamp=TS)
+    assert len(samples) == 2
+    assert samples[0].rssi_dbm == -60.0  # first row wins, like the Matter reader
+
+
+def test_feed_observer_id_is_capped():
+    assert len(feed_observer_id({"id": "x" * 500})) == 128
+
+
 def test_parse_feed_payload_rejects_garbage():
     assert parse_feed_payload(None, timestamp=TS) == []
     assert parse_feed_payload("not json", timestamp=TS) == []

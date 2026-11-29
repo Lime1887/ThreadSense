@@ -181,7 +181,7 @@ async def test_matter_source_maps_links_via_observer_device_area(tmp_path):
     client.tables = {5: [_row()]}
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
                                     link_rooms="", room_areas=["kitchen"])
-    coordinator._matter_observers = lambda: [
+    coordinator._matter_observers = lambda *a, **k: [
         _observer("matter-5", "kitchen"), _observer("matter-9", "unselected_room")]
 
     data = await coordinator._async_update_data()
@@ -196,7 +196,7 @@ async def test_matter_source_observer_without_selected_area_is_unassigned(tmp_pa
     client.tables = {5: [_row()]}
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
                                     link_rooms="", room_areas=["kitchen"])
-    coordinator._matter_observers = lambda: [_observer("matter-5", None)]
+    coordinator._matter_observers = lambda *a, **k: [_observer("matter-5", None)]
 
     data = await coordinator._async_update_data()
 
@@ -204,12 +204,36 @@ async def test_matter_source_observer_without_selected_area_is_unassigned(tmp_pa
     assert data["link_rooms"][link] == "unassigned"
 
 
+async def test_area_change_recomputes_rooms_without_new_neighbor_rows(tmp_path):
+    # The cached neighbor table is unchanged, so no new sample arrives — but
+    # a device moving HA area must still re-aggregate the links immediately.
+    client = _FakeMatterClient()
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                    link_rooms="", room_areas=["kitchen", "office"])
+    observers = [_observer("matter-5", "kitchen")]
+    coordinator._matter_observers = lambda *a, **k: observers
+
+    client.tables = {5: [_row(last=-62, link_fc=100)]}
+    await coordinator._async_update_data()
+    client.tables = {5: [_row(last=-63, link_fc=140)]}
+    data = await coordinator._async_update_data()
+    link = next(iter(data["links"]))
+    assert data["link_rooms"][link] == "kitchen"
+    assert data["rooms"]["kitchen"].link_count == 1
+
+    observers[0]["area_id"] = "office"
+    held = await coordinator._async_update_data()
+    assert held["link_rooms"][link] == "office"
+    assert held["rooms"]["office"].link_count == 1
+    assert held["rooms"]["kitchen"].link_count == 0
+
+
 async def test_explicit_link_mapping_wins_over_device_area(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
                                     link_rooms="matter-5 = office", room_areas=["kitchen"])
-    coordinator._matter_observers = lambda: [_observer("matter-5", "kitchen")]
+    coordinator._matter_observers = lambda *a, **k: [_observer("matter-5", "kitchen")]
 
     data = await coordinator._async_update_data()
 

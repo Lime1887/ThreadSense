@@ -87,6 +87,7 @@ The room assignment is automatic and follows your Home Assistant areas:
 - `{"nodes": [...]}` wrapper and `neighbors` as alias for `NeighborTable` are also accepted.
 - Observer id falls back through `ObserverId` → `observer_id` → `id` → `name` → `observer`.
 - Rows are the Matter Thread Network Diagnostics neighbor fields; rows without measured RSSI/LQI are skipped, rows older than ~120 s get a `stale` flag.
+  Out-of-range or non-finite values (e.g. OpenThread's `127` invalid-RSSI marker or `NaN` literals) count as missing rather than failing the feed, and a neighbor listed twice collapses to one sample.
   Optional `LinkQualityIn`/`LinkQualityOut`/`PathCost` fields (as produced by the OTBR exporter) are carried into sample metadata for diagnostics.
 - Link ids are derived as `<observer>:<sha256(ExtAddress)[:12]>` — opaque, stable, privacy-preserving.
 - No measurements → `insufficient_thread_diagnostics`; endpoint down/invalid → `source_unavailable`.
@@ -141,6 +142,7 @@ Every room behaves like its own configurable presence sensor:
   Two-point calibration gives the model both reference distributions; with only the empty baseline it falls back to deviation scoring.
 - A room stays `unknown` until an empty baseline is captured, either explicitly with the button or through *Auto baseline capture* (options).
   Auto capture is only a commissioning shortcut: enable it while the room is actually empty, because the first eligible samples become the baseline.
+  The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
 - Occupied calibration is optional but recommended: declare the room occupied for ~30 eligible samples.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
   Re-running **Capture empty baseline** replaces the old empty reference.

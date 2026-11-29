@@ -6,6 +6,7 @@ deferred into the setup functions.
 """
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from .const import DOMAIN
@@ -13,6 +14,8 @@ from .const import DOMAIN
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = ["sensor", "binary_sensor", "button"]
 
@@ -50,5 +53,12 @@ async def async_remove_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> Non
 async def async_unload_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id, None)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
+        if coordinator is not None:
+            try:
+                # Persist any pending calibration state; storage failures must
+                # never block an unload.
+                await coordinator.async_flush_models()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("model flush on unload failed", exc_info=True)
     return unload_ok

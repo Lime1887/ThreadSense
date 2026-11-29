@@ -179,9 +179,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 except (TypeError, ValueError):
                     _LOGGER.debug("skipping malformed stored model for %s", room_id)
 
-    async def _maybe_save_models(self) -> None:
+    async def _save_models(self, *, force: bool = False) -> None:
+        if not self._models_dirty:
+            return
         now = time.monotonic()
-        if not self._models_dirty or now - self._last_model_save < MODEL_SAVE_INTERVAL:
+        if not force and now - self._last_model_save < MODEL_SAVE_INTERVAL:
             return
         self._last_model_save = now
         payload = {"version": MODEL_STORE_VERSION,
@@ -192,6 +194,26 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         except Exception:  # noqa: BLE001
             _LOGGER.debug("room model store save failed", exc_info=True)
 
+    async def _maybe_save_models(self) -> None:
+        await self._save_models()
+
+    async def async_flush_models(self) -> None:
+        """Persist pending model state immediately.
+
+        Used after user-declared calibration actions and on entry unload so a
+        capture is not lost while waiting for the next (possibly hourly) poll.
+        """
+        await self._ensure_models_loaded()
+        await self._save_models(force=True)
+
+    def _schedule_model_save(self) -> None:
+        coro = self.async_flush_models()
+        try:
+            self.hass.async_create_task(coro)
+        except Exception:  # noqa: BLE001 - no running loop; poll-time save covers it
+            coro.close()
+            _LOGGER.debug("could not schedule room model save", exc_info=True)
+
     def request_baseline_capture(self, room_id: str, kind: str = "empty") -> None:
         """User-declared calibration window for one room (button action).
 
@@ -200,10 +222,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """
         self._model_for(room_id).request_capture(kind)
         self._models_dirty = True
+        self._schedule_model_save()
 
     def reset_room_model(self, room_id: str) -> None:
         self._model_for(room_id).reset()
         self._models_dirty = True
+        self._schedule_model_save()
 
     def room_model_states(self) -> dict[str, dict]:
         return {rid: {"state": m.state, "capture_kind": m.capture_kind,
@@ -215,7 +239,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     # -- link/room resolution -------------------------------------------------
 
-    def _observer_room_map(self) -> dict[str, str | None]:
+    def _observer_room_map(self, nodes=None) -> dict[str, str | None]:
         """``matter-<node>`` observer id -> room, via the device's HA area.
 
         Only areas the user selected as sensing rooms qualify; observers whose
@@ -224,7 +248,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """
         configured = set(self._configured_room_ids())
         mapping: dict[str, str | None] = {}
-        for observer in self._matter_observers():
+        for observer in self._matter_observers(nodes):
             area_id = observer.get("area_id")
             room = None
             if area_id:
@@ -234,16 +258,17 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             mapping[observer["observer"]] = room
         return mapping
 
-    def _effective_link_rooms(self) -> dict[str, str]:
+    def _effective_link_rooms(self, nodes=None) -> dict[str, str]:
         """Resolve every observed link to a room.
 
         An explicit ``link_rooms``/per-room mapping wins; the Matter source
         then falls back to the HA area of the observer's device; anything
         left lands in the fallback room (``unassigned`` for Matter).
+        ``nodes`` lets the Matter poll reuse the node list it already fetched.
         """
         rooms: dict[str, str] = {}
         fallback = self._fallback_room()
-        observer_rooms = self._observer_room_map() if self._is_matter() else {}
+        observer_rooms = (self._observer_room_map(nodes) if self._is_matter() else {})
         for link_id in self.links:
             room = resolve_link_room(link_id, self.link_rooms)
             if room is None:
@@ -270,7 +295,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             value = raw.probability if raw else None
             quality = raw.data_quality if raw else 0.0
             sample_eligible = eligible and value is not None and quality >= model.quality_gate
-            if self._auto_baseline() and model.state == "learning" and sample_eligible:
+            # ``unassigned`` aggregates links that may belong to different
+            # rooms, so its "empty" baseline would be meaningless; it stays
+            # unknown until real per-room evidence exists.
+            if (self._auto_baseline() and room_id != UNASSIGNED_ROOM
+                    and model.state == "learning" and sample_eligible):
                 model.request_capture()
                 self._models_dirty = True
             out = model.update(value, eligible=sample_eligible)
@@ -310,7 +339,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     @staticmethod
     def _unavailable(diagnostic: str, **extra) -> dict:
-        return {"source": "otbr_diagnostic", "status": "source_unavailable", "sample": None,
+        return {"source": "unknown", "status": "source_unavailable", "sample": None,
                 "links": {}, "rooms": {}, "link_rooms": {}, "data_quality": 0.0,
                 "diagnostic": diagnostic, "collector_available": False, "simulated": False, **extra}
 
@@ -365,7 +394,15 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._note_poll_link_ids(())
             return self._unavailable(f"Diagnostics feed request failed ({type(err).__name__})",
                                      source=FEED_SOURCE)
-        samples = parse_feed_payload(payload)
+        try:
+            samples = parse_feed_payload(payload)
+        except (TypeError, ValueError):
+            # One malformed row must not take down the whole update; the
+            # parser sanitizes values, so this is a last-resort guard.
+            _LOGGER.debug("neighbor feed payload malformed", exc_info=True)
+            self._note_poll_link_ids(())
+            return self._unavailable("Diagnostics feed payload is malformed",
+                                     source=FEED_SOURCE)
         if not samples:
             self._note_poll_link_ids(())
             return self._unavailable("Feed contained no measured neighbor diagnostics",
@@ -378,7 +415,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for sample in samples:
             state = self.processor.add(sample)
             self.links[state.link_id] = state
-        self._note_poll_link_ids(sample.link_id for sample in samples)
+        self.latest_sample = samples[-1]
+        self._note_poll_link_ids(s.link_id for s in samples)
         link_rooms = self._effective_link_rooms()
         raw_rooms = self._aggregate_rooms(link_rooms)
         rooms = self._apply_room_models(raw_rooms, eligible=True)
@@ -421,21 +459,24 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         return attributes if isinstance(attributes, dict) else {}
 
     @staticmethod
-    def _cluster_number(text) -> int | None:
-        """Cluster id from an attribute path segment, decimal or hex."""
+    def _segment_matches(text, target: int) -> bool:
+        """True when a path segment denotes ``target`` in decimal or hex.
+
+        Attribute paths look like ``<endpoint>/<cluster>/<attribute>``; the
+        cluster segment is matched as decimal or hex so both ``0/53/7`` and
+        ``0/35/7`` spellings resolve to cluster 0x0035, and ``0x7``/``07``
+        spellings resolve to attribute 7.
+        """
         s = str(text)
         try:
-            dec = int(s, 0)
+            if int(s, 0) == target:
+                return True
         except (TypeError, ValueError):
-            dec = None
+            pass
         try:
-            hexv = int(s, 16)
+            return int(s, 16) == target
         except (TypeError, ValueError):
-            hexv = None
-        for candidate in (dec, hexv):
-            if candidate == THREAD_NETWORK_DIAGNOSTICS_CLUSTER:
-                return candidate
-        return None
+            return False
 
     def _neighbor_table(self, node):
         """The node's NeighborTable attribute value, tolerant of path format.
@@ -450,20 +491,25 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return value
         for path, val in attributes.items():
             parts = str(path).split("/")
-            if (len(parts) == 3 and parts[0] == "0" and parts[2] == str(NEIGHBOR_TABLE_ATTRIBUTE)
-                    and self._cluster_number(parts[1]) is not None):
+            if (len(parts) == 3
+                    and self._segment_matches(parts[0], 0)
+                    and self._segment_matches(parts[1], THREAD_NETWORK_DIAGNOSTICS_CLUSTER)
+                    and self._segment_matches(parts[2], NEIGHBOR_TABLE_ATTRIBUTE)):
                 return val
         return None
 
-    def _matter_snapshots(self) -> list[MatterNodeSnapshot] | None:
+    def _matter_nodes(self):
+        """All Matter client nodes, or ``None`` when Matter is not loaded."""
         client = self._matter_client()
         if client is None:
             return None
         try:
-            nodes = client.get_nodes()
+            return list(client.get_nodes())
         except Exception:  # noqa: BLE001 - a failing Matter client has no diagnostics
             _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
             return []
+
+    def _matter_snapshots(self, nodes) -> list[MatterNodeSnapshot]:
         snapshots = []
         for node in nodes:
             try:
@@ -476,13 +522,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _update_matter(self) -> dict:
         """Read Thread neighbor tables from HA's Matter attribute cache."""
-        snapshots = self._matter_snapshots()
-        if snapshots is None:
+        nodes = self._matter_nodes()
+        if nodes is None:
             self._note_poll_link_ids(())
             self._matter_cache = None
             return self._unavailable("Home Assistant Matter integration is not loaded",
                                      source=MATTER_SOURCE)
-        result = self.matter_reader.poll(snapshots, now=dt_util.utcnow())
+        result = self.matter_reader.poll(self._matter_snapshots(nodes), now=dt_util.utcnow())
         self._matter_stats = {"nodes": result.nodes_seen, "nodes_available": result.nodes_available,
                               "nodes_with_neighbor_table": result.nodes_with_neighbor_table}
         if not result.nodes_with_neighbor_table:
@@ -504,18 +550,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
         # Matter reports arrive far less often than the scan interval. Only a
-        # poll that brought new measurements (or changed the link set) feeds
-        # the room models; in between, the last room states are kept so the
-        # models do not mistake waiting for a report as missing data. The
-        # link->room map is still refreshed every poll so device area changes
-        # take effect without waiting for a new neighbor row.
-        link_rooms = self._effective_link_rooms()
-        if result.samples or self._matter_cache is None or set(self.links) != links_before:
+        # poll that brought new measurements, changed the link set or changed
+        # the link->room mapping (e.g. a device moved HA area) feeds the room
+        # models; in between, the last room states are kept so the models do
+        # not mistake waiting for a report as missing data.
+        link_rooms = self._effective_link_rooms(nodes)
+        cached = self._matter_cache
+        mapping_changed = cached is not None and link_rooms != cached[1]
+        if result.samples or cached is None or set(self.links) != links_before or mapping_changed:
             raw_rooms = self._aggregate_rooms(link_rooms)
             rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         else:
-            rooms = self._matter_cache[0]
+            rooms = cached[0]
         self._matter_cache = (rooms, link_rooms)
+        if result.samples:
+            self.latest_sample = result.samples[-1]
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
         return {"source": MATTER_SOURCE, "status": "measured",
                 "sample": result.samples[-1] if result.samples else self.latest_sample,
@@ -525,8 +574,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                f"neighbor rows from {result.nodes_with_neighbor_table} Matter nodes"),
                 "simulated": False, **self._matter_stats}
 
-    def _matter_observers(self) -> list[dict]:
-        """Matter observers with their HA device name and area, for mapping rooms."""
+    def _matter_observers(self, nodes=None) -> list[dict]:
+        """Matter observers with their HA device name and area, for mapping rooms.
+
+        ``nodes`` may reuse the list the current poll already fetched; ``None``
+        fetches fresh nodes (used by diagnostics and one-off lookups).
+        """
         client = self._matter_client()
         if client is None:
             return []
@@ -546,11 +599,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 matter_entry_id = None
         except Exception:  # noqa: BLE001 - names are a convenience only
             return []
-        try:
-            nodes = list(client.get_nodes())
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
-            return []
+        if nodes is None:
+            try:
+                nodes = client.get_nodes()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
+                return []
         observers = []
         for node in nodes:
             node_id = getattr(node, "node_id", None)

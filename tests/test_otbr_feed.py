@@ -79,6 +79,21 @@ def test_router_table_metrics_merge_by_address():
     assert "LinkQualityIn" not in by_mac["1eb9ba8a6522636b"]
 
 
+def test_age_column_is_not_confused_by_average_rssi():
+    # "average rssi" contains the substring "age"; the age column must still
+    # be found when it does not come first.
+    table = """\
+| Role | Average RSSI | Age | Last RSSI | Extended MAC |
++------+---------------+-----+-----------+------------------+
+| R | -70 | 12 | -71 | aabbccddeeff0011 |
+Done
+"""
+    rows = feed_tool.parse_neighbor_table_output(table)
+    assert len(rows) == 1
+    assert rows[0]["Age"] == 12
+    assert rows[0]["AverageRssi"] == -70.0
+
+
 def test_router_table_output_without_metrics_is_empty():
     assert feed_tool.parse_router_table_output("no table here") == {}
     # A neighbor table has no LQ/path-cost columns, so it yields no metrics.

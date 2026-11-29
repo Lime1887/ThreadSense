@@ -46,7 +46,9 @@ def feed_observer_id(node: dict[str, Any]) -> str:
     for key in ("ObserverId", "observer_id", "id", "name", "Observer"):
         value = node.get(key)
         if value:
-            return str(value)
+            # The id becomes part of every link_id this node produces; cap it
+            # so a hostile or broken feed cannot inflate link keys unboundedly.
+            return str(value)[:128]
     return "observer"
 
 
@@ -58,14 +60,24 @@ def feed_neighbor_rows(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def parse_feed_payload(payload: Any, *, timestamp: datetime | None = None) -> list[SignalSample]:
-    """Convert a feed payload into normalized samples; empty when nothing measured."""
+    """Convert a feed payload into normalized samples; empty when nothing measured.
+
+    A neighbor listed twice (duplicate row or repeated node entry) yields one
+    sample, matching the Matter collector: replaying the same link twice would
+    double-count it in the per-link baseline and history.
+    """
     when = timestamp or datetime.now(timezone.utc)
     samples: list[SignalSample] = []
+    seen: set[str] = set()
     for node in iter_feed_nodes(payload):
-        samples.extend(parse_neighbor_table(
+        for sample in parse_neighbor_table(
             feed_observer_id(node),
             feed_neighbor_rows(node),
             timestamp=when,
             source_id=FEED_SOURCE_ID,
-        ))
+        ):
+            if sample.link_id in seen:
+                continue
+            seen.add(sample.link_id)
+            samples.append(sample)
     return samples

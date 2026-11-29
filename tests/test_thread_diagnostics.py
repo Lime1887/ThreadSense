@@ -37,6 +37,19 @@ def test_parser_skips_rows_without_actual_signal_and_marks_old_data_stale():
     assert "stale" in samples[0].quality_flags
 
 
+def test_parser_treats_out_of_range_values_as_missing_not_errors():
+    rows = [
+        {"ExtAddress": "a", "LastRssi": 127, "AverageRssi": -70, "LQI": 300},
+        {"ExtAddress": "b", "LastRssi": "-60", "LQI": "180"},
+    ]
+    samples = parse_neighbor_table("observer", rows,
+                                   timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert len(samples) == 2
+    assert samples[0].rssi_dbm == -70   # invalid LastRssi fell back to AverageRssi
+    assert samples[0].lqi is None       # LQI 300 is not a valid measurement
+    assert samples[1].rssi_dbm == -60 and samples[1].lqi == 180
+
+
 def test_coverage_summary_does_not_claim_sensing_readiness_from_counts():
     summary = diagnostic_capability_summary([
         {"NeighborTable": [{"LastRssi": -60}, {"AverageRssi": -70}]},

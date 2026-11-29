@@ -7,6 +7,7 @@ transport must be capability-checked separately for each supported stack.
 from __future__ import annotations
 
 from datetime import datetime
+import math
 from typing import Any, Iterable
 
 from .samples import SignalSample
@@ -33,9 +34,9 @@ def parse_neighbor_table(
         neighbor = row.get("ExtAddress")
         if neighbor is None:
             continue
-        average = _number(row.get("AverageRssi"))
-        latest = _number(row.get("LastRssi"))
-        lqi = _number(row.get("LQI"))
+        average = _bounded(row.get("AverageRssi"), -150.0, 20.0)
+        latest = _bounded(row.get("LastRssi"), -150.0, 20.0)
+        lqi = _bounded(row.get("LQI"), 0.0, 255.0)
         measured_rssi = latest if latest is not None else average
         if measured_rssi is None and lqi is None:
             continue
@@ -84,7 +85,8 @@ def diagnostic_capability_summary(nodes: Iterable[dict[str, Any]]) -> dict[str, 
             links += sum(
                 1 for item in neighbors
                 if isinstance(item, dict)
-                and (item.get("LastRssi") is not None or item.get("AverageRssi") is not None)
+                and (_bounded(item.get("LastRssi"), -150.0, 20.0) is not None
+                     or _bounded(item.get("AverageRssi"), -150.0, 20.0) is not None)
             )
     return {
         "nodes_with_neighbor_diagnostics": supported_nodes,
@@ -97,8 +99,29 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
-    return None
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    # json.loads accepts NaN/Infinity literals; they are not measurements.
+    return number if math.isfinite(number) else None
+
+
+def _bounded(value: Any, low: float, high: float) -> float | None:
+    """``_number`` restricted to the range ``SignalSample`` accepts.
+
+    OpenThread reports an unknown RSSI as 127 and LQI scaling differs across
+    implementations, so an out-of-range value is missing data, not an error:
+    it degrades to ``None`` instead of aborting the whole neighbor table.
+    """
+    number = _number(value)
+    if number is None or not low <= number <= high:
+        return None
+    return number
 
 
 def _opaque_neighbor(value: Any) -> str:
