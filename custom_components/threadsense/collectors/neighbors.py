@@ -24,6 +24,11 @@ from ..core.thread_diagnostics import parse_neighbor_table
 from ..core.samples import SignalSample
 
 FEED_SOURCE_ID = "thread_neighbor_feed"
+# Hard bound on neighbor rows parsed from one payload. The coordinator
+# rejects feeds with more than MAX_FEED_LINKS *links*, but rows are parsed
+# before that check; without a row cap a 1 MiB payload of tiny rows could
+# still allocate tens of thousands of samples per poll.
+MAX_FEED_ROWS = 4096
 
 
 def iter_feed_nodes(payload: Any) -> Iterable[dict[str, Any]]:
@@ -69,10 +74,15 @@ def parse_feed_payload(payload: Any, *, timestamp: datetime | None = None) -> li
     when = timestamp or datetime.now(timezone.utc)
     samples: list[SignalSample] = []
     seen: set[str] = set()
+    row_budget = MAX_FEED_ROWS
     for node in iter_feed_nodes(payload):
+        rows = feed_neighbor_rows(node)
+        if len(rows) > row_budget:
+            raise ValueError("feed exceeds the neighbor-row limit")
+        row_budget -= len(rows)
         for sample in parse_neighbor_table(
             feed_observer_id(node),
-            feed_neighbor_rows(node),
+            rows,
             timestamp=when,
             source_id=FEED_SOURCE_ID,
         ):

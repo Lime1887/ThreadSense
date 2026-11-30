@@ -79,6 +79,21 @@ def acceptable_feed_ip(ip) -> bool:
     return True
 
 
+def valid_feed_url(url: object) -> bool:
+    """A usable http(s) feed URL: parseable and with a real host.
+
+    Scheme-prefix checks alone accept ``http://`` or ``https://?x``; parsing
+    keeps malformed values out of the stored entry and the poller.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = URL(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.host)
+
+
 _SOURCE_DESCRIPTIONS = {
     MATTER_SOURCE: (
         "Reads the Thread neighbor diagnostics that your Matter-over-Thread "
@@ -214,7 +229,7 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if source == FEED_SOURCE:
                 if not url:
                     errors["base"] = "missing_feed_url"
-                elif not url.startswith(("http://", "https://")):
+                elif not valid_feed_url(url):
                     errors["base"] = "invalid_feed_url"
             if not errors:
                 data = dict(pending)
@@ -262,10 +277,10 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
 
     @staticmethod
     def _valid_feed_url(url: str) -> bool | None:
-        """``None`` = empty (allowed: reports unavailable), else scheme check."""
+        """``None`` = empty (allowed: reports unavailable), else parse check."""
         if not url:
             return None
-        return url.startswith(("http://", "https://"))
+        return valid_feed_url(url)
 
     async def async_step_init(self, user_input=None):
         errors = {}

@@ -127,3 +127,16 @@ def test_explicit_unassigned_room_is_not_duplicated():
     from custom_components.threadsense.core.rooms import entity_rooms
     entry = SimpleNamespace(options={"link_rooms": "node = unassigned"}, data={})
     assert entity_rooms(entry) == ["unassigned"]
+
+
+def test_malformed_structured_links_are_ignored():
+    from types import SimpleNamespace
+    from custom_components.threadsense.core.rooms import room_link_assignments
+    entry = SimpleNamespace(
+        options={"rooms": {
+            "a": {"links": "node-x"},          # bare string: one key
+            "b": {"links": {"node-y": 1}},     # dict: ignored entirely
+            "c": {"links": [123, "  ", "node-z"]},
+        }},
+        data={})
+    assert room_link_assignments(entry) == {"node-x": "a", "node-z": "c"}

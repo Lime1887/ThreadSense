@@ -191,6 +191,10 @@ _ROUTE_CAMEL_TAGS = {
 # malformed row degrades to "missing" instead of raising. OpenThread reports
 # an unknown RSSI as 127, which falls outside the plausible radio range.
 _VALUE_RANGES = {5: (0, 255), 6: (-150, 20), 7: (-150, 20)}
+# A real Thread neighbor/route table is far smaller than this; the cap keeps
+# a malfunctioning or hostile device from making one poll allocate
+# unbounded sample objects. Rows beyond the cap are treated as absent.
+_MAX_STRUCT_ROWS = 512
 
 
 def observer_id(node_id: int) -> str:
@@ -222,7 +226,7 @@ def _struct_rows(value: Any, field_names: dict[int, str],
     if not isinstance(value, list):
         return None
     rows: list[dict[str, Any]] = []
-    for entry in value:
+    for entry in value[:_MAX_STRUCT_ROWS]:
         if isinstance(entry, dict):
             pairs = entry.items()
         elif hasattr(entry, "__dict__") or hasattr(entry, "__dataclass_fields__"):

@@ -206,10 +206,11 @@ async def test_matter_source_maps_observer_to_room_and_counts_unchanged_polls(tm
     client.tables = {5: [_row()]}
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client, auto_baseline=True)
 
-    # The first poll only seeds link history (no feature yet); from the
-    # second on, every successful poll — unchanged rows included — is a
-    # measurement, so an explicitly requested capture keeps collecting
-    # while the room is quiet instead of stalling on "no new report".
+    # The first poll only seeds link history; from the second on, every
+    # successful poll — unchanged rows included — is a measurement, so an
+    # explicitly requested capture keeps collecting while the room is quiet
+    # instead of stalling on "no new report". (The RSSI-divergence feature
+    # can already fire on the first poll, so capture may start there.)
     await coordinator._async_update_data()
     data = await coordinator._async_update_data()
     assert data["status"] == "measured"
@@ -217,20 +218,20 @@ async def test_matter_source_maps_observer_to_room_and_counts_unchanged_polls(tm
     assert data["link_rooms"][link] == "kitchen"
     model = coordinator.room_models["kitchen"]
     assert model.state == "capturing"
-    assert model._capture_remaining == model.min_baseline - 1
+    assert model._capture_remaining == model.min_baseline - len(model._capture_buffer)
 
     # Polls with an unchanged cache still feed the capture and keep the link.
     for _ in range(5):
         held = await coordinator._async_update_data()
     assert held["status"] == "measured"
     assert link in held["links"]
-    assert model._capture_remaining == model.min_baseline - 6
     assert model._ineligible_streak == 0
 
     # A changed row still counts as a new measurement.
+    before = len(model._capture_buffer)
     client.tables = {5: [_row(last=-62, link_fc=150)]}
     await coordinator._async_update_data()
-    assert model._capture_remaining == model.min_baseline - 7
+    assert len(model._capture_buffer) == before + 1
 
 
 def _observer(observer, area_id):
@@ -486,6 +487,29 @@ async def test_diagnostics_export_includes_signal_values(tmp_path):
     assert diag["context"] == {}
 
 
+async def test_link_counter_deltas_exported_in_diagnostics(tmp_path):
+    # Frame/MLE counter deltas are diagnostics-only liveness signals; a
+    # counter reset reports None rather than a fabricated negative delta.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row(link_fc=100, mle_fc=10)]}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+
+    client.tables = {5: [_row(link_fc=160, mle_fc=25)]}
+    await coordinator._async_update_data()
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    entry = next(iter(diag["link_signals"].values()))
+    assert entry["link_frame_counter_delta"] == 60
+    assert entry["mle_frame_counter_delta"] == 15
+
+    client.tables = {5: [_row(link_fc=5, mle_fc=30)]}  # counter reset
+    await coordinator._async_update_data()
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    entry = next(iter(diag["link_signals"].values()))
+    assert entry["link_frame_counter_delta"] is None
+    assert entry["mle_frame_counter_delta"] == 5
+
+
 async def test_failed_poll_preserves_link_room_mapping(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
@@ -595,6 +619,63 @@ async def test_node_identity_resolves_link_target_room_and_scope(tmp_path):
     assert signal["target_room"] == "office"
     assert signal["link_scope"] == "inter_room"
     assert diag["room_links"]["kitchen"]["inter_room_links"] == 1
+
+
+async def test_inter_room_link_weakly_evidences_target_room(tmp_path):
+    # The RF path of an inter-room link crosses both endpoint rooms, so the
+    # link also contributes to the target room's aggregate — this is what
+    # gives rooms without any intra-room links (e.g. a hallway) signal.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+
+    async def node_diagnostics(node_id):
+        macs = {5: "0000000000000002", 9: "1122334455667788"}
+        return SimpleNamespace(network_type=SimpleNamespace(value="thread"),
+                               mac_address=macs[node_id], ip_adresses=["fd00::1"])
+
+    client.node_diagnostics = node_diagnostics
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                      link_rooms="", room_areas=["kitchen", "office"])
+    coordinator._matter_observers = lambda *a, **k: [
+        _observer("matter-5", "kitchen"), _observer("matter-9", "office")]
+
+    data = await coordinator._async_update_data()
+
+    link = next(iter(data["links"]))
+    assert link.startswith("matter-5:")
+    diag = await coordinator.async_get_config_entry_diagnostics()
+    assert diag["link_signals"][link]["link_scope"] == "inter_room"
+    # Primary room keeps the link; the target room picks it up as a weaker
+    # secondary contribution on top of its own observer links.
+    assert data["rooms"]["kitchen"].link_count == 1
+    office_links = [lid for lid, room in data["link_rooms"].items() if room == "office"]
+    assert data["rooms"]["office"].link_count == len(office_links) + 1
+
+
+async def test_room_without_intra_room_links_is_flagged(tmp_path):
+    # flur/badezimmer-style rooms: every assigned link crosses a boundary or
+    # is unresolved, so the score can only ever be boundary evidence. The
+    # evidence flags this instead of implying intra-room coverage.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+
+    async def node_diagnostics(node_id):
+        macs = {5: "0000000000000002", 9: "1122334455667788"}
+        return SimpleNamespace(network_type=SimpleNamespace(value="thread"),
+                               mac_address=macs[node_id], ip_adresses=["fd00::1"])
+
+    client.node_diagnostics = node_diagnostics
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
+                                      link_rooms="", room_areas=["kitchen", "office"])
+    coordinator._matter_observers = lambda *a, **k: [
+        _observer("matter-5", "kitchen"), _observer("matter-9", "office")]
+
+    data = await coordinator._async_update_data()
+
+    # kitchen's only link is inter_room -> boundary-only flag; office has an
+    # unresolved link -> also boundary-only.
+    assert "no_intra_room_links" in data["rooms"]["kitchen"].evidence
+    assert "no_intra_room_links" in data["rooms"]["office"].evidence
 
 
 async def test_node_identity_marks_unmatched_and_same_room_links(tmp_path):
@@ -952,3 +1033,22 @@ async def test_poll_cycle_guard_returns_unavailable_instead_of_raising(tmp_path)
     data = await coordinator._async_update_data()
     assert data["status"] == "source_unavailable"
     assert "Internal update error" in data["diagnostic"]
+
+
+def test_neighbor_rows_caps_absurd_table_sizes():
+    from custom_components.threadsense.collectors.matter import _MAX_STRUCT_ROWS
+    rows = neighbor_rows([_row(ext=i) for i in range(_MAX_STRUCT_ROWS + 100)])
+    assert len(rows) == _MAX_STRUCT_ROWS
+
+
+async def test_matter_source_refuses_absurd_link_counts(tmp_path):
+    # Three nodes each reporting a full (capped) neighbor table exceed the
+    # per-poll link bound; the poll must degrade honestly, not track them.
+    client = _FakeMatterClient()
+    client.tables = {node_id: [_row(ext=i) for i in range(512)]
+                     for node_id in (5, 6, 7)}
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    data = await coordinator._async_update_data()
+    assert data["status"] == "insufficient_thread_diagnostics"
+    assert "more than" in data["diagnostic"]
+    assert coordinator.processor.tracked_links == 0

@@ -92,8 +92,14 @@ def room_link_assignments(entry) -> dict[str, str]:
         if not isinstance(cfg, dict):
             continue
         rid = normalize_room_id(str(room_id))
-        for key in cfg.get("links") or []:
-            mapping[str(key)] = rid
+        links = cfg.get("links")
+        if isinstance(links, str):
+            links = [links]
+        if not isinstance(links, (list, tuple)):
+            continue
+        for key in links:
+            if isinstance(key, str) and key.strip():
+                mapping[key.strip()] = rid
     return mapping
 
 

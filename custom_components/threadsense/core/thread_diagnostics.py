@@ -53,8 +53,8 @@ def parse_neighbor_table(
             "rloc16": _bounded(row.get("Rloc16"), 0.0, 65535.0),
             "frame_error_rate": _number(row.get("FrameErrorRate")),
             "message_error_rate": _number(row.get("MessageErrorRate")),
-            "link_frame_counter": row.get("LinkFrameCounter"),
-            "mle_frame_counter": row.get("MleFrameCounter"),
+            "link_frame_counter": _counter(row.get("LinkFrameCounter")),
+            "mle_frame_counter": _counter(row.get("MleFrameCounter")),
             "link_quality_in": _number(row.get("LinkQualityIn")),
             "link_quality_out": _number(row.get("LinkQualityOut")),
             "path_cost": _number(row.get("PathCost")),
@@ -108,17 +108,30 @@ def _bool(value: Any) -> bool | None:
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    elif isinstance(value, str):
-        try:
+    try:
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
             number = float(value.strip())
-        except ValueError:
+        else:
             return None
-    else:
+    except (TypeError, ValueError, OverflowError):
         return None
     # json.loads accepts NaN/Infinity literals; they are not measurements.
     return number if math.isfinite(number) else None
+
+
+def _counter(value: Any) -> int | None:
+    """Frame/MLE counter as a non-negative uint32, or ``None`` when malformed.
+
+    These values only feed diagnostics deltas; a NaN/Infinity or fractional
+    report must degrade to missing instead of breaking the poll later.
+    """
+    number = _number(value)
+    if (number is None or not number.is_integer()
+            or not 0 <= number <= 0xFFFFFFFF):
+        return None
+    return int(number)
 
 
 def _bounded(value: Any, low: float, high: float) -> float | None:
@@ -138,7 +151,9 @@ def neighbor_token(value: Any) -> str:
     """Stable non-literal address token to keep MAC/EUI out of derived IDs."""
     import hashlib
 
-    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:12]
+    # Addresses are short; cap the hashed input so an oversized feed value
+    # cannot burn CPU on a megabyte-scale digest per row.
+    return hashlib.sha256(str(value)[:256].encode("utf-8")).hexdigest()[:12]
 
 
 def _opaque_neighbor(value: Any) -> str:

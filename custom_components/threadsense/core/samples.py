@@ -3,7 +3,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 from typing import Any
+
+
+def _finite(value) -> bool:
+    """Finite int/float; bools and ints too large for float() are not."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,9 +37,15 @@ class SignalSample:
             raise ValueError("timestamp must be timezone-aware")
         if self.rssi_dbm is None and self.lqi is None:
             raise ValueError("sample must contain at least one measured signal value")
-        if self.rssi_dbm is not None and not -150 <= self.rssi_dbm <= 20:
+        if self.rssi_dbm is not None and (
+                isinstance(self.rssi_dbm, bool)
+                or not _finite(self.rssi_dbm)
+                or not -150 <= self.rssi_dbm <= 20):
             raise ValueError("rssi_dbm outside plausible radio range")
-        if self.lqi is not None and not 0 <= self.lqi <= 255:
+        if self.lqi is not None and (
+                isinstance(self.lqi, bool)
+                or not _finite(self.lqi)
+                or not 0 <= self.lqi <= 255):
             raise ValueError("lqi must be between 0 and 255")
 
     @classmethod
@@ -63,3 +80,7 @@ class RoomState:
     # Strongest contributing links as (link_id, weight) pairs, so a score
     # can be traced back to concrete observer->neighbor measurements.
     top_links: tuple = ()
+    # Per-link raw evidence (feature * quality, before room/link weights) as
+    # (link_id, value) pairs. Captures use it to learn which links actually
+    # discriminate empty from occupied; it is bounded and link ids stay opaque.
+    link_evidence: tuple = ()

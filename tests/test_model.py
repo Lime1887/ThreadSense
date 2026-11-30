@@ -29,7 +29,9 @@ def test_capture_window_marks_baseline_and_scores_deviations():
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
     m.request_capture()
     assert m.state == "capturing"
-    for _ in range(5):
+    # Enough samples that the empirical CDF resolves the deviation; the
+    # capture buffer accepts beyond min_baseline.
+    for _ in range(60):
         m.update(0.02, eligible=True)
     # Samples stay buffered until the session commits; a stray press can no
     # longer wipe the reference.
@@ -40,8 +42,9 @@ def test_capture_window_marks_baseline_and_scores_deviations():
     out = m.update(0.9, eligible=True)
     assert out["label"] == "occupied"
     assert out["probability"] > 0.8
-    # Back at baseline -> clear.
-    out = m.update(0.02, eligible=True)
+    # Back at baseline -> clear once the hysteresis window agrees.
+    for _ in range(3):
+        out = m.update(0.02, eligible=True)
     assert out["label"] == "clear"
 
 
@@ -133,7 +136,7 @@ def test_reset_returns_to_learning():
 def test_serialization_roundtrip():
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.6)
     m.request_capture()
-    for _ in range(5):
+    for _ in range(30):
         m.update(0.03, eligible=True)
     m.complete_capture()
     m2 = RoomPresenceModel.from_dict(m.to_dict())
@@ -148,13 +151,13 @@ def test_serialization_roundtrip():
 def test_occupied_reference_improves_two_point_classification():
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
     m.request_capture("empty")
-    for _ in range(5):
+    for _ in range(30):
         m.update(0.02, eligible=True)
     m.complete_capture()
     assert m.state == "ready"
     # Occupied calibration window.
     m.request_capture("occupied")
-    for _ in range(5):
+    for _ in range(30):
         m.update(0.9, eligible=True)
     m.complete_capture()
     assert m.occupied_reference_ready
@@ -163,7 +166,8 @@ def test_occupied_reference_improves_two_point_classification():
     out = m.update(0.9, eligible=True)
     assert out["label"] == "occupied"
     assert "occupied_reference" in out["evidence"]
-    out = m.update(0.02, eligible=True)
+    for _ in range(3):
+        out = m.update(0.02, eligible=True)
     assert out["label"] == "clear"
 
 
@@ -192,17 +196,18 @@ def test_small_reference_gap_still_scores_occupied():
     # sitting exactly on the occupied reference scored ~0.53 -> clear.
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
     m.request_capture("empty")
-    for _ in range(5):
+    for _ in range(30):
         m.update(0.40, eligible=True)
     m.complete_capture()
     m.request_capture("occupied")
-    for _ in range(5):
+    for _ in range(30):
         m.update(0.45, eligible=True)
     m.complete_capture()
     out = m.update(0.45, eligible=True)
     assert out["label"] == "occupied"
     assert out["probability"] > 0.6
-    out = m.update(0.40, eligible=True)
+    for _ in range(3):
+        out = m.update(0.40, eligible=True)
     assert out["label"] == "clear"
 
 
@@ -220,6 +225,31 @@ def test_occupied_capture_does_not_replace_empty_baseline():
     # not instantly occupied.
     out = m.update(0.4, eligible=True)
     assert out["model_state"] == "ready"
+
+
+def test_drift_track_never_absorbs_occupied_like_values():
+    # Regression: the drift band (~±0.1 absolute) is wider than the
+    # empty/occupied gap, so occupied-level values used to ratchet the empty
+    # baseline upward until both references collapsed (kitchen: separation
+    # 0.57 -> 0.085, score pinned at 0.5).
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(5):
+        m.update(0.40, eligible=True)
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(5):
+        m.update(0.50, eligible=True)
+    m.complete_capture()
+    before = list(m._baseline)
+    # 0.48 sits inside the drift band but is closer to the occupied median.
+    for _ in range(10):
+        m.update(0.48, eligible=True)
+    assert list(m._baseline) == before
+    # And a value closer to empty still tracks normally.
+    for _ in range(3):
+        m.update(0.42, eligible=True)
+    assert len(m._baseline) == len(before) + 3
 
 
 def test_capture_kind_roundtrip():
@@ -324,6 +354,77 @@ def test_last_eval_exposes_score_inputs_for_transparency():
     assert m.last_eval is None
 
 
+def test_label_hysteresis_requires_consecutive_polls_to_flip():
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
+                          hysteresis_polls=3)
+    m.request_capture()
+    for _ in range(60):
+        m.update(0.02, eligible=True)
+    m.complete_capture()
+    # The first scored poll adopts its candidate immediately.
+    assert m.update(0.9, eligible=True)["label"] == "occupied"
+    # Two clear polls are not enough to flip the label back.
+    assert m.update(0.02, eligible=True)["label"] == "occupied"
+    assert m.update(0.02, eligible=True)["label"] == "occupied"
+    assert m.update(0.02, eligible=True)["label"] == "clear"
+    # Symmetric on the way back up: single occupied polls stay clear.
+    assert m.update(0.9, eligible=True)["label"] == "clear"
+    assert m.update(0.9, eligible=True)["label"] == "clear"
+    assert m.update(0.9, eligible=True)["label"] == "occupied"
+    # The raw probability is still reported every poll, ungated.
+    assert m.last_eval["candidate_label"] == "occupied"
+
+
+def test_capture_learns_per_link_weights_and_resets_scores():
+    # Links that discriminate empty from occupied earn weight; a link that
+    # shows the same evidence in both captures is damped to the floor. The
+    # aggregate score scale changes with the weights, so the score references
+    # are honestly reset and recalibration is required.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.1, eligible=True,
+                 link_evidence=(("a", 0.05), ("b", 0.30)))
+    m.complete_capture()
+    assert m.state == "ready"
+    assert m.link_weights == {}
+
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.5, eligible=True,
+                 link_evidence=(("a", 0.60), ("b", 0.30)))
+    m.complete_capture()
+    assert m.state == "learning"
+    assert m.last_reason == "link_weights_updated_recalibrate"
+    weights = m.link_weights
+    assert weights["a"] == 1.0
+    assert weights["b"] == 0.2
+    # Per-link evidence stats survive the score reset (they are
+    # weight-independent), so recalibration relearns stable weights.
+    assert len(m._link_empty["a"]) == 30
+    assert len(m._link_occupied["a"]) == 30
+
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.1, eligible=True,
+                 link_evidence=(("a", 0.05), ("b", 0.30)))
+    m.complete_capture()
+    assert m.state == "ready"
+    assert m.link_weights["b"] == 0.2
+    assert len(m._link_empty["a"]) == 60
+
+
+def test_abort_capture_discards_link_evidence_buffer():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(10):
+        m.update(0.1, eligible=True, link_evidence=(("a", 0.5),))
+    m.abort_capture()
+    assert m._capture_links == {}
+    assert m._link_empty == {}
+    assert m.link_weights == {}
+
+
 def test_capture_status_reports_instruction_and_progress():
     from custom_components.threadsense.core.model import capture_status
 
@@ -366,3 +467,51 @@ def test_capture_status_reports_instruction_and_progress():
 
     stale = capture_status({"state": "stale"})
     assert stale["status"].startswith("Stale")
+
+
+def test_update_rejects_non_finite_and_out_of_range_scores():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.request_capture("empty")
+    for bad in (float("nan"), float("inf"), -0.1, 1.5, True):
+        out = m.update(bad, eligible=True)
+        assert out["label"] == "unknown"
+    assert len(m._capture_buffer) == 0
+    m.update(0.05, eligible=True)
+    assert len(m._capture_buffer) == 1
+
+
+def test_from_dict_sanitizes_malformed_stored_values():
+    data = {
+        "version": MODEL_VERSION, "room_id": "r",
+        "baseline_window": 30, "min_baseline": 500,  # clamped to the window
+        "quality_gate": float("nan"), "threshold": "bad",
+        "stale_after": -2, "hysteresis_polls": "x",
+        "baseline": [0.1, float("nan"), float("inf"), True, "x", 10**400, 0.2],
+        "occupied": [float("-inf"), 0.9],
+        "capture_remaining": "abc", "hysteresis_count": -7,
+        "link_weights": {"a": float("nan"), "b": 2.0, "c": True},
+        "last_reason": "x" * 500,
+    }
+    m = RoomPresenceModel.from_dict(data)
+    assert m.baseline_window == 30
+    assert m.min_baseline == 30
+    assert m.quality_gate == 0.5
+    assert m.threshold == 0.55
+    assert m.stale_after == 1
+    assert m.hysteresis_polls == 3
+    assert list(m._baseline) == [0.1, 0.2]
+    assert list(m._occupied) == [0.9]
+    assert m._capture_remaining == 0
+    assert m._hysteresis_count == 0
+    assert m.link_weights == {"b": 1.0}
+    assert m.last_reason == "x" * 200
+
+
+def test_from_dict_falls_back_on_corrupt_scalars():
+    m = RoomPresenceModel.from_dict({
+        "room_id": "r", "baseline_window": "junk", "min_baseline": None,
+        "quality_gate": "bad", "stale_after": [], "state": 42})
+    assert m.baseline_window == 120
+    assert m.min_baseline == 30
+    assert m.quality_gate == 0.5
+    assert m.state == "learning"

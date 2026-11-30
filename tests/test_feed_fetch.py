@@ -120,6 +120,23 @@ async def test_malformed_feed_payload_reports_unavailable(tmp_path, monkeypatch)
     assert "malformed" in data["diagnostic"]
 
 
+def test_valid_feed_url_requires_a_parseable_http_url():
+    from custom_components.threadsense.config_flow import valid_feed_url
+    assert valid_feed_url("http://feed.local/feed.json")
+    assert valid_feed_url("https://192.168.1.10:8080/feed")
+    for bad in ("", "http://", "https://?x", "ftp://host/x", None, 42):
+        assert not valid_feed_url(bad), bad
+
+
+async def test_invalid_feed_url_reports_unavailable_without_request(tmp_path, monkeypatch):
+    coordinator, calls = _feed_coordinator(tmp_path, monkeypatch,
+                                           _FakeResponse(b"{}", chunk=5))
+    coordinator.entry.data["diagnostics_url"] = "http://"
+    data = await coordinator._async_update_data()
+    assert data["status"] == "source_unavailable"
+    assert calls == []  # no HTTP request is attempted for a malformed URL
+
+
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):
     # Every poll invents brand-new neighbor ids.
     bodies = [json.dumps(_feed(20, prefix=f"p{poll}-")).encode() for poll in range(30)]

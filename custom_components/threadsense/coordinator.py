@@ -28,6 +28,7 @@ from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
                                 MatterNeighborReader, MatterNodeSnapshot,
                                 _ext_key, cluster_attribute_path, observer_id)
 from .collectors.neighbors import parse_feed_payload
+from .config_flow import valid_feed_url
 from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
                     CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL,
                     CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
@@ -50,9 +51,12 @@ MATTER_DOMAIN = "matter"
 FEED_TIMEOUT = aiohttp.ClientTimeout(total=10)
 # A real neighbor-table feed is a few KiB; anything near this is not one.
 MAX_FEED_BYTES = 1024 * 1024
-# Thread allows at most 32 routers, each with a bounded neighbor table, so a
-# home mesh stays well under this many direct links.
-MAX_FEED_LINKS = 1024
+# Links tracked per poll are bounded for both sources: Thread allows at
+# most 32 routers, each with a bounded neighbor table, so a home mesh stays
+# well under this many direct links. Anything beyond is refused, not tracked.
+MAX_OBSERVED_LINKS = 1024
+# Kept as the feed-path name; both sources share the same bound.
+MAX_FEED_LINKS = MAX_OBSERVED_LINKS
 # Earlier releases kept every config entry's models under this one key, so
 # entries overwrote each other. It is now only read once, as a migration source.
 LEGACY_MODEL_STORE_KEY = f"{DOMAIN}_room_models"
@@ -85,6 +89,10 @@ LINK_MISS_LIMIT = 2
 MATTER_NODE_REFRESH_MIN_INTERVAL = 30.0
 MATTER_REFRESH_PER_POLL = 6
 MATTER_REFRESH_TIMEOUT = 8.0
+# Total wall-clock budget for all on-demand Matter reads in one poll
+# (table refreshes + identity lookups). Without it, N nodes x timeout can
+# stall a poll for minutes while the scan interval says seconds.
+MATTER_REFRESH_BUDGET = 20.0
 # node_diagnostics() resolves interface type/MAC/IPs per node; identity is
 # static, so each node is queried once (failures retried after a delay).
 NODE_IDENTITY_PER_POLL = 4
@@ -114,6 +122,10 @@ _LINK_SCOPE_WEIGHTS = {
     "unassigned_target": 0.25,
     "unassigned_link": 0.25,
 }
+# An inter-room link's RF path straddles both endpoint rooms, so it also
+# weakly evidences its target's room — at half the inter-room weight, and
+# only when the target resolved to a configured room.
+_SECONDARY_ROOM_WEIGHT = 0.25
 
 
 def _mac_ext_candidates(mac: object) -> list[int]:
@@ -164,6 +176,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # diagnostics export or the room entities' context.
         self._last_link_rooms: dict[str, str] = {}
         self._link_signals: dict[str, dict] = {}
+        # link_id -> {"link_frame_counter": int, "mle_frame_counter": int}
+        # last seen values, for per-poll counter deltas in diagnostics.
+        self._link_counter_prev: dict[str, dict] = {}
         # node_id -> {"network_type", "ext_candidates", "ip_count"} resolved
         # once via node_diagnostics(); _node_identity_failed throttles retries.
         self._node_identity: dict[int, dict] = {}
@@ -179,7 +194,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         raw = entry_value(entry, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
         try:
             return max(MIN_SCAN_INTERVAL, min(MAX_SCAN_INTERVAL, int(raw)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return DEFAULT_SCAN_INTERVAL
 
     def _room_config(self, room_id: str) -> dict:
@@ -193,10 +208,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         raw = self._room_config(room_id).get("threshold")
         if raw is None:
             return self._occupied_threshold()
+        return self._finite_threshold(raw)
+
+    @staticmethod
+    def _finite_threshold(raw) -> float:
+        """A usable 0..1 threshold, or the default; NaN must never reach scoring."""
         try:
-            return float(raw)
-        except (TypeError, ValueError):
-            return self._occupied_threshold()
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return 0.55
+        return value if math.isfinite(value) else 0.55
 
     def _configured_link_rooms(self) -> dict[str, str]:
         return room_link_assignments(self.entry)
@@ -206,10 +227,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _occupied_threshold(self) -> float:
         raw = entry_value(self.entry, CONF_OCCUPIED_THRESHOLD, 0.55)
-        try:
-            return float(raw)
-        except (TypeError, ValueError):
-            return 0.55
+        return self._finite_threshold(raw)
 
     def _auto_baseline(self) -> bool:
         return bool(entry_value(self.entry, CONF_AUTO_BASELINE, False))
@@ -429,6 +447,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       # Last score evaluation, so a pinned score can be
                       # explained: value vs. baseline in robust-SD units.
                       "eval": m.last_eval,
+                      # Capture-learned per-link weights (empty until both
+                      # capture kinds supplied enough per-link evidence).
+                      "learned_link_weights": m.link_weights,
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
         return states
 
@@ -513,12 +534,61 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             rooms[link_id] = room or fallback
         return rooms
 
+    def _secondary_room_assignments(self, link_rooms: dict[str, str]) -> dict[str, tuple[str, ...]]:
+        """Rooms an inter-room link additionally weakly evidences.
+
+        The RF path of an inter-room link crosses both endpoint rooms, so a
+        body in either perturbs it. Rooms whose observers see mostly outward
+        links (e.g. a hallway with no intra-room links) gain evidence this
+        way. Feed-source links carry no scope info and get no extras.
+        """
+        if not self._is_matter():
+            return {}
+        configured = set(self._configured_room_ids())
+        extras: dict[str, list[str]] = {}
+        for link, room in link_rooms.items():
+            entry = self._link_signals.get(link) or {}
+            if entry.get("link_scope") != "inter_room":
+                continue
+            target = entry.get("target_room")
+            if not target or target == room or target not in configured:
+                continue
+            extras.setdefault(link, []).append(target)
+        return {link: tuple(rooms) for link, rooms in extras.items()}
+
+    def _link_weight_map(self, link_rooms: dict[str, str],
+                         link_extra_rooms: dict[str, tuple[str, ...]]) -> dict:
+        """Per-(room, link) aggregation weight: scope prior × learned weight.
+
+        The scope prior (intra/inter-room, target resolution) is static; the
+        learned weight comes from the room's presence model and reflects
+        which links actually discriminated empty from occupied during
+        explicit captures. Links without learned weights stay neutral.
+        Secondary-room contributions use a fixed damped weight instead of
+        the scope prior.
+        """
+        weights: dict = {}
+        for link, room in link_rooms.items():
+            model = self.room_models.get(room)
+            learned = model.link_weights.get(link, 1.0) if model else 1.0
+            scope = _LINK_SCOPE_WEIGHTS.get(
+                (self._link_signals.get(link) or {}).get("link_scope"), 1.0)
+            weights[(room, link)] = scope * learned
+        for link, rooms in link_extra_rooms.items():
+            for room in rooms:
+                model = self.room_models.get(room)
+                learned = model.link_weights.get(link, 1.0) if model else 1.0
+                weights[(room, link)] = _SECONDARY_ROOM_WEIGHT * learned
+        return weights
+
     def _aggregate_rooms(self, link_rooms: dict[str, str],
-                         link_weights: dict[str, float] | None = None) -> dict[str, RoomState]:
+                         link_weights: dict | None = None,
+                         link_extra_rooms: dict[str, tuple[str, ...]] | None = None) -> dict[str, RoomState]:
         """Aggregate links and emit an explicit unknown state per configured room."""
         rooms = aggregate_links(self.links.values(), link_rooms,
                                 occupied_threshold=self._occupied_threshold(),
-                                link_weights=link_weights)
+                                link_weights=link_weights,
+                                link_extra_rooms=link_extra_rooms)
         configured = set(link_rooms.values()) | set(self._configured_room_ids())
         for room_id in configured:
             if room_id not in rooms:
@@ -590,6 +660,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _apply_room_models(self, raw_rooms: dict[str, RoomState], *, eligible: bool) -> dict[str, RoomState]:
         """Pass each room's aggregate score through its presence model."""
+        # Rooms whose links are all inter-room/unresolved boundary links have
+        # no link fully inside the room; say so in the evidence instead of
+        # letting the score imply intra-room coverage it cannot have.
+        boundary_only: set[str] = set()
+        if self._is_matter():
+            scope_counts: dict[str, dict[str, int]] = {}
+            for link_id, room in self._last_link_rooms.items():
+                if not room or room == UNASSIGNED_ROOM:
+                    continue
+                entry = scope_counts.setdefault(room, {"links": 0, "intra": 0})
+                entry["links"] += 1
+                if (self._link_signals.get(link_id) or {}).get("link_scope") == "intra_room":
+                    entry["intra"] += 1
+            boundary_only = {room for room, counts in scope_counts.items()
+                             if counts["links"] > 0 and counts["intra"] == 0}
         result: dict[str, RoomState] = {}
         for room_id, raw in raw_rooms.items():
             try:
@@ -607,7 +692,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     self._capture_sessions[room_id] = self._start_capture_session(
                         room_id, "empty")
                     self._models_dirty = True
-                out = model.update(value, eligible=sample_eligible)
+                out = model.update(
+                    value, eligible=sample_eligible,
+                    link_evidence=(raw.link_evidence if raw else None))
                 if model.state == "capturing":
                     self._maybe_complete_capture(room_id, model)
             except Exception:  # noqa: BLE001 - one bad room must not sink the poll
@@ -615,6 +702,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 out = {"probability": None, "label": "unknown",
                        "confidence": "unavailable", "model_state": "error",
                        "model_version": MODEL_VERSION, "evidence": ()}
+            evidence = tuple(out["evidence"]) + (("model_state:" + out["model_state"]),)
+            if room_id in boundary_only:
+                evidence += ("no_intra_room_links",)
             result[room_id] = RoomState(
                 room_id=room_id,
                 probability=out["probability"],
@@ -623,7 +713,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 link_count=raw.link_count if raw else 0,
                 data_quality=quality,
                 updated_at=raw.updated_at if raw else None,
-                evidence=tuple(out["evidence"]) + (("model_state:" + out["model_state"]),),
+                evidence=evidence,
                 top_links=raw.top_links if raw else (),
             )
         return result
@@ -650,6 +740,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for link_id in list(self._link_signals):
             if link_id not in self.links:
                 self._link_signals.pop(link_id, None)
+        for link_id in list(self._link_counter_prev):
+            if link_id not in self.links:
+                self._link_counter_prev.pop(link_id, None)
 
     # -- per-link signal metrics & HA context -----------------------------------
 
@@ -672,6 +765,31 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             entry["source_id"] = sample.source_id
             entry["last_poll_ok"] = True
             entry["last_sample_at"] = now.isoformat()
+            self._note_counter_deltas(sample.link_id, meta)
+
+    _COUNTER_KEYS = ("link_frame_counter", "mle_frame_counter")
+
+    def _note_counter_deltas(self, link_id: str, meta: dict) -> None:
+        """Per-poll frame-counter deltas for diagnostics export only.
+
+        Frame/MLE counters move with mesh traffic; their deltas are a weak
+        liveness signal at best, so they inform diagnostics but never feed
+        scoring. A decreasing counter means a reset/wrap — reported as
+        ``None`` rather than a fabricated negative delta.
+        """
+        prev = self._link_counter_prev.setdefault(link_id, {})
+        entry = self._link_signals.setdefault(link_id, {})
+        for key in self._COUNTER_KEYS:
+            current = meta.get(key)
+            if (isinstance(current, bool)
+                    or not isinstance(current, (int, float))):
+                continue
+            current = int(current)
+            old = prev.get(key)
+            entry[f"{key}_delta"] = (current - old
+                                     if isinstance(old, int) and current >= old
+                                     else None)
+            prev[key] = current
 
     def _mark_link_poll_results(self, seen_link_ids) -> None:
         """Flag links missing from this poll's samples as not freshly measured."""
@@ -822,9 +940,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     async def _update_feed(self) -> dict:
         url = self._diagnostics_url()
-        if not url:
+        if not valid_feed_url(url):
+            # Options are validated on save, but entries can also arrive via
+            # import/reload; never hand an unparseable URL to the HTTP client.
             self._note_poll_link_ids(())
-            return self._unavailable("No diagnostics URL configured", source=FEED_SOURCE)
+            return self._unavailable("Diagnostics feed URL is missing or invalid",
+                                     source=FEED_SOURCE)
         try:
             session = async_get_clientsession(self.hass)
             # No redirects: the feed is the URL the user configured, nothing else.
@@ -865,10 +986,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._note_poll_link_ids(())
             return self._unavailable("Feed contained no measured neighbor diagnostics",
                                      source=FEED_SOURCE, status="insufficient_thread_diagnostics")
-        if len({sample.link_id for sample in samples}) > MAX_FEED_LINKS:
+        if len({sample.link_id for sample in samples}) > MAX_OBSERVED_LINKS:
             # Far beyond any real home mesh; refuse rather than track it.
             self._note_poll_link_ids(())
-            return self._unavailable(f"Diagnostics feed lists more than {MAX_FEED_LINKS} links",
+            return self._unavailable(f"Diagnostics feed lists more than {MAX_OBSERVED_LINKS} links",
                                      source=FEED_SOURCE)
         for sample in samples:
             state = self.processor.add(sample)
@@ -879,7 +1000,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._mark_link_poll_results(s.link_id for s in samples)
         link_rooms = self._effective_link_rooms()
         self._last_link_rooms = dict(link_rooms)
-        raw_rooms = self._aggregate_rooms(link_rooms)
+        link_extra = self._secondary_room_assignments(link_rooms)
+        raw_rooms = self._aggregate_rooms(link_rooms,
+                                          self._link_weight_map(link_rooms, link_extra),
+                                          link_extra)
         rooms = self._apply_room_models(raw_rooms, eligible=True)
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
         return {"source": FEED_SOURCE, "status": "measured", "sample": samples[-1],
@@ -1084,11 +1208,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 result[name] = values
         return result or None
 
-    async def _refresh_node_identities(self, client, nodes) -> None:
+    async def _refresh_node_identities(self, client, nodes,
+                                       deadline: float) -> None:
         """Resolve network type + MAC candidates per node, once, bounded.
 
         ``node_diagnostics`` performs interface/IP lookups, so it is only
         called for nodes not yet resolved (failures retried after a delay).
+        ``deadline`` is a ``time.monotonic()`` timestamp shared with the
+        table refreshes so all on-demand reads fit one poll budget.
         """
         resolver = getattr(client, "node_diagnostics", None)
         if resolver is None:
@@ -1103,9 +1230,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             >= NODE_IDENTITY_RETRY_SECONDS
         ]
         for node in pending[:NODE_IDENTITY_PER_POLL]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 info = await asyncio.wait_for(
-                    resolver(node.node_id), timeout=MATTER_REFRESH_TIMEOUT)
+                    resolver(node.node_id),
+                    timeout=min(MATTER_REFRESH_TIMEOUT, remaining))
                 network_type = getattr(info, "network_type", None)
                 self._node_identity[node.node_id] = {
                     "network_type": getattr(network_type, "value", network_type),
@@ -1151,16 +1282,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             if link not in link_rooms:
                 self._link_signals.pop(link, None)
 
-    async def _refresh_matter_tables(self, client, nodes) -> dict:
+    async def _refresh_matter_tables(self, client, nodes,
+                                     deadline: float) -> dict:
         """Pull fresh NeighborTable/RouteTable values into the Matter cache.
 
         Returns per-poll counters for diagnostics. Nodes are refreshed
-        round-robin, at most once per ``MATTER_NODE_REFRESH_MIN_INTERVAL`` and
-        at most ``MATTER_REFRESH_PER_POLL`` nodes per poll. All refresh paths
-        are read in a single ``refresh_attribute`` command per node (the
-        client accepts a path list), so Thread traffic stays bounded
-        regardless of network size or scan interval. Each node read is
-        isolated: a single failing node never aborts the cycle, and the
+        round-robin, at most once per ``MATTER_NODE_REFRESH_MIN_INTERVAL``,
+        at most ``MATTER_REFRESH_PER_POLL`` nodes per poll, and only while
+        the shared ``deadline`` (``time.monotonic()``) still has budget.
+        All refresh paths are read in a single ``refresh_attribute`` command
+        per node (the client accepts a path list), so Thread traffic stays
+        bounded regardless of network size or scan interval. Each node read
+        is isolated: a single failing node never aborts the cycle, and the
         node's cache entry is still marked attempted so a dead node is not
         hammered every poll.
         """
@@ -1186,13 +1319,19 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 due.append((last if last is not None else 0.0, node_id))
         due.sort()
         for _, node_id in due[:per_poll]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # Budget exhausted: leave the node unmarked so it stays due
+                # and is picked up first on a later poll.
+                break
             stats["nodes_refreshed"] += 1
             stats["table_refreshes"] += len(REFRESH_PATHS)
             try:
                 # One command covers every refresh path; the client's
                 # read_attribute accepts a list of attribute paths.
                 await asyncio.wait_for(
-                    refresh(node_id, list(REFRESH_PATHS)), MATTER_REFRESH_TIMEOUT)
+                    refresh(node_id, list(REFRESH_PATHS)),
+                    timeout=min(MATTER_REFRESH_TIMEOUT, remaining))
             except Exception:  # noqa: BLE001 - one read must not stall the rest
                 stats["table_refresh_failures"] += len(REFRESH_PATHS)
                 _LOGGER.debug("diagnostics refresh failed for node %s", node_id,
@@ -1280,10 +1419,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return self._unavailable("Home Assistant Matter integration is not loaded",
                                      source=MATTER_SOURCE)
         client = self._matter_client()
-        refresh_stats = (await self._refresh_matter_tables(client, nodes)
+        refresh_deadline = time.monotonic() + MATTER_REFRESH_BUDGET
+        refresh_stats = (await self._refresh_matter_tables(client, nodes, refresh_deadline)
                          if client is not None else {})
         if client is not None:
-            await self._refresh_node_identities(client, nodes)
+            await self._refresh_node_identities(client, nodes, refresh_deadline)
         snapshots = self._matter_snapshots(nodes)
         result = self.matter_reader.poll(snapshots, now=dt_util.utcnow())
         if result.nodes_with_neighbor_table:
@@ -1309,6 +1449,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 f"None of {result.nodes_seen} Matter nodes exposes a Thread neighbor table",
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
+        if len(result.observed_link_ids) > MAX_OBSERVED_LINKS:
+            # A malfunctioning or hostile node reporting huge tables must not
+            # grow link state without bound; refuse the poll honestly.
+            self._note_poll_link_ids(())
+            return self._unavailable(
+                f"Matter nodes report more than {MAX_OBSERVED_LINKS} links",
+                source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
+                **self._matter_stats)
         for sample in result.samples:
             state = self.processor.add(sample)
             self.links[state.link_id] = state
@@ -1326,12 +1474,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._annotate_link_targets(link_rooms,
                                     self.matter_reader.link_ext_addresses,
                                     observer_rooms)
-        link_weights = {
-            link: _LINK_SCOPE_WEIGHTS.get(
-                (self._link_signals.get(link) or {}).get("link_scope"), 1.0)
-            for link in link_rooms
-        }
-        raw_rooms = self._aggregate_rooms(link_rooms, link_weights)
+        link_extra = self._secondary_room_assignments(link_rooms)
+        raw_rooms = self._aggregate_rooms(link_rooms,
+                                          self._link_weight_map(link_rooms, link_extra),
+                                          link_extra)
         rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:
             self.latest_sample = result.samples[-1]

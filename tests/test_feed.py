@@ -1,7 +1,10 @@
 """Tests for the neighbor-diagnostics feed parser."""
 from datetime import datetime, timezone
 
+import pytest
+
 from custom_components.threadsense.collectors.neighbors import (
+    MAX_FEED_ROWS,
     feed_neighbor_rows,
     feed_observer_id,
     iter_feed_nodes,
@@ -101,3 +104,16 @@ def test_observer_id_fallbacks_and_row_aliases():
     assert feed_observer_id({"id": "x1"}) == "x1"
     assert feed_neighbor_rows({"neighbors": [{"LastRssi": -60}]}) == [{"LastRssi": -60}]
     assert feed_neighbor_rows({"NeighborTable": "nope"}) == []
+
+
+def test_parse_feed_payload_rejects_excessive_rows():
+    # A 1 MiB payload of tiny rows must not allocate unbounded samples.
+    node = {"ObserverId": "o", "NeighborTable": [
+        {"ExtAddress": f"e{i}", "LastRssi": -60} for i in range(MAX_FEED_ROWS + 1)]}
+    with pytest.raises(ValueError, match="row limit"):
+        parse_feed_payload([node], timestamp=TS)
+    # Rows are counted across nodes too.
+    nodes = [_node("a", rows=[{"ExtAddress": "x", "LastRssi": -60}] * MAX_FEED_ROWS),
+             _node("b", rows=[{"ExtAddress": "y", "LastRssi": -60}])]
+    with pytest.raises(ValueError, match="row limit"):
+        parse_feed_payload(nodes, timestamp=TS)

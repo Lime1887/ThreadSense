@@ -48,8 +48,10 @@ No URL, bridge or extra hardware is needed.
 - Home Assistant's Matter integration keeps every node's attributes cached from the Matter Server subscription.
   ThreadSense reads that cache on each scan.
   The cache is passive and nothing subscribes to the Thread Network Diagnostics cluster, so the coordinator additionally issues bounded on-demand attribute reads per scan (round-robin, roughly every 30 s per node, ~6 nodes per poll, all paths batched into one read command per node covering neighbor and route tables plus activity counters) to keep the snapshot live — this is the only Matter traffic ThreadSense generates.
+  All on-demand reads in one poll share a 20-second budget, so a slow or unreachable node can defer refreshes to later polls but can never stall the scan cycle.
 - Every row present in a successfully read table is a measurement, including unchanged values — a quiet empty room legitimately reports the same numbers for hours.
   Value changes are tracked separately and shown in diagnostics as `seconds_since_change`, while `seconds_since_seen`/`last_poll_age_seconds` show whether the source is still being polled.
+  Per-link `link_frame_counter_delta`/`mle_frame_counter_delta` (per-poll counter movement) and the reported `frame_error_rate`/`message_error_rate` are exported as diagnostics context only — they damp unreliable links' evidence but are not motion features themselves.
   Offline nodes are ignored; nodes without an HA area map their links to `unassigned` without blocking the rest.
 - Each node is an observer named `matter-<node_id>`, so links look like `matter-5:<hash>`.
 - Existing Home Assistant entities in a room's area (motion, door/window, light, switch states) are exported as read-only context in diagnostics to help interpret RF changes; they never train the room model by themselves.
@@ -153,17 +155,22 @@ Every room behaves like its own configurable presence sensor:
   The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
 - Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
-- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v4`).
+- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v5`).
 - Room aggregation weights links by measured scope (same-room links count fully, inter-room links half, unresolved-target links a quarter) and scores a room by the mean evidence of its five strongest links — a noisy-OR over dozens of mesh links saturated near 1.0 even when quiet, so motion could never lift the score.
+  An inter-room link's RF path crosses both endpoint rooms, so it also weakly evidences its resolved target room at a quarter weight — this is the only signal available to rooms whose observers see no same-room links at all (e.g. a hallway).
+  A room with links but zero same-room links is flagged `no_intra_room_links` in its evidence: its score is boundary-only and should be read with that limitation.
+  Once **both** an empty and an occupied capture exist, the model additionally learns per-link weights from the captured evidence: links that actually moved between the two room states keep full weight, links dead or equally noisy in both captures are damped toward 0.2 (`learned_link_weights` in diagnostics).
+  Because the weights change the score's scale, a material weight update resets the score references (`link_weights_updated_recalibrate`) — re-run the captures afterwards; the per-link evidence stats are kept, so the relearned weights are stable.
   Single-link motion in a large mesh is intentionally weak evidence; the aggregate responds when several links are perturbed together, which is how a body shadow actually appears.
-  Per-link evidence requires a sustained deviation beyond routine mesh noise, so a few dB of ordinary drift no longer counts as presence.
+  Per-link evidence combines a sustained baseline deviation, short-term spread excess and the |LastRssi − AverageRssi| divergence (the device's own mean smooths fast fading, so a large gap is recent-frame evidence even before a baseline exists); links reporting high frame/message error rates (percent 0–100) have their evidence damped accordingly.
   When the empty and occupied references overlap (e.g. a capture recorded under the wrong room state), the model flags `weak_reference_separation` in its evidence instead of silently scoring near the midpoint.
+  Scores use the empirical distribution of the stored reference samples (percentile/logit scoring) rather than a gaussian assumption, and the `occupied`/`clear` label only flips after 3 consecutive polls agree — single-poll flicker is suppressed at the cost of one poll interval.
   When the model version changes, stored baselines are reset to `learning` (`model_version_changed_recalibrate`) because the score distribution changed — re-run the captures after upgrading.
 - The **`<area> calibration`** sensor is the commissioning display: its state is a plain-language status and its attributes carry `instruction` (what to do right now), `detail` (live session progress) and `last_capture_result` (finished / partial coverage / aborted / reset).
   Put it on a dashboard card next to the capture buttons — it explains every step and reports the outcome.
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.
-- Baseline drift tracking is deliberately conservative: only values within a narrow band around the baseline median (|z| ≤ 0.5) may update a ready baseline, so occupied periods cannot become the baseline.
+- Baseline drift tracking is deliberately conservative: only values within a narrow band around the baseline median (|z| ≤ 0.5) may update a ready baseline, and once an occupied reference exists, values closer to it than to the empty baseline are never admitted — occupied periods cannot become the baseline.
   The model never trains from its own label.
 
 ## 6. Verify

@@ -164,6 +164,83 @@ def test_link_weights_scale_room_evidence():
     assert none_left.link_count == 0
 
 
+def test_extra_rooms_let_inter_room_link_evidence_two_rooms():
+    # An inter-room link's path straddles both rooms: with link_extra_rooms
+    # it contributes to its primary room and weakly to the target room.
+    now = datetime.now(timezone.utc)
+    states = [LinkState("l0", 8, -60, 1, -65, -3, 0.9, 0.7, now)]
+    rooms = aggregate_links(states, {"l0": "kitchen"},
+                            link_extra_rooms={"l0": ("office",)})
+    assert set(rooms) == {"kitchen", "office"}
+    assert rooms["kitchen"].link_count == 1
+    assert rooms["office"].link_count == 1
+    # Without extras the link only feeds its primary room.
+    primary_only = aggregate_links(states, {"l0": "kitchen"})
+    assert set(primary_only) == {"kitchen"}
+
+
+def test_per_room_link_weight_keys_override_link_wide_weights():
+    # (room, link) tuple keys let the same link carry different weights in
+    # its primary and secondary rooms; the damped room scores lower.
+    now = datetime.now(timezone.utc)
+    states = [LinkState("l0", 8, -60, 1, -65, -3, 0.9, 0.7, now)]
+    rooms = aggregate_links(
+        states, {"l0": "kitchen"},
+        link_extra_rooms={"l0": ("office",)},
+        link_weights={("kitchen", "l0"): 1.0, ("office", "l0"): 0.1,
+                      "l0": 1.0})
+    kitchen_ev = dict(rooms["kitchen"].top_links)["l0"]
+    office_ev = dict(rooms["office"].top_links)["l0"]
+    assert kitchen_ev > 0
+    assert office_ev == pytest.approx(kitchen_ev * 0.1)
+
+
+def test_rssi_divergence_feature_needs_no_baseline():
+    # |LastRssi - AverageRssi| is self-normalizing: it can carry evidence
+    # while the link baseline is still collecting.
+    processor = LinkProcessor()
+    state = processor.add(SignalSample(
+        "test", "link-a",
+        datetime(2025, 1, 1, tzinfo=timezone.utc),
+        rssi_dbm=-62.0,
+        metadata={"last_rssi_dbm": -62.0, "average_rssi_dbm": -63.0}))
+    assert "baseline_learning" in state.flags
+    assert state.feature is not None
+    assert state.feature == pytest.approx(0.1)  # 1 dB of 10 dB scale
+
+    # Without the metadata pair there is no divergence channel at all.
+    quiet = processor.add(sample(-62.0, 1))
+    assert quiet.feature is None or quiet.feature < 0.1
+
+
+def test_error_rates_damp_link_quality_and_flag_degraded_links():
+    # NeighborTable error rates are percentages (0-100); the worst reported
+    # rate scales quality down as evidence dampening.
+    processor = LinkProcessor()
+    for i in range(5):
+        state = processor.add(SignalSample(
+            "test", "link-a",
+            datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=i),
+            rssi_dbm=-60.0, metadata={"frame_error_rate": 40.0}))
+    assert state.quality == pytest.approx(0.6)
+    assert "high_link_error_rate" not in state.flags
+
+    for i in range(5, 10):
+        state = processor.add(SignalSample(
+            "test", "link-a",
+            datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=i),
+            rssi_dbm=-60.0, metadata={"frame_error_rate": 80.0}))
+    assert state.quality == pytest.approx(0.2)
+    assert "high_link_error_rate" in state.flags
+
+    # Out-of-range reports are non-conformant devices: ignored, not clamped.
+    odd = processor.add(SignalSample(
+        "test", "link-a",
+        datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=10),
+        rssi_dbm=-60.0, metadata={"frame_error_rate": 124.0}))
+    assert odd.quality == pytest.approx(1.0)
+
+
 def test_infer_shadow_occupancy_reports_top_contributing_links():
     # Traceability: the room state names the links that drove the score.
     states = [
