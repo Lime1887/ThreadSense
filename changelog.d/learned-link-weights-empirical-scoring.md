@@ -1,5 +1,0 @@
-- Room presence models (v5) now score against the empirical distribution of stored reference samples instead of a median+MAD gaussian assumption.
-- Room labels (`occupied`/`clear`) now require 3 consecutive polls on the same side of the threshold before flipping, suppressing single-poll flicker; recalibrate after upgrading since stored baselines are reset on the model-version change.
-- Capture sessions now learn bounded per-link evidence weights once both empty and occupied captures exist; a material weight update resets the score references and asks for recalibration (`link_weights_updated_recalibrate`).
-- Link evidence additionally uses the |LastRssi − AverageRssi| divergence and damps links reporting high frame/message error rates (percent 0–100); per-poll link/MLE frame-counter deltas are exported in diagnostics as liveness context only.
-- Inter-room links now weakly evidence their resolved target room as well (the RF path crosses both rooms), giving rooms without any same-room links boundary signal; rooms with links but zero intra-room links are flagged `no_intra_room_links` in evidence.
