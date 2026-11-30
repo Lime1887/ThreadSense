@@ -6,11 +6,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
 from custom_components.threadsense.binary_sensor import ThreadSenseRoomOccupancy
+from custom_components.threadsense.button import ThreadSenseBaselineButton
 from custom_components.threadsense.config_flow import (
     ThreadSenseConfigFlow,
     ThreadSenseOptionsFlow,
 )
 from custom_components.threadsense.coordinator import ThreadSenseCoordinator
+from custom_components.threadsense.core.model import MODEL_VERSION
 from custom_components.threadsense.core.samples import RoomState
 from custom_components.threadsense.sensor import ThreadSenseRoomStateSensor
 
@@ -90,6 +92,22 @@ def test_occupancy_binary_sensor_preserves_unknown():
         )
         entity = ThreadSenseRoomOccupancy(coordinator, entry, "kitchen", "kitchen")
         assert entity.is_on is expected
+
+
+async def test_weights_button_only_available_with_proposal(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry()
+    coordinator = _coordinator(hass, entry)
+    coordinator.last_update_success = True
+    coordinator.room_models = {"kitchen": SimpleNamespace(pending_link_weights={})}
+    button = ThreadSenseBaselineButton(coordinator, entry, "kitchen", "Kitchen", "weights")
+    assert button.available is False
+    coordinator.room_models["kitchen"] = SimpleNamespace(
+        pending_link_weights={"kitchen|link1": 0.4})
+    assert button.available is True
+    # Other kinds stay available regardless of model state.
+    assert ThreadSenseBaselineButton(
+        coordinator, entry, "kitchen", "Kitchen", "abort").available is True
 
 
 def test_room_state_sensor_is_enum_typed_for_current_ha():
@@ -446,7 +464,11 @@ async def test_baseline_capture_is_saved_without_waiting_for_a_poll(tmp_path):
     await hass.async_block_till_done()
 
     assert coordinator._model_store.saved is not None
-    assert coordinator._model_store.saved["models"]["kitchen"]["state"] == "capturing"
+    # v6 persists committed calibration only: an in-progress capture is not
+    # stored, so the saved model reports its honest pre-capture state.
+    stored = coordinator._model_store.saved["models"]["kitchen"]
+    assert stored["version"] == MODEL_VERSION
+    assert stored["state"] == "learning"
     assert not coordinator._models_dirty
 
 
@@ -525,3 +547,78 @@ async def test_room_entity_attributes_do_not_raise(tmp_path):
         top_links=(("matter-5:1", 0.7),))
     details = _room_details(coordinator, coordinator.data, "kitchen")
     assert details["top_links"] == [{"link": "matter-5:1", "weight": 0.7}]
+
+
+async def test_away_mode_extends_room_baselines_while_declared(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(data={"room_areas": ["kitchen"]})
+    coordinator = _coordinator(hass, entry)
+    raw = RoomState("kitchen", 0.1, "clear", "heuristic", 3, 0.9, None, ())
+
+    coordinator.start_away_mode()
+    assert coordinator.away_mode is True
+    for _ in range(30):
+        coordinator._apply_room_models({"kitchen": raw}, eligible=True)
+
+    model = coordinator.room_models["kitchen"]
+    assert model.away_learning is True
+    assert model.baseline_ready
+    assert len(model._baseline) == 30
+    assert coordinator.room_model_states()["kitchen"]["away_learning"] is True
+
+    coordinator.stop_away_mode()
+    assert coordinator.away_mode is False
+    assert model.away_learning is False
+    assert model.last_reason == "away_learning_stopped"
+
+
+async def test_away_mode_never_learns_the_unassigned_bucket(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry(data={"room_areas": ["kitchen"]}))
+    coordinator.start_away_mode()
+    raw = RoomState("unassigned", 0.1, "clear", "heuristic", 3, 0.9, None, ())
+
+    for _ in range(5):
+        coordinator._apply_room_models({"unassigned": raw}, eligible=True)
+
+    model = coordinator.room_models["unassigned"]
+    assert model.away_learning is False
+    assert len(model._baseline) == 0
+
+
+async def test_away_mode_skips_ineligible_samples(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry(data={"room_areas": ["kitchen"]}))
+    coordinator.start_away_mode()
+    raw = RoomState("kitchen", None, "unknown", "unavailable", 0, 0.0, None, ())
+
+    coordinator._apply_room_models({"kitchen": raw}, eligible=True)
+
+    model = coordinator.room_models["kitchen"]
+    # The mode flag is set (the declaration stands) but nothing is learned
+    # from missing/low-quality input.
+    assert model.away_learning is True
+    assert len(model._baseline) == 0
+
+
+async def test_away_switch_reflects_and_drives_coordinator_mode(tmp_path):
+    from custom_components.threadsense.switch import ThreadSenseAwaySwitch
+
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry()
+    coordinator = _coordinator(hass, entry)
+    switch = ThreadSenseAwaySwitch(coordinator, entry)
+
+    assert switch.is_on is False
+    assert switch.unique_id == "entry1_away_mode"
+    attrs = switch.extra_state_attributes
+    assert attrs["rooms_learning"] == 0
+    assert "empty" in attrs["instruction"]
+
+    await switch.async_turn_on()
+    assert coordinator.away_mode is True
+    assert switch.is_on is True
+
+    await switch.async_turn_off()
+    assert coordinator.away_mode is False
+    assert switch.is_on is False

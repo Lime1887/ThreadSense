@@ -52,8 +52,9 @@ def test_parser_treats_out_of_range_values_as_missing_not_errors():
 
 def test_coverage_summary_does_not_claim_sensing_readiness_from_counts():
     summary = diagnostic_capability_summary([
-        {"NeighborTable": [{"LastRssi": -60}, {"AverageRssi": -70}]},
-        {"NeighborTable": [{"LQI": 100}]},
+        {"NeighborTable": [{"ExtAddress": "a", "LastRssi": -60},
+                           {"ExtAddress": "b", "AverageRssi": -70}]},
+        {"NeighborTable": [{"ExtAddress": "c", "LQI": 100}]},
     ])
     assert summary == {
         "nodes_with_neighbor_diagnostics": 2,

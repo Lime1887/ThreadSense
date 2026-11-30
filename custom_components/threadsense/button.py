@@ -21,6 +21,7 @@ _KINDS = {
     "occupied": ("capture_occupied", "Capture occupied baseline"),
     "abort": ("abort_capture", "Abort capture"),
     "reset": ("reset_model", "Reset model"),
+    "weights": ("apply_link_weights", "Apply link weights"),
 }
 
 
@@ -56,11 +57,22 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title,
                                             manufacturer="ThreadSense", model="RF shadow sensing (heuristic)")
 
+    @property
+    def available(self) -> bool:
+        """The weight-apply button only enables when a proposal exists."""
+        base = super().available
+        if self._kind != "weights" or not base:
+            return base
+        model = self.coordinator.room_models.get(self._room_id)
+        return bool(model is not None and model.pending_link_weights)
+
     async def async_press(self) -> None:
         if self._kind == "reset":
             self.coordinator.reset_room_model(self._room_id)
         elif self._kind == "abort":
             self.coordinator.abort_room_capture(self._room_id)
+        elif self._kind == "weights":
+            self.coordinator.apply_pending_link_weights(self._room_id)
         else:
             self.coordinator.request_baseline_capture(self._room_id, self._kind)
 
@@ -95,5 +107,9 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
                     "capture_links_covered"),
                 "capture_links_total": room_state.get("capture_links_total"),
                 "stale_links": room_state.get("stale_links", 0),
+                # Whether paired captures produced a weight proposal waiting
+                # for this explicit apply; empty until both kinds exist.
+                "link_weights_pending": bool(
+                    room_state.get("pending_link_weights")),
                 "basis": "unvalidated heuristic",
                 "simulated": data.get("simulated", False)}

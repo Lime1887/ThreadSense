@@ -186,6 +186,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # room_id -> {"started", "kind", "link_updates"} for running
         # measurement sessions; transient, re-registered after restarts.
         self._capture_sessions: dict[str, dict] = {}
+        # User-declared "home empty" window (away-mode switch): while on,
+        # every room keeps folding fresh eligible samples into its empty
+        # baseline instead of only scoring against the frozen reference.
+        self._away_mode = False
 
     # -- configuration -------------------------------------------------------
 
@@ -212,12 +216,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     @staticmethod
     def _finite_threshold(raw) -> float:
-        """A usable 0..1 threshold, or the default; NaN must never reach scoring."""
+        """A usable threshold in (0, 1), or the default; NaN must never reach scoring."""
         try:
             value = float(raw)
         except (TypeError, ValueError, OverflowError):
             return 0.55
-        return value if math.isfinite(value) else 0.55
+        if not math.isfinite(value):
+            return 0.55
+        # The v6 model scores in logit space and rejects thresholds at the
+        # edges; clamp instead of letting one bad config crash the room.
+        return min(0.99, max(0.01, value))
 
     def _configured_link_rooms(self) -> dict[str, str]:
         return room_link_assignments(self.entry)
@@ -367,6 +375,38 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             coro.close()
             _LOGGER.debug("could not schedule room model save", exc_info=True)
 
+    @property
+    def away_mode(self) -> bool:
+        return self._away_mode
+
+    def start_away_mode(self) -> None:
+        """Declare the home empty so rooms keep learning their baselines.
+
+        Everyday counterpart of the manual capture buttons: the user (or an
+        automation driven by presence entities) asserts absence, and each
+        room folds fresh eligible samples into its empty reference —
+        continuation, not replacement. The ``unassigned`` bucket is skipped
+        for the same reason it never auto-captures.
+        """
+        if self._away_mode:
+            return
+        self._away_mode = True
+        for model in self.room_models.values():
+            model.begin_away_learning()
+        self._models_dirty = True
+        self._schedule_model_save()
+        _LOGGER.info("away mode enabled: %d room models learning empty baselines",
+                     len(self.room_models))
+
+    def stop_away_mode(self) -> None:
+        if not self._away_mode:
+            return
+        self._away_mode = False
+        for model in self.room_models.values():
+            model.end_away_learning()
+        self._models_dirty = True
+        self._schedule_model_save()
+
     def request_baseline_capture(self, room_id: str, kind: str = "empty") -> None:
         """User-declared calibration window for one room (button action).
 
@@ -410,6 +450,31 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._models_dirty = True
         self._schedule_model_save()
 
+    def apply_pending_link_weights(self, room_id: str) -> bool:
+        """Explicitly adopt the room's proposed per-link evidence weights.
+
+        v6 only *proposes* weights from paired captures; applying them is a
+        deliberate recalibration: the new weight scale invalidates scores
+        captured under the old one, so the model resets to ``learning`` and
+        needs fresh empty/occupied captures before it scores again.
+        """
+        model = self.room_models.get(room_id)
+        if model is not None and model.state == "capturing":
+            self._notify_capture(
+                room_id, "capture in progress",
+                "abort or let the running capture finish before applying link weights")
+            return False
+        if model is None or not model.apply_pending_link_weights():
+            self._notify_capture(
+                room_id, "no pending link weights",
+                "weight proposal is not ready; complete both captures first")
+            return False
+        self._models_dirty = True
+        self._schedule_model_save()
+        self._notify_capture(room_id, "link weights applied",
+                             "model needs recalibration under the new link weights")
+        return True
+
     def room_model_states(self) -> dict[str, dict]:
         # Links whose neighbor rows carry the ``stale`` flag (the device has
         # not been heard from for a long time) cannot feed a capture; expose
@@ -450,6 +515,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       # Capture-learned per-link weights (empty until both
                       # capture kinds supplied enough per-link evidence).
                       "learned_link_weights": m.link_weights,
+                      # Away-mode (declared-empty) learning is active for
+                      # this room; the baseline keeps growing until the
+                      # user switches away mode off.
+                      "away_learning": bool(getattr(m, "away_learning", False)),
+                      # Proposed next weight set from the paired captures.
+                      # v6 never applies it implicitly; adopting it is an
+                      # explicit recalibration decision, so it stays visible
+                      # here until a caller opts in via
+                      # ``apply_pending_link_weights``.
+                      "pending_link_weights": m.pending_link_weights,
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
         return states
 
@@ -694,7 +769,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     self._models_dirty = True
                 out = model.update(
                     value, eligible=sample_eligible,
-                    link_evidence=(raw.link_evidence if raw else None))
+                    link_evidence=(raw.link_evidence if raw else None),
+                    quality=(raw.data_quality if raw else None))
+                if self._away_mode and room_id != UNASSIGNED_ROOM:
+                    model.begin_away_learning()
+                    if sample_eligible:
+                        model.learn_empty(
+                            value,
+                            link_evidence=(raw.link_evidence if raw else None))
                 if model.state == "capturing":
                     self._maybe_complete_capture(room_id, model)
             except Exception:  # noqa: BLE001 - one bad room must not sink the poll
@@ -1576,7 +1658,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                             for kind in ("score", "state", "calibration")],
                 "buttons": [f"{self.entry.entry_id}_room_{room}_{kind}"
                             for kind in ("capture_baseline", "capture_occupied",
-                                         "abort_capture", "reset_model")],
+                                         "abort_capture", "reset_model",
+                                         "apply_link_weights")],
             }
         return {"data_quality": f"{self.entry.entry_id}_data_quality",
                 "rooms": per_room}

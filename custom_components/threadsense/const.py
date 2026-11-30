@@ -10,4 +10,4 @@ CONF_AUTO_BASELINE = "auto_baseline"
 DEFAULT_SCAN_INTERVAL = 5
 MIN_SCAN_INTERVAL = 2
 MAX_SCAN_INTERVAL = 3600
-PLATFORMS = ["sensor", "binary_sensor", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "button", "switch"]

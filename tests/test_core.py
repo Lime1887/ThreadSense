@@ -35,12 +35,18 @@ def test_baseline_learns_then_rejects_large_outlier():
     assert outlier.baseline > -70
 
 
-def test_data_quality_flags_reduce_quality():
+def test_flagged_samples_are_excluded_from_link_statistics():
+    # v6: a sample carrying an invalid flag never enters the baseline or
+    # history; it reports zero quality and no feature instead of diluting
+    # the link's statistics with a fraction-valid window.
     processor = LinkProcessor()
     for i in range(5):
         state = processor.add(sample(-60, i, flags=("stale",) if i else ()))
-    assert state.quality == pytest.approx(0.2)
-    assert "low_data_quality" in state.flags
+    assert state.quality == 0.0
+    assert state.feature is None
+    assert "stale" in state.flags
+    # Only the one unflagged sample was ever admitted.
+    assert processor.tracked_links == 1
 
 
 def test_static_offset_after_baseline_keeps_feature_high():
@@ -110,11 +116,13 @@ def test_signal_unit_switch_restarts_link_statistics():
         lqi=200.0))
     assert "signal_unit_changed" in switched.flags
     assert "baseline_learning" in switched.flags
-    assert switched.baseline == 200.0
+    # The reported baseline is the pre-sample center: after the reset it is
+    # empty, proving the LQI scale never blended into the RSSI statistics.
+    assert switched.baseline is None
     # And switching back to RSSI resets again rather than reusing LQI stats.
     back = processor.add(sample(-60, 11))
     assert "signal_unit_changed" in back.flags
-    assert back.baseline == -60.0
+    assert back.baseline is None
 
 
 def test_occupancy_without_features_is_unknown_not_clear():

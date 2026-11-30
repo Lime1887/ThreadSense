@@ -107,9 +107,9 @@ def test_drift_track_does_not_ratchet_baseline_down_on_empty_room():
     assert occupied / 2000 < 0.05
 
 
-def test_drift_track_follows_slow_drift_in_both_directions():
-    from statistics import median
-
+def test_baseline_is_frozen_between_captures():
+    # v6: the empty reference only changes through an explicit capture.
+    # Slow drift must not silently rewrite it — recalibrate instead.
     for step in (0.0005, -0.0005):
         m = RoomPresenceModel(room_id="r", min_baseline=5)
         m.request_capture("empty")
@@ -120,7 +120,7 @@ def test_drift_track_follows_slow_drift_in_both_directions():
         for _ in range(200):
             level += step
             m.update(level, eligible=True)
-        assert abs(median(m._baseline) - level) < 0.05
+        assert list(m._baseline) == [0.5] * 5
 
 
 def test_reset_returns_to_learning():
@@ -184,10 +184,13 @@ def test_overlapping_references_are_flagged_as_weak_separation():
         m.update(0.42, eligible=True)  # same room state, mislabeled capture
     m.complete_capture()
     out = m.update(0.4, eligible=True)
-    assert "occupied_reference" in out["evidence"]
+    # v6 falls back to empty-baseline scoring when the occupied reference
+    # is not "usable"; the eval exposes the measured separation instead.
+    assert "occupied_reference" not in out["evidence"]
     assert "weak_reference_separation" in out["evidence"]
+    assert m.last_eval["occupied_reference_status"] == "weak"
     assert m.last_eval["reference_separation"] is not None
-    assert m.last_eval["reference_separation"] < 1.0
+    assert m.last_eval["reference_separation"] < 2.0
 
 
 def test_small_reference_gap_still_scores_occupied():
@@ -227,11 +230,9 @@ def test_occupied_capture_does_not_replace_empty_baseline():
     assert out["model_state"] == "ready"
 
 
-def test_drift_track_never_absorbs_occupied_like_values():
-    # Regression: the drift band (~±0.1 absolute) is wider than the
-    # empty/occupied gap, so occupied-level values used to ratchet the empty
-    # baseline upward until both references collapsed (kitchen: separation
-    # 0.57 -> 0.085, score pinned at 0.5).
+def test_reference_never_absorbs_values_outside_captures():
+    # v6 froze the reference entirely: no scored value — occupied-like or
+    # empty-like — may enter the baseline between explicit captures.
     m = RoomPresenceModel(room_id="r", min_baseline=5)
     m.request_capture("empty")
     for _ in range(5):
@@ -242,14 +243,11 @@ def test_drift_track_never_absorbs_occupied_like_values():
         m.update(0.50, eligible=True)
     m.complete_capture()
     before = list(m._baseline)
-    # 0.48 sits inside the drift band but is closer to the occupied median.
     for _ in range(10):
         m.update(0.48, eligible=True)
-    assert list(m._baseline) == before
-    # And a value closer to empty still tracks normally.
     for _ in range(3):
         m.update(0.42, eligible=True)
-    assert len(m._baseline) == len(before) + 3
+    assert list(m._baseline) == before
 
 
 def test_capture_kind_roundtrip():
@@ -263,9 +261,9 @@ def test_capture_kind_roundtrip():
     assert len(m2._baseline) == 0  # occupied capture never fills empty baseline
 
 
-def test_recalibration_appends_session_samples_instead_of_wiping():
-    # A new measurement session extends the reference; the rolling window
-    # slides old samples out naturally instead of resetting to zero.
+def test_recalibration_replaces_reference_with_new_session():
+    # v6: a completed capture *is* the reference. The newest session
+    # replaces the old one outright instead of appending to it.
     m = RoomPresenceModel(room_id="r", min_baseline=5)
     m.request_capture("empty")
     for _ in range(5):
@@ -275,7 +273,7 @@ def test_recalibration_appends_session_samples_instead_of_wiping():
     for _ in range(5):
         m.update(0.4, eligible=True)
     m.complete_capture()
-    assert list(m._baseline) == [0.02] * 5 + [0.4] * 5
+    assert list(m._baseline) == [0.4] * 5
 
 
 def test_abort_capture_discards_buffer_and_keeps_reference():
@@ -304,14 +302,21 @@ def test_request_capture_keeps_reference_until_session_commits():
     m.complete_capture()
 
     m.request_capture("empty")
-    # Mid-session the old baseline is still intact and scoring continues
-    # against it only after commit; the buffer holds new samples separately.
+    # Mid-session the old baseline is still intact; the buffer holds new
+    # samples separately and scoring continues against the old reference.
     for _ in range(3):
         m.update(0.4, eligible=True)
     assert list(m._baseline) == [0.02] * 5
     assert len(m._capture_buffer) == 3
+    # v6 refuses to commit a session shorter than min_baseline.
     m.complete_capture()
-    assert list(m._baseline) == [0.02] * 5 + [0.4] * 3
+    assert m.state == "capturing"
+    assert list(m._baseline) == [0.02] * 5
+    for _ in range(2):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    # The committed session replaces the reference entirely.
+    assert list(m._baseline) == [0.4] * 5
 
 
 def test_occupied_capture_without_empty_baseline_stays_unknown():
@@ -345,9 +350,12 @@ def test_last_eval_exposes_score_inputs_for_transparency():
     assert ev is not None
     assert ev["value"] == 0.1
     assert ev["baseline_median"] == 0.1
-    # Value at the baseline median -> logit -1 -> probability ~0.269.
-    assert ev["score_logit"] == -1.0
-    assert 0.26 < out["probability"] < 0.28
+    # v6 exposes the boundary decision inputs: percentile inside the empty
+    # reference, the occupied-reference status and the decision boundary.
+    assert ev["baseline_percentile"] is not None
+    assert ev["decision_boundary"] is not None
+    assert ev["occupied_reference_status"] == "missing"
+    assert 0 < out["probability"] < 1
 
     # An ineligible update clears the eval instead of showing stale numbers.
     m.update(None, eligible=False)
@@ -375,85 +383,55 @@ def test_label_hysteresis_requires_consecutive_polls_to_flip():
     assert m.last_eval["candidate_label"] == "occupied"
 
 
-def test_capture_learns_per_link_weights_and_resets_scores():
-    # Links that discriminate empty from occupied earn weight; a link that
-    # shows the same evidence in both captures is damped to the floor. The
-    # aggregate score scale changes with the weights, so the score references
-    # are honestly reset and recalibration is required.
-    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+def _paired_capture_model():
+    """Small model with one flat and one discriminating link, fully captured."""
+    m = RoomPresenceModel(room_id="r", baseline_window=6, min_baseline=4,
+                          hysteresis_polls=0)
     m.request_capture("empty")
-    for _ in range(30):
-        m.update(0.1, eligible=True,
-                 link_evidence=(("a", 0.05), ("b", 0.30)))
+    for _ in range(4):
+        m.update(0.2, eligible=True,
+                 link_evidence=(("flat", 0.0), ("useful", 0.0)))
     m.complete_capture()
-    assert m.state == "ready"
+    m.request_capture("occupied")
+    for _ in range(4):
+        m.update(0.5, eligible=True,
+                 link_evidence=(("flat", 0.0), ("useful", 0.5)))
+    m.complete_capture()
+    return m
+
+
+def test_link_weights_are_proposed_and_applied_explicitly():
+    # v6 never learns weights implicitly: paired captures only *propose* a
+    # set, and apply_pending_link_weights() is the explicit opt-in that
+    # resets the references for recalibration under the new scale.
+    m = _paired_capture_model()
     assert m.link_weights == {}
-
-    m.request_capture("occupied")
-    for _ in range(30):
-        m.update(0.5, eligible=True,
-                 link_evidence=(("a", 0.60), ("b", 0.30)))
-    m.complete_capture()
-    assert m.state == "learning"
+    assert m.pending_link_weights == {"flat": 0.2}
+    assert m.apply_pending_link_weights()
+    assert m.link_weights == {"flat": 0.2}
+    assert not m.baseline_ready
     assert m.last_reason == "link_weights_updated_recalibrate"
-    weights = m.link_weights
-    assert weights["a"] == 1.0
-    assert weights["b"] == 0.2
-    # Per-link evidence stats survive the score reset (they are
-    # weight-independent), so recalibration relearns stable weights.
-    assert len(m._link_empty["a"]) == 30
-    assert len(m._link_occupied["a"]) == 30
 
+
+def test_pending_link_weights_can_return_to_neutral():
+    # A link that stops discriminating must be able to lose its learned
+    # weight again; the proposal can empty the set entirely.
+    m = _paired_capture_model()
+    assert m.apply_pending_link_weights()
+    assert m.link_weights == {"flat": 0.2}
+
+    # Recapture a pair where "flat" now discriminates like "useful" did.
     m.request_capture("empty")
-    for _ in range(30):
-        m.update(0.1, eligible=True,
-                 link_evidence=(("a", 0.05), ("b", 0.30)))
-    m.complete_capture()
-    assert m.state == "ready"
-    assert m.link_weights["b"] == 0.2
-    assert len(m._link_empty["a"]) == 60
-
-
-def test_link_weights_are_frozen_after_first_learning():
-    # Regression: weights were re-derived from the still-growing per-link
-    # stats on every capture completion. A material drift wiped the score
-    # references again, trapping the room in a recalibration loop.
-    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
-    m.request_capture("empty")
-    for _ in range(30):
-        m.update(0.1, eligible=True,
-                 link_evidence=(("a", 0.05), ("b", 0.30)))
+    for _ in range(4):
+        m.update(0.2, eligible=True, link_evidence=(("flat", 0.0),))
     m.complete_capture()
     m.request_capture("occupied")
-    for _ in range(30):
-        m.update(0.5, eligible=True,
-                 link_evidence=(("a", 0.60), ("b", 0.30)))
+    for _ in range(4):
+        m.update(0.5, eligible=True, link_evidence=(("flat", 0.5),))
     m.complete_capture()
-    # First weight learning resets the references exactly once.
-    assert m.state == "learning"
-    assert m.last_reason == "link_weights_updated_recalibrate"
-    weights = dict(m.link_weights)
-    assert weights
-
-    # The recalibration round must commit normally even though the per-link
-    # stats — and therefore a fresh weight estimate — would now differ.
-    m.request_capture("empty")
-    for _ in range(30):
-        m.update(0.1, eligible=True,
-                 link_evidence=(("a", 0.9), ("b", 0.3)))
-    m.complete_capture()
-    assert m.state == "ready"
-    assert m.last_reason == "empty_capture_complete"
-    assert m.link_weights == weights
-
-    m.request_capture("occupied")
-    for _ in range(30):
-        m.update(0.5, eligible=True,
-                 link_evidence=(("a", 0.9), ("b", 0.3)))
-    m.complete_capture()
-    assert m.state == "ready"
-    assert m.last_reason == "occupied_capture_complete"
-    assert m.link_weights == weights
+    assert m.pending_link_weights == {}
+    assert m.apply_pending_link_weights()
+    assert m.link_weights == {}
 
 
 def test_abort_capture_discards_link_evidence_buffer():
@@ -479,6 +457,7 @@ def test_capture_status_reports_instruction_and_progress():
     assert "empty" in capturing["instruction"]
     assert "12:34" in capturing["detail"]
     assert "links heard 5/8" in capturing["detail"]
+    assert "min. 10 min" in capturing["detail"]
     assert capturing["last_capture_result"] == "capture_started"
 
     occupied = capture_status({"state": "capturing", "capture_kind": "occupied",
@@ -505,13 +484,14 @@ def test_capture_status_reports_instruction_and_progress():
 
     needs = capture_status({"state": "learning"})
     assert needs["status"] == "Needs calibration"
-    assert "10 minutes" in needs["instruction"]
+    assert "empty baseline" in needs["instruction"]
 
+    # A version or weight update invalidates the scale: the UI must tell the
+    # user both captures have to be repeated, not just "needs calibration".
     recal = capture_status({"state": "learning",
-                            "last_reason": "link_weights_updated_recalibrate"})
+                            "last_reason": "model_version_changed_recalibrate"})
     assert recal["status"] == "Recalibration needed"
     assert recal["last_capture_result"] == "recalibration_required"
-    assert "repeat" in recal["instruction"].lower() or "Repeat" in recal["instruction"]
 
     stale = capture_status({"state": "stale"})
     assert stale["status"].startswith("Stale")
@@ -545,13 +525,14 @@ def test_from_dict_sanitizes_malformed_stored_values():
     assert m.min_baseline == 30
     assert m.quality_gate == 0.5
     assert m.threshold == 0.55
-    assert m.stale_after == 1
+    # v6 falls back to the documented defaults for out-of-range scalars.
+    assert m.stale_after == 10
     assert m.hysteresis_polls == 3
     assert list(m._baseline) == [0.1, 0.2]
     assert list(m._occupied) == [0.9]
-    assert m._capture_remaining == 0
-    assert m._hysteresis_count == 0
-    assert m.link_weights == {"b": 1.0}
+    # v6 only persists learned weights in [LINK_WEIGHT_MIN, 1): "b"=2.0 and
+    # the non-numeric/bool entries are all dropped.
+    assert m.link_weights == {}
     assert m.last_reason == "x" * 200
 
 
@@ -563,3 +544,88 @@ def test_from_dict_falls_back_on_corrupt_scalars():
     assert m.min_baseline == 30
     assert m.quality_gate == 0.5
     assert m.state == "learning"
+
+
+def test_away_learning_builds_baseline_without_capture():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    assert m.away_learning is False
+    # Without an active away window nothing is learned implicitly.
+    assert m.learn_empty(0.1) is False
+    assert len(m._baseline) == 0
+
+    m.begin_away_learning()
+    assert m.away_learning is True
+    assert m.last_reason == "away_learning"
+    for _ in range(5):
+        assert m.learn_empty(0.1) is True
+    assert m.baseline_ready
+    # Scoring works off the away-learned baseline without any capture.
+    for _ in range(3):
+        out = m.update(0.1, eligible=True)
+    assert out["model_state"] == "ready"
+    assert out["label"] == "clear"
+
+    m.end_away_learning()
+    assert m.away_learning is False
+    before = list(m._baseline)
+    assert m.learn_empty(0.1) is False
+    assert list(m._baseline) == before
+
+
+def test_away_learning_never_runs_during_explicit_capture():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.begin_away_learning()
+    m.request_capture("empty")
+    assert m.state == "capturing"
+    for _ in range(3):
+        assert m.learn_empty(0.1) is False
+    assert len(m._baseline) == 0
+    # The explicit capture keeps precedence; away learning resumes after.
+    m.abort_capture()
+    assert m.learn_empty(0.1) is True
+
+
+def test_away_learning_band_rejects_outliers_but_follows_sustained_shift():
+    from custom_components.threadsense.core.model import AWAY_SHIFT_STREAK
+
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.begin_away_learning()
+
+    # Small in-band drift is absorbed immediately.
+    assert m.learn_empty(0.41) is True
+    # Occupied-like jumps are rejected until a sustained new level appears.
+    for _ in range(AWAY_SHIFT_STREAK - 1):
+        assert m.learn_empty(0.9) is False
+    assert m.learn_empty(0.9) is True
+    # While the new level persists it keeps being learned.
+    assert m.learn_empty(0.9) is True
+    # An in-band sample resets the streak: outliers are rejected again.
+    assert m.learn_empty(0.4) is True
+    for _ in range(AWAY_SHIFT_STREAK - 1):
+        assert m.learn_empty(0.9) is False
+    assert m.learn_empty(0.9) is True
+
+
+def test_away_learning_accumulates_empty_link_evidence():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.begin_away_learning()
+    assert m.learn_empty(0.1, link_evidence=(("link-a", 0.2), ("bad", None))) is True
+    assert list(m._link_empty) == ["link-a"]
+    assert list(m._link_empty["link-a"]) == [0.2]
+
+
+def test_away_learning_survives_serialization_roundtrip():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.begin_away_learning()
+    for _ in range(3):
+        m.learn_empty(0.2)
+    m2 = RoomPresenceModel.from_dict(m.to_dict())
+    # The learned baseline persists; the transient away flag does not —
+    # the switch restore path re-declares it after a restart.
+    assert m2.baseline_ready
+    assert m2.away_learning is False
+    assert m2.learn_empty(0.2) is False

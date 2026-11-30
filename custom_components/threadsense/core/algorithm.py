@@ -1,4 +1,4 @@
-"""Transparent heuristic RF feature and shadow-occupancy processing."""
+"""Bounded RF link features and shadow-room aggregation."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -11,80 +11,36 @@ from .samples import LinkState, RoomState, SignalSample
 
 MAD_SCALE = 1.4826
 MIN_BASELINE_SAMPLES = 5
-# Evidence needs a sustained deviation clearly beyond baseline-admission
-# noise: Thread RSSI is integer-dB and drifts several dB in normal mesh
-# operation, so deviations of 2-3 robust units are routine, not presence.
-# Zero below DEVIATION_FEATURE_FLOOR, saturating at DEVIATION_FEATURE_SCALE.
 DEVIATION_FEATURE_FLOOR = 3.0
 DEVIATION_FEATURE_SCALE = 6.0
 BASELINE_ADMISSION_DEVIATION = 2.0
-# RSSI is reported in whole dB, so a 1 dB wobble is quantisation, not change.
 NOISE_FLOOR_DB = 1.0
-# Short-term spread must exceed 1.5x the baseline spread before it counts,
-# then saturates 3 dB above that. Chosen by synthetic sweep: 0% empty-room
-# false positives at 3-10 links with ±1-2 dB jitter, while a ±6 dB moving
-# perturbation on one link is still caught most of the time.
 CHANGE_NOISE_MULT = 1.5
 CHANGE_FEATURE_SCALE = 3.0
-# |LastRssi - AverageRssi| divergence: the device's own average smooths fast
-# fading, so a large gap means the most recent frames deviated sharply from
-# the link's running mean — a self-normalizing change signal that needs no
-# learned baseline and still works while the baseline is collecting.
 DIVERGENCE_FEATURE_SCALE_DB = 10.0
-# NeighborTable FrameErrorRate/MessageErrorRate are percentages (0-100 per
-# the Matter spec); values outside that range are non-conformant reports and
-# treated as missing rather than clamped into a wrong scale.
-_LINK_HEALTH_KEYS = ("frame_error_rate", "message_error_rate")
-# A room's shadow score is the mean evidence of its strongest links, not a
-# noisy-OR: with dozens of mesh links per room a noisy-OR saturates near 1.0
-# even when every link is quiet, leaving no headroom for motion. Only the
-# top links can carry presence evidence; the long tail is mesh noise.
 ROOM_TOP_LINKS = 5
-# Per-link evidence exported for capture-time weight learning; bounded so a
-# dense mesh cannot flood the model's capture buffers.
 MAX_LINK_EVIDENCE = 128
+INVALID_FLAGS = frozenset({"stale", "malformed", "discontinuous", "missing", "duplicate_or_old"})
 
 
-def _rssi_divergence_db(sample) -> float | None:
-    """|LastRssi - AverageRssi| in dB for one sample, or ``None``.
-
-    Both values must be present and numeric; the parser already bounds them
-    to plausible dBm, so no further validation is needed here.
-    """
-    if sample is None:
+def _finite(x: object) -> float | None:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
         return None
-    meta = getattr(sample, "metadata", None) or {}
-    last = meta.get("last_rssi_dbm")
-    average = meta.get("average_rssi_dbm")
-    if (isinstance(last, bool) or isinstance(average, bool)
-            or not isinstance(last, (int, float))
-            or not isinstance(average, (int, float))):
+    try:
+        value = float(x)
+    except OverflowError:
         return None
-    return abs(float(last) - float(average))
+    return value if isfinite(value) else None
 
 
-def _link_health(metadata) -> float | None:
-    """Link reliability from reported error rates, or ``None`` when absent.
-
-    NeighborTable ``FrameErrorRate``/``MessageErrorRate`` are percentages
-    (0-100) per the Matter spec. Reports outside that range come from
-    non-conformant devices and are ignored rather than rescaled. The worst
-    reported rate damps quality: 40% errors -> health 0.6.
-    """
-    meta = metadata or {}
-    rates = []
-    for key in _LINK_HEALTH_KEYS:
-        value = meta.get(key)
-        if (isinstance(value, (int, float)) and not isinstance(value, bool)
-                and 0.0 <= value <= 100.0):
-            rates.append(float(value))
-    if not rates:
-        return None
-    return 1.0 - max(rates) / 100.0
+def _link_health(metadata: dict) -> float | None:
+    rates = [rate for key in ("frame_error_rate", "message_error_rate")
+             if (rate := _finite(metadata.get(key))) is not None and 0 <= rate <= 100]
+    return 1 - max(rates) / 100 if rates else None
 
 
 def robust_mad(values: Iterable[float]) -> tuple[float | None, float | None]:
-    data = [float(x) for x in values if isfinite(float(x))]
+    data = [v for x in values if (v := _finite(x)) is not None]
     if not data:
         return None, None
     center = median(data)
@@ -98,215 +54,133 @@ class LinkProcessor:
     minimum_samples: int = MIN_BASELINE_SAMPLES
 
     def __post_init__(self) -> None:
-        if self.baseline_window < self.minimum_samples or self.history_window < 2:
-            raise ValueError("baseline_window must cover minimum_samples and history_window >= 2")
+        if not 1 <= self.minimum_samples <= self.baseline_window or self.history_window < 2:
+            raise ValueError("requires 1 <= minimum_samples <= baseline_window and history_window >= 2")
         self._baseline: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self.baseline_window))
-        self._history: dict[str, deque[SignalSample]] = defaultdict(lambda: deque(maxlen=self.history_window))
-        # link_id -> "rssi" | "lqi": the two scales (dBm vs. 0-255) overlap,
-        # so a link that switches between them must restart, not blend.
+        self._history: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=self.history_window))
         self._units: dict[str, str] = {}
+        self._timestamps = {}
 
     def forget(self, link_id: str) -> None:
-        """Drop all state for a link that is no longer observed."""
         self._baseline.pop(link_id, None)
         self._history.pop(link_id, None)
         self._units.pop(link_id, None)
+        self._timestamps.pop(link_id, None)
 
     @property
     def tracked_links(self) -> int:
-        return len(self._history)
+        return len(self._timestamps)
 
     def add(self, sample: SignalSample) -> LinkState:
-        value = sample.rssi_dbm if sample.rssi_dbm is not None else float(sample.lqi)
-        history = self._history[sample.link_id]
-        baseline_values = self._baseline[sample.link_id]
-        unit = "rssi" if sample.rssi_dbm is not None else "lqi"
-        unit_changed = self._units.get(sample.link_id) not in (None, unit)
-        if unit_changed:
-            # RSSI (dBm) and LQI (0-255) are different scales that overlap;
-            # mixing them in one baseline fabricates deviations. Restart this
-            # link's statistics honestly instead of blending units.
-            baseline_values.clear()
-            history.clear()
-        self._units[sample.link_id] = unit
-        center, raw_mad = robust_mad(baseline_values)
-        # Robust standardized residual; an epsilon prevents division by zero.
-        deviation = None if center is None or len(baseline_values) < self.minimum_samples else (value - center) / max(MAD_SCALE * (raw_mad or 0.0), 1.0)
-        # A sample is admitted to baseline only when it is not a strong outlier.
-        if deviation is None or abs(deviation) <= BASELINE_ADMISSION_DEVIATION:
-            baseline_values.append(value)
-        history.append(sample)
-        baseline_mad = raw_mad if deviation is not None else None
-        features = self._features(history, deviation, baseline_mad)
-        health = _link_health(sample.metadata)
-        quality = self._sample_quality(history)
-        if health is not None:
-            # Unreliable links (high frame/message error rate) still report,
-            # but their evidence is damped instead of trusted at full weight.
-            quality *= health
-        b, mad = robust_mad(baseline_values)
+        link = sample.link_id
+        stamp = sample.timestamp
         flags = list(sample.quality_flags)
-        if unit_changed:
-            flags.append("signal_unit_changed")
-        if len(baseline_values) < self.minimum_samples:
-            flags.append("baseline_learning")
-        if health is not None and health < 0.5:
-            flags.append("high_link_error_rate")
+        rssi, lqi = _finite(sample.rssi_dbm), _finite(sample.lqi)
+        rssi = rssi if rssi is not None and -150 <= rssi <= 20 else None
+        lqi = lqi if lqi is not None and 0 <= lqi <= 255 else None
+        value = rssi if rssi is not None else lqi
+        previous = self._timestamps.get(link)
+        if stamp.utcoffset() is None or value is None:
+            flags.append("malformed")
+        elif previous is not None and stamp <= previous:
+            flags.append("duplicate_or_old")
+        if INVALID_FLAGS.intersection(flags):
+            return LinkState(link, len(self._history.get(link, ())), None, None, value,
+                             None, 0.0, None, stamp, tuple(dict.fromkeys(flags)))
+        assert value is not None
+        self._timestamps[link] = stamp
+        meta = sample.metadata or {}
+        health = _link_health(meta)
+        quality = health if health is not None else 1.0
         if quality < 0.5:
-            flags.append("low_data_quality")
-        return LinkState(sample.link_id, len(history), b, mad, value, deviation, quality,
-                         features, sample.timestamp, tuple(dict.fromkeys(flags)))
+            flags.extend(("high_link_error_rate", "low_data_quality"))
+            return LinkState(link, len(self._history.get(link, ())), None, None, value,
+                             None, quality, None, stamp, tuple(dict.fromkeys(flags)))
+        baseline, history = self._baseline[link], self._history[link]
+        unit = "rssi" if rssi is not None else "lqi"
+        if self._units.get(link) not in (unit, None):
+            baseline.clear()
+            history.clear()
+            flags.append("signal_unit_changed")
+        self._units[link] = unit
+        center, spread = robust_mad(baseline)
+        deviation = None
+        if center is not None and len(baseline) >= self.minimum_samples:
+            deviation = (value - center) / max(MAD_SCALE * (spread or 0), NOISE_FLOOR_DB)
+        else:
+            flags.append("baseline_learning")
+        history.append(value)
+        _, short_mad = robust_mad(history) if len(history) >= 2 else (None, None)
+        features = []
+        if short_mad is not None:
+            noise = CHANGE_NOISE_MULT * max((spread or 0) if deviation is not None else 0, NOISE_FLOOR_DB)
+            features.append(min(1.0, max(0.0, short_mad - noise) / CHANGE_FEATURE_SCALE))
+        if deviation is not None:
+            features.append(min(1.0, max(0.0, abs(deviation) - DEVIATION_FEATURE_FLOOR)
+                                                  / (DEVIATION_FEATURE_SCALE - DEVIATION_FEATURE_FLOOR)))
+        last, average = _finite(meta.get("last_rssi_dbm")), _finite(meta.get("average_rssi_dbm"))
+        if unit == "rssi" and last is not None and average is not None and -150 <= last <= 20 and -150 <= average <= 20:
+            features.append(min(1.0, abs(last - average) / DIVERGENCE_FEATURE_SCALE_DB))
+        if deviation is None or abs(deviation) <= BASELINE_ADMISSION_DEVIATION:
+            baseline.append(value)
+        return LinkState(link, len(history), center, spread, value, deviation, quality,
+                         max(features) if features else None, stamp, tuple(dict.fromkeys(flags)))
 
-    @staticmethod
-    def _features(history: deque[SignalSample], deviation: float | None = None,
-                  baseline_mad: float | None = None) -> float | None:
-        """Bounded 0..1 change feature; heuristic only.
 
-        Variation the link already shows while baselined counts as noise and
-        contributes nothing. Otherwise integer-dB jitter on a quiet link
-        yields a small but non-zero feature on every poll, and the room
-        aggregate turns many such links into a confident ``occupied``.
-        """
-        values = [x.rssi_dbm if x.rssi_dbm is not None else float(x.lqi) for x in history]
-        change = None
-        if len(values) >= 2:
-            _, mad = robust_mad(values)
-            if mad is not None:
-                # Short-term spread in excess of the baseline's own spread
-                # (floored at the 1 dB RSSI quantisation step).
-                noise = CHANGE_NOISE_MULT * max(baseline_mad or 0.0, NOISE_FLOOR_DB)
-                change = min(1.0, max(0.0, mad - noise) / CHANGE_FEATURE_SCALE)
-        # Deviations small enough to be admitted to the baseline are noise by
-        # the processor's own definition; evidence starts beyond them. The
-        # feature margin sits above admission noise: a few dB of mesh drift
-        # is routine on Thread diagnostics, not presence.
-        deviation_feature = 0.0 if deviation is None else min(1.0, max(
-            0.0, abs(deviation) - DEVIATION_FEATURE_FLOOR)
-            / (DEVIATION_FEATURE_SCALE - DEVIATION_FEATURE_FLOOR))
-        # |LastRssi - AverageRssi| needs no learned baseline, so it can carry
-        # evidence while the baseline is still collecting. Only the latest
-        # sample's pair is used: the device average already smooths history.
-        divergence_db = _rssi_divergence_db(history[-1] if history else None)
-        divergence_feature = (0.0 if divergence_db is None
-                              else min(1.0, divergence_db / DIVERGENCE_FEATURE_SCALE_DB))
-        if change is None and deviation is None and divergence_db is None:
-            return None
-        return min(1.0, max(change or 0.0, deviation_feature, divergence_feature))
-
-    @staticmethod
-    def _sample_quality(history: deque[SignalSample]) -> float:
-        if not history:
-            return 0.0
-        # Simulator provenance is not a data-quality fault; other flags such as
-        # stale, malformed or discontinuous are. Real-source collectors may set
-        # no flags for clean data.
-        invalid_flags = {"stale", "malformed", "discontinuous", "missing"}
-        valid = sum(not any(flag in invalid_flags for flag in s.quality_flags) for s in history)
-        return valid / len(history)
+def _weight(x: object) -> float:
+    try:
+        value = float(x) if isinstance(x, (int, float, str)) and not isinstance(x, bool) else 1.0
+    except (ValueError, OverflowError):
+        return 1.0
+    return min(1.0, max(0.0, value)) if isfinite(value) else 1.0
 
 
 def aggregate_links(states: Iterable[LinkState], link_rooms: dict[str, str],
-                    *, occupied_threshold: float = 0.55,
-                    link_weights: dict | None = None,
+                    *, occupied_threshold: float = 0.55, link_weights: dict | None = None,
                     link_extra_rooms: dict[str, tuple[str, ...]] | None = None) -> dict[str, RoomState]:
-    """Aggregate links into room states.
-
-    ``link_rooms`` assigns each link its primary room. ``link_extra_rooms``
-    optionally lists additional rooms a link weakly evidences (inter-room
-    links straddle two rooms); the link then contributes to each listed
-    room's aggregate. ``link_weights`` may be keyed by ``link_id`` (applies
-    everywhere) or by ``(room_id, link_id)`` tuples for per-room weights.
-    """
     grouped: dict[str, list[LinkState]] = defaultdict(list)
-    extras = link_extra_rooms or {}
-    for state in states:
-        room = link_rooms.get(state.link_id)
-        if room:
-            grouped[room].append(state)
-        for extra_room in extras.get(state.link_id, ()):
-            if extra_room != room:
-                grouped[extra_room].append(state)
-    result: dict[str, RoomState] = {}
-    for room, links in grouped.items():
-        if link_weights:
-            weights = {}
-            for s in links:
-                w = link_weights.get((room, s.link_id),
-                                     link_weights.get(s.link_id, 1.0))
-                try:
-                    weights[s.link_id] = min(1.0, max(0.0, float(w)))
-                except (TypeError, ValueError, OverflowError):
-                    weights[s.link_id] = 1.0
-        else:
-            weights = None
-        result[room] = infer_shadow_occupancy(room, links, occupied_threshold=occupied_threshold,
-                                              link_weights=weights)
-    return result
+    extras, weights = link_extra_rooms or {}, link_weights or {}
+    for link in states:
+        for room in dict.fromkeys((link_rooms.get(link.link_id), *extras.get(link.link_id, ()))):
+            if room:
+                grouped[room].append(link)
+    return {room: infer_shadow_occupancy(room, links, occupied_threshold=occupied_threshold,
+                link_weights={s.link_id: _weight(weights.get((room, s.link_id), weights.get(s.link_id, 1))) for s in links})
+            for room, links in grouped.items()}
 
 
-def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState],
-                           *, occupied_threshold: float = 0.55,
+def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied_threshold: float = 0.55,
                            link_weights: dict[str, float] | None = None) -> RoomState:
-    """Combine link change features as a deliberately simple shadow heuristic.
-
-    The score is the mean evidence of the ``ROOM_TOP_LINKS`` strongest links.
-    A noisy-OR over every link saturates near 1.0 in dense meshes (dozens of
-    links per room), so motion could never lift the score; averaging the
-    strongest links keeps the score bounded by real evidence level and still
-    reacts when several links are perturbed together, which is how a body
-    shadow actually appears across a mesh.
-
-    ``link_weights`` optionally scales each link's evidence (0..1) before the
-    aggregation. The Matter collector uses it to down-weight links whose
-    target device could not be resolved to a room: they still sense near
-    their observer, but attributing them fully to that room dilutes
-    room-specific evidence when many mesh links are unresolved.
-    """
+    """Top-k mean of observed evidence. Zero is observed; absent is not zero."""
     weights = link_weights or {}
-
-    def _weight(state: LinkState) -> float:
-        try:
-            return min(1.0, max(0.0, float(weights.get(state.link_id, 1.0))))
-        except (TypeError, ValueError, OverflowError):
-            return 1.0
-
-    usable = [s for s in links if s.feature is not None and s.quality > 0
-              and _weight(s) > 0.0]
+    newest: dict[str, LinkState] = {}
+    for state in links:
+        stamp = state.updated_at
+        if stamp is None or stamp.utcoffset() is None:
+            continue
+        old = newest.get(state.link_id)
+        if old is None or old.updated_at is None or stamp > old.updated_at:
+            newest[state.link_id] = state
+    usable: list[tuple[LinkState, float, float, float]] = []
+    for state in newest.values():
+        feature, quality = _finite(state.feature), _finite(state.quality)
+        weight = _weight(weights.get(state.link_id, 1))
+        if feature is None or quality is None or not 0 <= feature <= 1 or not 0 < quality <= 1 or weight == 0:
+            continue
+        raw = min(0.95, feature * quality)
+        usable.append((state, quality, raw, raw * weight))
     if not usable:
         return RoomState(room_id, None, "unknown", "unavailable", 0, 0.0, None,
                          ("no_usable_signal_features",))
-    # No per-link evidence floor: a floor of 0.01 still adds up across links
-    # (ten quiet links alone gave ~0.1).
-    raw_evidence = [min(0.95, max(0.0, (s.feature or 0.0) * s.quality))
-                    for s in usable]
-    evidence = [raw * _weight(s) for raw, s in zip(raw_evidence, usable)]
-    top = sorted(evidence, reverse=True)[:ROOM_TOP_LINKS]
-    probability = sum(top) / len(top)
-    quality = sum(s.quality for s in usable) / len(usable)
-    try:
-        threshold = float(occupied_threshold)
-    except (TypeError, ValueError, OverflowError):
-        threshold = 0.55
-    if not isfinite(threshold):
-        threshold = 0.55
-    threshold = min(0.95, max(0.05, threshold))
-    label = "occupied" if probability >= threshold else "clear"
-    confidence = "low" if len(usable) < 2 or quality < 0.6 else "heuristic"
-    latest = max((s.updated_at for s in usable if s.updated_at), default=None)
-    # Traceability: which links actually pushed the score, strongest first.
-    ranked = sorted(zip((s.link_id for s in usable), evidence),
-                    key=lambda item: item[1], reverse=True)
-    top_links = tuple((link_id, round(weight, 4)) for link_id, weight in ranked[:ROOM_TOP_LINKS]
-                      if weight > 0)
-    # Raw per-link evidence (before room/link weights), strongest first,
-    # bounded so a dense mesh cannot flood capture buffers. Capture sessions
-    # learn per-link discrimination weights from these values.
-    link_evidence = tuple(
-        (link_id, round(raw, 4))
-        for link_id, raw in sorted(
-            zip((s.link_id for s in usable), raw_evidence),
-            key=lambda item: item[1], reverse=True)[:MAX_LINK_EVIDENCE]
-        if raw > 0)
-    return RoomState(room_id, round(probability, 4), label, confidence, len(usable),
-                     round(quality, 4), latest, ("shadow_occupancy_heuristic",),
-                     top_links, link_evidence)
+    ranked = sorted(usable, key=lambda x: (-x[3], x[0].link_id))[:ROOM_TOP_LINKS]
+    score = sum(x[3] for x in ranked) / len(ranked)
+    quality = sum(x[1] for x in usable) / len(usable)
+    threshold = _finite(occupied_threshold)
+    threshold = max(0.05, min(0.95, threshold if threshold is not None else 0.55))
+    latest = max(x[0].updated_at for x in usable if x[0].updated_at is not None)
+    top = tuple((x[0].link_id, round(x[3], 4)) for x in ranked if x[3] > 0)
+    raw_evidence = tuple((x[0].link_id, round(x[2], 4))
+                         for x in sorted(usable, key=lambda x: x[0].link_id)[:MAX_LINK_EVIDENCE])
+    return RoomState(room_id, round(score, 4), "occupied" if score >= threshold else "clear",
+                     "low" if len(usable) < 2 or quality < 0.6 else "heuristic",
+                     len(usable), round(quality, 4), latest, ("shadow_occupancy_heuristic",), top, raw_evidence)

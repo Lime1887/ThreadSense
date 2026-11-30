@@ -142,36 +142,40 @@ Every room behaves like its own configurable presence sensor:
   For Matter they are fed automatically by the devices assigned to each area; for the feed source use the manual link mapping.
 - The options page (**Configure**) holds the global settings: monitored areas, scan interval, occupied threshold and auto-baseline.
   Per-room threshold overrides from earlier versions are still honored if present in the config entry.
-- Per room there are four buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present), **Abort capture** and **Reset model**.
+- Per room there are five buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present), **Abort capture**, **Reset model** and **Apply link weights** (disabled until paired captures produced a weight proposal).
   Two-point calibration gives the model both reference distributions; with only the empty baseline it falls back to deviation scoring.
 - A capture is a **measurement session**, not a single button press: pressing a capture button starts a timed session (minimum 10 minutes, maximum 60) during which the room must stay in the declared state — keep it empty for *empty*, and move around inside it for *occupied*.
   The session only commits once at least 80% of the room's links have reported a fresh diagnostics change during the session, proving the devices were actually heard; after 60 minutes it commits anyway and is flagged `partial_coverage` in diagnostics.
   Session progress (`capture_elapsed_seconds`, `capture_links_covered`/`capture_links_total`, `capture_samples`) is visible in sensor attributes, button attributes and diagnostics (`room_models`).
   While any session runs, node diagnostics refresh faster (every ~15 s, 12 nodes per poll) so sleepy devices are more likely to be heard inside the session window; normal operation stays at ~30 s / 6 nodes per poll.
-- Session samples **append** to the reference instead of wiping it: the rolling window (120 samples) slides old data out naturally, so each session improves the model rather than resetting it.
+- A completed capture **replaces** its reference: the newest session becomes the baseline (or occupied reference) outright rather than appending to the old one.
   **Abort capture** discards only the session buffer — an existing calibration is never destroyed by a stray press, and **Reset model** remains the explicit full wipe.
 - A room stays `unknown` until an empty baseline is captured, either explicitly with the button or through *Auto baseline capture* (options).
   Auto capture is only a commissioning shortcut: enable it while the room is actually empty, because the first eligible samples become the baseline.
   The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
 - Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
-- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v5`).
+- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v6`).
 - Room aggregation weights links by measured scope (same-room links count fully, inter-room links half, unresolved-target links a quarter) and scores a room by the mean evidence of its five strongest links — a noisy-OR over dozens of mesh links saturated near 1.0 even when quiet, so motion could never lift the score.
   An inter-room link's RF path crosses both endpoint rooms, so it also weakly evidences its resolved target room at a quarter weight — this is the only signal available to rooms whose observers see no same-room links at all (e.g. a hallway).
   A room with links but zero same-room links is flagged `no_intra_room_links` in its evidence: its score is boundary-only and should be read with that limitation.
-  Once **both** an empty and an occupied capture exist, the model additionally learns per-link weights from the captured evidence: links that actually moved between the two room states keep full weight, links dead or equally noisy in both captures are damped toward 0.2 (`learned_link_weights` in diagnostics).
-  Because the weights change the score's scale, the first material weight update resets the score references once (`link_weights_updated_recalibrate`) — re-run both captures afterwards.
-  Weights are then frozen: they are learned once and only relearned after an explicit **Reset model**, so growing capture statistics can never trigger another scale-change reset.
+  Once **both** an empty and an occupied capture exist, the model *proposes* per-link weights from the captured evidence (`pending_link_weights` in diagnostics): links that actually moved between the two room states keep full weight, links dead or equally noisy in both captures are damped toward 0.2.
+  Weights are never applied implicitly — the **Apply link weights** button (or `apply_pending_link_weights` on the coordinator) is the explicit opt-in.
+  Applying resets the score references because the weight scale changed (`link_weights_updated_recalibrate`), so re-run both captures afterwards — the calibration sensors then show **Recalibration needed** until you do; the proposal can also return a link set to neutral weights.
   Single-link motion in a large mesh is intentionally weak evidence; the aggregate responds when several links are perturbed together, which is how a body shadow actually appears.
   Per-link evidence combines a sustained baseline deviation, short-term spread excess and the |LastRssi − AverageRssi| divergence (the device's own mean smooths fast fading, so a large gap is recent-frame evidence even before a baseline exists); links reporting high frame/message error rates (percent 0–100) have their evidence damped accordingly.
   When the empty and occupied references overlap (e.g. a capture recorded under the wrong room state), the model flags `weak_reference_separation` in its evidence instead of silently scoring near the midpoint.
-  Scores use the empirical distribution of the stored reference samples (percentile/logit scoring) rather than a gaussian assumption, and the `occupied`/`clear` label only flips after 3 consecutive polls agree — single-poll flicker is suppressed at the cost of one poll interval.
+  Scores combine a margin-above-boundary logit with the value's percentile inside the empty reference (and the occupied reference's midpoint when it is usable), and the `occupied`/`clear` label only flips after 3 consecutive polls agree — single-poll flicker is suppressed at the cost of one poll interval.
   When the model version changes, stored baselines are reset to `learning` (`model_version_changed_recalibrate`) because the score distribution changed — re-run the captures after upgrading.
-- The **`<area> calibration`** sensor is the commissioning display: its state is a plain-language status and its attributes carry `instruction` (what to do right now), `detail` (live session progress) and `last_capture_result` (finished / partial coverage / aborted / reset / recalibration required).
+- The **`<area> calibration`** sensor is the commissioning display: its state is a plain-language status and its attributes carry `instruction` (what to do right now), `detail` (live session progress) and `last_capture_result` (finished / partial coverage / aborted / reset).
   Put it on a dashboard card next to the capture buttons — it explains every step and reports the outcome.
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.
-- Baseline drift tracking is deliberately conservative: only values within a narrow band around the baseline median (|z| ≤ 0.5) may update a ready baseline, and once an occupied reference exists, values closer to it than to the empty baseline are never admitted — occupied periods cannot become the baseline.
+- The **Away mode** switch is the everyday counterpart of the capture buttons: while it is on, every room keeps extending its empty baseline from fresh, eligible samples instead of only scoring against the frozen reference.
+  Turn it on only when the whole home is actually empty (a HA automation can switch it from your `person` entities, e.g. all `not_home`), and off when someone is back.
+  The baseline is never replaced wholesale this way: in-band samples are absorbed immediately, while a sustained run of out-of-band samples is accepted as a genuine new empty level — brief occupancy during a wrongly-declared window is rejected, but real changes (moved furniture, new obstruction) are still learned.
+  Away learning also accumulates per-link empty evidence, which improves the link-weight proposals; the `unassigned` bucket and any running capture session are exempt, and the learned baseline persists across restarts.
+- The empty reference is **frozen between captures and outside away mode**: no scored value ever enters the baseline on its own, so occupied periods or slow environmental drift cannot silently rewrite it — recalibrate with a fresh capture or an away window instead.
   The model never trains from its own label.
 
 ## 6. Verify

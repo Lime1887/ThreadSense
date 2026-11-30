@@ -27,9 +27,11 @@ Coordinates, room dimensions, exact ceiling height and antenna orientation are n
 2. **Source validation:** verify timestamps, stable direct-link keys, freshness, resets, route changes and sufficient independent observations over time.
 3. **User-declared empty baseline:** collect multiple high-quality empty windows. Exclude stale records, topology changes and anomalous periods. Use robust per-link statistics such as median and MAD, with minimum sample and dispersion checks.
 4. **Anonymous area commissioning:** optionally perform room-by-room presence/movement checks. Estimate only area-level link sensitivity and cross-area leakage. Keep this separate from empty-baseline fitting.
-   When both empty and occupied captures exist, per-link coverage weights are learned from the captured evidence (bounded, versioned, reset on model version change): links that discriminated the two room states keep weight, dead or equally noisy links are damped.
+   When both empty and occupied captures exist, per-link coverage weights are *proposed* from the captured evidence (bounded, versioned, reset on model version change): links that discriminated the two room states keep weight, dead or equally noisy links are damped.
+   The proposal only takes effect through an explicit apply step, which resets the score references for recalibration under the new weight scale.
 5. **Shadow evaluation:** compare against held-out manual room labels or sensors already present. The references are not required for ongoing operation, but they are required before claiming a validated detection rate.
 6. **Guarded adaptation:** update only at a bounded rate when the source is fresh, coverage is sufficient, topology is stable and the state is unambiguous. Record why every update was accepted or rejected.
+   The implemented path is the **away-mode switch**: an explicit user (or automation-driven) declaration that the home is empty, during which rooms keep folding eligible samples into their empty baseline — bounded by the baseline window, gated by the same freshness/quality checks as captures, and guarded by a robust band plus a sustained-shift streak so brief occupancy cannot silently rewrite the reference.
 7. **Rollback and reset:** keep a versioned previous model and topology hash. Offer reset/recommissioning after route, firmware, channel, device or layout changes.
 
 ## Preventing self-confirming learning

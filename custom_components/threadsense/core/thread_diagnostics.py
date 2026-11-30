@@ -1,160 +1,113 @@
-"""Normalize existing Thread neighbor diagnostics without inventing RF samples.
-
-This parser consumes records from an existing Thread/Matter diagnostics source.
-It does not connect to OTBR or the Home Assistant Matter Server itself; that
-transport must be capability-checked separately for each supported stack.
-"""
+"""Normalize Thread neighbor diagnostics without manufacturing measurements."""
 from __future__ import annotations
 
 from datetime import datetime
-import math
+from hashlib import sha256
+from math import isfinite
 from typing import Any, Iterable
 
 from .samples import SignalSample
 
-
-def parse_neighbor_table(
-    observer_id: str,
-    rows: Iterable[dict[str, Any]],
-    *,
-    timestamp: datetime,
-    source_id: str = "thread_network_diagnostics",
-) -> list[SignalSample]:
-    """Convert documented Thread neighbor entries into one sample per direct link.
-
-    Matter Thread Network Diagnostics field spellings are used as input keys.
-    Rows without an actual RSSI are skipped; LQI alone is retained if supplied.
-    Device addresses are reduced to a stable opaque link token in the returned
-    sample ID. Callers should avoid logging raw diagnostic rows.
-    """
-    if timestamp.tzinfo is None:
-        raise ValueError("timestamp must be timezone-aware")
-    samples: list[SignalSample] = []
-    for row in rows:
-        neighbor = row.get("ExtAddress")
-        if neighbor is None:
-            continue
-        average = _bounded(row.get("AverageRssi"), -150.0, 20.0)
-        latest = _bounded(row.get("LastRssi"), -150.0, 20.0)
-        lqi = _bounded(row.get("LQI"), 0.0, 255.0)
-        measured_rssi = latest if latest is not None else average
-        if measured_rssi is None and lqi is None:
-            continue
-        flags = ["thread_diagnostic"]
-        age = _number(row.get("Age"))
-        if age is not None and age > 120:
-            flags.append("stale")
-        link_id = f"{observer_id}:{_opaque_neighbor(neighbor)}"
-        metadata = {
-            "measurement": "neighbor_link_diagnostic",
-            "average_rssi_dbm": average,
-            "last_rssi_dbm": latest,
-            "age_seconds": age,
-            "rloc16": _bounded(row.get("Rloc16"), 0.0, 65535.0),
-            "frame_error_rate": _number(row.get("FrameErrorRate")),
-            "message_error_rate": _number(row.get("MessageErrorRate")),
-            "link_frame_counter": _counter(row.get("LinkFrameCounter")),
-            "mle_frame_counter": _counter(row.get("MleFrameCounter")),
-            "link_quality_in": _number(row.get("LinkQualityIn")),
-            "link_quality_out": _number(row.get("LinkQualityOut")),
-            "path_cost": _number(row.get("PathCost")),
-            "rx_on_when_idle": _bool(row.get("RxOnWhenIdle")),
-            "full_thread_device": _bool(row.get("FullThreadDevice")),
-            "full_network_data": _bool(row.get("FullNetworkData")),
-            "is_child": _bool(row.get("IsChild")),
-        }
-        samples.append(SignalSample(
-            source_id=source_id,
-            link_id=link_id,
-            timestamp=timestamp,
-            rssi_dbm=measured_rssi,
-            lqi=lqi,
-            quality_flags=tuple(flags),
-            metadata=metadata,
-        ))
-    return samples
+_RSSI_RANGE = (-150.0, 20.0)
 
 
-def diagnostic_capability_summary(nodes: Iterable[dict[str, Any]]) -> dict[str, int | bool]:
-    """Summarize observed diagnostic coverage, without claiming sensing readiness.
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
 
-    Whether a given network can detect motion depends on cadence, topology,
-    location sensitivity and field evaluation. A raw node/link count is not a
-    valid readiness decision.
-    """
-    supported_nodes = 0
-    links = 0
-    for node in nodes:
-        neighbors = node.get("NeighborTable")
-        if isinstance(neighbors, list):
-            supported_nodes += 1
-            links += sum(
-                1 for item in neighbors
-                if isinstance(item, dict)
-                and (_bounded(item.get("LastRssi"), -150.0, 20.0) is not None
-                     or _bounded(item.get("AverageRssi"), -150.0, 20.0) is not None)
-            )
-    return {
-        "nodes_with_neighbor_diagnostics": supported_nodes,
-        "measured_direct_links": links,
-        "has_any_measured_diagnostics": links > 0,
-    }
+
+def _bounded(value: Any, low: float, high: float) -> float | None:
+    number = _number(value)
+    return number if number is not None and low <= number <= high else None
+
+
+def _counter(value: Any) -> int | None:
+    number = _bounded(value, 0, 0xFFFFFFFF)
+    return int(number) if number is not None and number.is_integer() else None
 
 
 def _bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _number(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        if isinstance(value, (int, float)):
-            number = float(value)
-        elif isinstance(value, str):
-            number = float(value.strip())
-        else:
-            return None
-    except (TypeError, ValueError, OverflowError):
-        return None
-    # json.loads accepts NaN/Infinity literals; they are not measurements.
-    return number if math.isfinite(number) else None
-
-
-def _counter(value: Any) -> int | None:
-    """Frame/MLE counter as a non-negative uint32, or ``None`` when malformed.
-
-    These values only feed diagnostics deltas; a NaN/Infinity or fractional
-    report must degrade to missing instead of breaking the poll later.
-    """
-    number = _number(value)
-    if (number is None or not number.is_integer()
-            or not 0 <= number <= 0xFFFFFFFF):
-        return None
-    return int(number)
-
-
-def _bounded(value: Any, low: float, high: float) -> float | None:
-    """``_number`` restricted to the range ``SignalSample`` accepts.
-
-    OpenThread reports an unknown RSSI as 127 and LQI scaling differs across
-    implementations, so an out-of-range value is missing data, not an error:
-    it degrades to ``None`` instead of aborting the whole neighbor table.
-    """
-    number = _number(value)
-    if number is None or not low <= number <= high:
-        return None
-    return number
-
-
 def neighbor_token(value: Any) -> str:
-    """Stable non-literal address token to keep MAC/EUI out of derived IDs."""
-    import hashlib
-
-    # Addresses are short; cap the hashed input so an oversized feed value
-    # cannot burn CPU on a megabyte-scale digest per row.
-    return hashlib.sha256(str(value)[:256].encode("utf-8")).hexdigest()[:12]
+    """Preserve existing derived IDs for supported address inputs."""
+    return sha256(str(value)[:256].encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
 
 
 def _opaque_neighbor(value: Any) -> str:
     return neighbor_token(value)
+
+
+def _neighbors(rows: Iterable[dict[str, Any]]) -> dict[str, tuple]:
+    seen: dict[str, tuple] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        address = row.get("ExtAddress")
+        if not isinstance(address, (str, bytes, int)) or isinstance(address, bool):
+            continue
+        if isinstance(address, (str, bytes)) and (not address.strip() or len(address) > 256):
+            continue
+        if isinstance(address, int) and not 0 <= address <= 0xFFFFFFFFFFFFFFFF:
+            continue
+        avg = _bounded(row.get("AverageRssi"), *_RSSI_RANGE)
+        last = _bounded(row.get("LastRssi"), *_RSSI_RANGE)
+        lqi = _bounded(row.get("LQI"), 0, 255)
+        age = _bounded(row.get("Age"), 0, float("inf"))
+        if last is None and avg is None and lqi is None:
+            continue
+        # Fresh rows precede unknown age and stale rows; RSSI breaks ties.
+        age_class = 1 if age is None else 0 if age <= 120 else 2
+        rank = (age_class, last is None and avg is None, age if age is not None else float("inf"), last is None)
+        token = neighbor_token(address)
+        old = seen.get(token)
+        if old is None or rank < old[0]:
+            seen[token] = (rank, row, avg, last, lqi, age)
+    return seen
+
+
+def parse_neighbor_table(observer_id: str, rows: Iterable[dict[str, Any]], *, timestamp: datetime,
+                         source_id: str = "thread_network_diagnostics") -> list[SignalSample]:
+    """Return at most one observation per directed link and poll."""
+    if timestamp.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware")
+    result = []
+    for token, (_, row, avg, last, lqi, age) in _neighbors(rows).items():
+        flags = ("thread_diagnostic", "stale") if age is not None and age > 120 else ("thread_diagnostic",)
+        metadata = {"measurement": "neighbor_link_diagnostic", "average_rssi_dbm": avg,
+                    "last_rssi_dbm": last, "age_seconds": age,
+                    "rloc16": _bounded(row.get("Rloc16"), 0, 65535),
+                    "frame_error_rate": _bounded(row.get("FrameErrorRate"), 0, 100),
+                    "message_error_rate": _bounded(row.get("MessageErrorRate"), 0, 100),
+                    "link_frame_counter": _counter(row.get("LinkFrameCounter")),
+                    "mle_frame_counter": _counter(row.get("MleFrameCounter")),
+                    "link_quality_in": _number(row.get("LinkQualityIn")),
+                    "link_quality_out": _number(row.get("LinkQualityOut")),
+                    "path_cost": _number(row.get("PathCost")),
+                    "rx_on_when_idle": _bool(row.get("RxOnWhenIdle")),
+                    "full_thread_device": _bool(row.get("FullThreadDevice")),
+                    "full_network_data": _bool(row.get("FullNetworkData")),
+                    "is_child": _bool(row.get("IsChild"))}
+        result.append(SignalSample(source_id=source_id, link_id=f"{observer_id}:{token}",
+                                   timestamp=timestamp, rssi_dbm=last if last is not None else avg,
+                                   lqi=lqi, quality_flags=flags, metadata=metadata))
+    return result
+
+
+def diagnostic_capability_summary(nodes: Iterable[dict[str, Any]]) -> dict[str, int | bool]:
+    """Count distinct selected RSSI links per observer; not sensing readiness."""
+    supported = links = 0
+    for node in nodes:
+        rows = node.get("NeighborTable") if isinstance(node, dict) else None
+        if isinstance(rows, list):
+            supported += 1
+            links += sum(avg is not None or last is not None
+                         for _, _, avg, last, _, _ in _neighbors(rows).values())
+    return {"nodes_with_neighbor_diagnostics": supported, "measured_direct_links": links,
+            "has_any_measured_diagnostics": links > 0}

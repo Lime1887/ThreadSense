@@ -54,6 +54,7 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "capture_instruction": status["instruction"],
         "last_capture_result": status["last_capture_result"],
         "model_state": model.get("state", "learning"),
+        "away_learning": bool(model.get("away_learning")),
         "capture_kind": model.get("capture_kind"),
         "baseline_samples": model.get("baseline_samples", 0),
         "occupied_samples": model.get("occupied_samples", 0),
@@ -65,6 +66,7 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "capture_links_covered": model.get("capture_links_covered"),
         "capture_links_total": model.get("capture_links_total"),
         "next_step": model.get("next_step"),
+        "link_weights_pending": bool(model.get("pending_link_weights")),
         "eval": model.get("eval"),
         "top_links": ([{"link": link, "weight": weight}
                        for link, weight in room.top_links]
