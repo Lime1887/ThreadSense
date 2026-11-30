@@ -218,7 +218,15 @@ class RoomPresenceModel:
         if self.state != "capturing" or not self._capture_buffer:
             return
         self._commit_link_evidence()
-        if self._update_link_weights():
+        # Link weights are learned once, from the first capture pair that
+        # supplies enough per-link evidence on both sides, then frozen. The
+        # stored score references are only valid for the weight set they were
+        # captured under, so re-deriving weights from the still-growing
+        # per-link stats on every capture could move them again and again —
+        # each move wipes the references and forces another recalibration,
+        # trapping the room in a reset loop. ``reset()`` clears the weights
+        # so they can be relearned from scratch.
+        if not self._link_weights and self._update_link_weights():
             # The buffered scores were computed under the previous link
             # weights, so they sit on a different scale than anything scored
             # from now on. Dropping them keeps the references honest; the
@@ -622,7 +630,9 @@ def capture_status(model_state: dict) -> dict:
     kind = model_state.get("capture_kind") or "empty"
     reason = str(model_state.get("last_reason") or "")
 
-    if "partial_coverage" in reason:
+    if "recalibrate" in reason:
+        last_result = "recalibration_required"
+    elif "partial_coverage" in reason:
         last_result = "capture_finished_partial_coverage"
     elif reason.endswith("capture_complete"):
         last_result = "capture_finished"
@@ -678,6 +688,14 @@ def capture_status(model_state: dict) -> dict:
                 "detail": ""}
 
     # learning / anything else
+    if "recalibrate" in reason:
+        return {**base, "status": "Recalibration needed",
+                "instruction": ("The score model was reset because its "
+                                "scale changed. Repeat “Capture empty "
+                                "baseline” with the room empty, then "
+                                "“Capture occupied baseline” with someone "
+                                "moving inside it — this happens only once."),
+                "detail": ""}
     if model_state.get("next_step") == "empty_capture_required":
         return {**base, "status": "Calibration incomplete",
                 "instruction": ("Press “Capture empty baseline” and keep the "

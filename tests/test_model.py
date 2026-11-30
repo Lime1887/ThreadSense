@@ -414,6 +414,48 @@ def test_capture_learns_per_link_weights_and_resets_scores():
     assert len(m._link_empty["a"]) == 60
 
 
+def test_link_weights_are_frozen_after_first_learning():
+    # Regression: weights were re-derived from the still-growing per-link
+    # stats on every capture completion. A material drift wiped the score
+    # references again, trapping the room in a recalibration loop.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.1, eligible=True,
+                 link_evidence=(("a", 0.05), ("b", 0.30)))
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.5, eligible=True,
+                 link_evidence=(("a", 0.60), ("b", 0.30)))
+    m.complete_capture()
+    # First weight learning resets the references exactly once.
+    assert m.state == "learning"
+    assert m.last_reason == "link_weights_updated_recalibrate"
+    weights = dict(m.link_weights)
+    assert weights
+
+    # The recalibration round must commit normally even though the per-link
+    # stats — and therefore a fresh weight estimate — would now differ.
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.1, eligible=True,
+                 link_evidence=(("a", 0.9), ("b", 0.3)))
+    m.complete_capture()
+    assert m.state == "ready"
+    assert m.last_reason == "empty_capture_complete"
+    assert m.link_weights == weights
+
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.5, eligible=True,
+                 link_evidence=(("a", 0.9), ("b", 0.3)))
+    m.complete_capture()
+    assert m.state == "ready"
+    assert m.last_reason == "occupied_capture_complete"
+    assert m.link_weights == weights
+
+
 def test_abort_capture_discards_link_evidence_buffer():
     m = RoomPresenceModel(room_id="r", min_baseline=5)
     m.request_capture("empty")
@@ -464,6 +506,12 @@ def test_capture_status_reports_instruction_and_progress():
     needs = capture_status({"state": "learning"})
     assert needs["status"] == "Needs calibration"
     assert "10 minutes" in needs["instruction"]
+
+    recal = capture_status({"state": "learning",
+                            "last_reason": "link_weights_updated_recalibrate"})
+    assert recal["status"] == "Recalibration needed"
+    assert recal["last_capture_result"] == "recalibration_required"
+    assert "repeat" in recal["instruction"].lower() or "Repeat" in recal["instruction"]
 
     stale = capture_status({"state": "stale"})
     assert stale["status"].startswith("Stale")
