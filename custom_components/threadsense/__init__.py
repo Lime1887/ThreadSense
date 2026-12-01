@@ -7,6 +7,7 @@ deferred into the setup functions.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .const import DOMAIN
@@ -18,11 +19,41 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = ["sensor", "binary_sensor", "button", "switch"]
+PANEL_URL_BASE = "/threadsense_static"
+PANEL_PATH = "threadsense"
 
 
 async def async_setup(hass: "HomeAssistant", config: dict) -> bool:
     hass.data.setdefault(DOMAIN, {})
+    await _async_register_panel(hass)
     return True
+
+
+async def _async_register_panel(hass: "HomeAssistant") -> None:
+    """Register the sidebar calibration panel; failure must not break setup."""
+    try:
+        www = Path(__file__).resolve().parent / "www"
+        panel_js = www / "panel.js"
+        if not panel_js.is_file():
+            return
+        from homeassistant.components import panel_custom
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(PANEL_URL_BASE, str(www), cache_headers=False)])
+        await panel_custom.async_register_panel(
+            hass=hass,
+            frontend_url_path=PANEL_PATH,
+            webcomponent_name="threadsense-panel",
+            module_url=f"{PANEL_URL_BASE}/panel.js",
+            sidebar_title="ThreadSense",
+            sidebar_icon="mdi:access-point-network",
+            embed_iframe=False,
+            require_admin=False,
+            config_panel_domain=DOMAIN)
+    except Exception:  # noqa: BLE001 - the panel is a convenience, not the product
+        _LOGGER.warning("ThreadSense sidebar panel registration failed",
+                        exc_info=True)
 
 
 async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool:

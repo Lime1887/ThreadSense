@@ -622,3 +622,34 @@ async def test_away_switch_reflects_and_drives_coordinator_mode(tmp_path):
     await switch.async_turn_off()
     assert coordinator.away_mode is False
     assert switch.is_on is False
+
+
+async def test_boundary_only_room_reports_low_confidence(tmp_path):
+    # A room whose links all cross boundaries (flur/badezimmer-style) gets
+    # a real score but only boundary evidence, so confidence drops to low.
+    from custom_components.threadsense.core.model import RoomPresenceModel
+
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(data={"room_areas": ["kitchen"]})
+    coordinator = _coordinator(hass, entry)
+
+    model = RoomPresenceModel("kitchen", min_baseline=4, baseline_window=8,
+                              hysteresis_polls=0)
+    model.request_capture("empty")
+    for _ in range(4):
+        model.update(0.1, eligible=True)
+    model.complete_capture()
+    coordinator.room_models["kitchen"] = model
+
+    coordinator._last_link_rooms = {"matter-1:a": "kitchen"}
+    coordinator._link_signals = {"matter-1:a": {"link_scope": "inter_room"}}
+    raw = RoomState("kitchen", 0.9, "occupied", "heuristic", 1, 0.9, None, ())
+
+    rooms = coordinator._apply_room_models({"kitchen": raw}, eligible=True)
+    assert rooms["kitchen"].probability is not None
+    assert rooms["kitchen"].confidence == "low"
+    assert "no_intra_room_links" in rooms["kitchen"].evidence
+
+    coordinator._link_signals["matter-1:a"]["link_scope"] = "intra_room"
+    rooms = coordinator._apply_room_models({"kitchen": raw}, eligible=True)
+    assert rooms["kitchen"].confidence == "model_v2_heuristic"

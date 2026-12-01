@@ -20,6 +20,15 @@ CHANGE_FEATURE_SCALE = 3.0
 DIVERGENCE_FEATURE_SCALE_DB = 10.0
 ROOM_TOP_LINKS = 5
 MAX_LINK_EVIDENCE = 128
+# A body perturbs several mesh links at once; a single noisy link must not
+# be able to dominate a room score just by ranking in the top-k. The top-k
+# mean is damped unless enough *weighted* link evidence corroborates it:
+# once CORROBORATION_FULL_FRACTION of the room's link weight shows elevated
+# raw evidence, the damp is fully released. BREADTH_DAMPING bounds how far
+# an uncorroborated spike can be scaled down (never amplified).
+CORROBORATION_FULL_FRACTION = 0.25
+BREADTH_DAMPING = 0.35
+ELEVATED_RAW = 0.3
 INVALID_FLAGS = frozenset({"stale", "malformed", "discontinuous", "missing", "duplicate_or_old"})
 
 
@@ -161,19 +170,23 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied
         old = newest.get(state.link_id)
         if old is None or old.updated_at is None or stamp > old.updated_at:
             newest[state.link_id] = state
-    usable: list[tuple[LinkState, float, float, float]] = []
+    usable: list[tuple[LinkState, float, float, float, float]] = []
     for state in newest.values():
         feature, quality = _finite(state.feature), _finite(state.quality)
         weight = _weight(weights.get(state.link_id, 1))
         if feature is None or quality is None or not 0 <= feature <= 1 or not 0 < quality <= 1 or weight == 0:
             continue
         raw = min(0.95, feature * quality)
-        usable.append((state, quality, raw, raw * weight))
+        usable.append((state, quality, raw, raw * weight, weight))
     if not usable:
         return RoomState(room_id, None, "unknown", "unavailable", 0, 0.0, None,
                          ("no_usable_signal_features",))
     ranked = sorted(usable, key=lambda x: (-x[3], x[0].link_id))[:ROOM_TOP_LINKS]
-    score = sum(x[3] for x in ranked) / len(ranked)
+    top_mean = sum(x[3] for x in ranked) / len(ranked)
+    total_weight = sum(x[4] for x in usable)
+    elevated_weight = sum(x[4] for x in usable if x[2] >= ELEVATED_RAW)
+    corroboration = min(1.0, elevated_weight / (CORROBORATION_FULL_FRACTION * total_weight))
+    score = top_mean * (1 - BREADTH_DAMPING + BREADTH_DAMPING * corroboration)
     quality = sum(x[1] for x in usable) / len(usable)
     threshold = _finite(occupied_threshold)
     threshold = max(0.05, min(0.95, threshold if threshold is not None else 0.55))
@@ -181,6 +194,9 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied
     top = tuple((x[0].link_id, round(x[3], 4)) for x in ranked if x[3] > 0)
     raw_evidence = tuple((x[0].link_id, round(x[2], 4))
                          for x in sorted(usable, key=lambda x: x[0].link_id)[:MAX_LINK_EVIDENCE])
+    evidence = ["shadow_occupancy_heuristic"]
+    if corroboration < 1.0:
+        evidence.append("weak_link_corroboration")
     return RoomState(room_id, round(score, 4), "occupied" if score >= threshold else "clear",
                      "low" if len(usable) < 2 or quality < 0.6 else "heuristic",
-                     len(usable), round(quality, 4), latest, ("shadow_occupancy_heuristic",), top, raw_evidence)
+                     len(usable), round(quality, 4), latest, tuple(evidence), top, raw_evidence)

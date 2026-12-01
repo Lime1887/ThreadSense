@@ -12,7 +12,7 @@ from math import exp, log
 from statistics import median
 from typing import Iterable
 
-MODEL_VERSION = "room-presence-v6"
+MODEL_VERSION = "room-presence-v7"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
@@ -20,6 +20,11 @@ DEFAULT_STALE_AFTER = 10
 DEFAULT_HYSTERESIS_POLLS = 3
 MAD_SCALE = 1.4826
 MIN_EFFECT = 0.02
+# Floor for the logit-scale denominator in _score. The room aggregate can be
+# extremely sticky (MAD ~0.005), which turned every modest margin into a
+# saturated 0/100 score; 0.08 keeps mid-range evidence graded instead of
+# binary while large deviations still saturate.
+MIN_SCORE_SCALE = 0.08
 EMPTY_MARGIN_SIGMAS = 1.5
 MIN_OCCUPIED_SEPARATION = 2.0
 MAX_LEARNED_LINKS = 128
@@ -349,7 +354,7 @@ class RoomPresenceModel:
 
     def _score(self, value: float) -> dict:
         center, mad = _stats(self._baseline)
-        scale = max(MIN_EFFECT, MAD_SCALE * mad)
+        scale = max(MIN_SCORE_SCALE, MAD_SCALE * mad)
         boundary = center + max(MIN_EFFECT, EMPTY_MARGIN_SIGMAS * MAD_SCALE * mad)
         occupied_center, separation, reference = self._reference()
         evidence = ["room_presence_model", MODEL_VERSION]

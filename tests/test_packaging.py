@@ -7,6 +7,7 @@ the component breaks the config flow with ``Invalid handler specified``.
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +42,16 @@ def test_component_never_imports_repository_root_packages():
             if bad:
                 offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno} imports {sorted(bad)}")
     assert not offenders, "component imports repo-root packages:\n" + "\n".join(offenders)
+
+
+def test_sidebar_panel_assets_exist_and_match_registration():
+    js = COMPONENT / "www" / "panel.js"
+    assert js.is_file(), "sidebar panel module missing"
+    source = js.read_text(encoding="utf-8")
+    assert 'customElements.define("threadsense-panel"' in source
+    manifest = json.loads((COMPONENT / "manifest.json").read_text(encoding="utf-8"))
+    assert "http" in manifest.get("dependencies", [])
+    assert "panel_custom" in manifest.get("after_dependencies", [])
 
 
 def test_core_modules_are_self_contained_and_parse():

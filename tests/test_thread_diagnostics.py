@@ -50,6 +50,26 @@ def test_parser_treats_out_of_range_values_as_missing_not_errors():
     assert samples[1].rssi_dbm == -60 and samples[1].lqi == 180
 
 
+def test_parser_treats_zero_rssi_as_missing_sentinel():
+    # 0.0 dBm is a firmware "no measurement" sentinel, not a real RSSI: it
+    # must fall back to AverageRssi instead of fabricating a saturated
+    # deviation, and a row carrying only the sentinel is dropped entirely.
+    rows = [
+        {"ExtAddress": "a", "LastRssi": 0, "AverageRssi": -55, "Age": 0},
+        {"ExtAddress": "b", "LastRssi": 0, "Age": 0},
+        {"ExtAddress": "c", "AverageRssi": 0, "LQI": 120, "Age": 0},
+    ]
+    samples = parse_neighbor_table("observer", rows,
+                                   timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc))
+    assert len(samples) == 2
+    assert samples[0].rssi_dbm == -55
+    assert samples[0].metadata["last_rssi_dbm"] is None
+    assert "rssi_sentinel_dropped" in samples[0].quality_flags
+    # AverageRssi 0.0 is dropped too; the row survives on its LQI value.
+    assert samples[1].rssi_dbm is None and samples[1].lqi == 120
+    assert "rssi_sentinel_dropped" in samples[1].quality_flags
+
+
 def test_coverage_summary_does_not_claim_sensing_readiness_from_counts():
     summary = diagnostic_capability_summary([
         {"NeighborTable": [{"ExtAddress": "a", "LastRssi": -60},

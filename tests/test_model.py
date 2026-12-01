@@ -629,3 +629,19 @@ def test_away_learning_survives_serialization_roundtrip():
     assert m2.baseline_ready
     assert m2.away_learning is False
     assert m2.learn_empty(0.2) is False
+
+
+def test_score_scale_floor_keeps_mid_margins_graded():
+    # A perfectly flat baseline (MAD 0) must not turn a modest margin into
+    # a saturated ~1.0 score; the scale floor keeps the logit graded.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
+                          hysteresis_polls=0)
+    m.request_capture("empty")
+    for _ in range(60):
+        m.update(0.2, eligible=True)
+    m.complete_capture()
+    out = m.update(0.3, eligible=True)
+    # boundary ~0.22, margin 0.08, scale floor 0.08 -> probability ~0.77,
+    # well below the old saturated ~0.98 but still clearly above threshold.
+    assert 0.6 < out["probability"] < 0.9
+    assert out["label"] == "occupied"

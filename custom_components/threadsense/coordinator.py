@@ -791,7 +791,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 room_id=room_id,
                 probability=out["probability"],
                 label=out["label"],
-                confidence=out["confidence"],
+                # A room whose links all cross room boundaries has no
+                # intra-room measurement at all; its score is boundary
+                # leakage, so a real score is reported with low confidence
+                # rather than the usual heuristic grade.
+                confidence=("low" if room_id in boundary_only
+                            and out["confidence"] == "model_v2_heuristic"
+                            else out["confidence"]),
                 link_count=raw.link_count if raw else 0,
                 data_quality=quality,
                 updated_at=raw.updated_at if raw else None,

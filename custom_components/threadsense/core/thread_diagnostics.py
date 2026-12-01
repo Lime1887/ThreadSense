@@ -60,6 +60,13 @@ def _neighbors(rows: Iterable[dict[str, Any]]) -> dict[str, tuple]:
         last = _bounded(row.get("LastRssi"), *_RSSI_RANGE)
         lqi = _bounded(row.get("LQI"), 0, 255)
         age = _bounded(row.get("Age"), 0, float("inf"))
+        # Exactly 0.0 dBm is a firmware sentinel for "no measurement", not a
+        # real RSSI: no Thread hop measures 0 dBm, and accepting it fabricates
+        # a saturated positive deviation against any realistic baseline.
+        if last == 0.0:
+            last = None
+        if avg == 0.0:
+            avg = None
         if last is None and avg is None and lqi is None:
             continue
         # Fresh rows precede unknown age and stale rows; RSSI breaks ties.
@@ -79,7 +86,11 @@ def parse_neighbor_table(observer_id: str, rows: Iterable[dict[str, Any]], *, ti
         raise ValueError("timestamp must be timezone-aware")
     result = []
     for token, (_, row, avg, last, lqi, age) in _neighbors(rows).items():
-        flags = ("thread_diagnostic", "stale") if age is not None and age > 120 else ("thread_diagnostic",)
+        flags = ["thread_diagnostic"]
+        if age is not None and age > 120:
+            flags.append("stale")
+        if _number(row.get("LastRssi")) == 0.0 or _number(row.get("AverageRssi")) == 0.0:
+            flags.append("rssi_sentinel_dropped")
         metadata = {"measurement": "neighbor_link_diagnostic", "average_rssi_dbm": avg,
                     "last_rssi_dbm": last, "age_seconds": age,
                     "rloc16": _bounded(row.get("Rloc16"), 0, 65535),
@@ -96,7 +107,7 @@ def parse_neighbor_table(observer_id: str, rows: Iterable[dict[str, Any]], *, ti
                     "is_child": _bool(row.get("IsChild"))}
         result.append(SignalSample(source_id=source_id, link_id=f"{observer_id}:{token}",
                                    timestamp=timestamp, rssi_dbm=last if last is not None else avg,
-                                   lqi=lqi, quality_flags=flags, metadata=metadata))
+                                   lqi=lqi, quality_flags=tuple(dict.fromkeys(flags)), metadata=metadata))
     return result
 
 

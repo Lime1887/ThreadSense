@@ -249,6 +249,32 @@ def test_error_rates_damp_link_quality_and_flag_degraded_links():
     assert odd.quality == pytest.approx(1.0)
 
 
+def test_uncorroborated_link_spike_is_damped():
+    # One noisy link in a large mesh must not be able to dominate the room
+    # score through the top-k mean alone; the corroboration damp scales the
+    # aggregate down until enough weighted links agree.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.0, now) for i in range(9)]
+    states.append(LinkState("l9", 8, -60, 1, -50, 3, 1.0, 0.9, now))
+    room = infer_shadow_occupancy("room", states)
+    # top-5 mean = (0.9 + 0 + 0 + 0 + 0) / 5 = 0.18
+    # elevated weight 1 of 10 -> corroboration 0.4 -> factor 0.65 + 0.35*0.4 = 0.79
+    assert room.probability == pytest.approx(0.1422, abs=1e-3)
+    assert "weak_link_corroboration" in room.evidence
+
+
+def test_corroborated_links_release_full_score():
+    # Once >=25% of the room's link weight shows elevated evidence, the
+    # damp is fully released and the top-k mean passes through unchanged.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.9 if i < 3 else 0.0, now)
+              for i in range(10)]
+    room = infer_shadow_occupancy("room", states)
+    # top-5 mean = (0.9 * 3 + 0 + 0) / 5 = 0.54, corroboration saturated
+    assert room.probability == pytest.approx(0.54)
+    assert "weak_link_corroboration" not in room.evidence
+
+
 def test_infer_shadow_occupancy_reports_top_contributing_links():
     # Traceability: the room state names the links that drove the score.
     states = [
