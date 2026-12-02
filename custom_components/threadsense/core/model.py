@@ -12,7 +12,7 @@ from math import exp, log
 from statistics import median
 from typing import Iterable
 
-MODEL_VERSION = "room-presence-v7"
+MODEL_VERSION = "room-presence-v8"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
@@ -36,6 +36,16 @@ LINK_WEIGHT_MIN = 0.2
 # drift instead of freezing between manual captures.
 AWAY_BAND_SIGMAS = 4.0
 AWAY_SHIFT_STREAK = 30
+# Continuous adaptation (``adaptive_baseline`` option) uses a tighter band
+# than declared-empty learning and never promotes sustained out-of-band runs:
+# without an explicit "home empty" declaration, only samples already inside
+# the robust band may be absorbed, so occupancy cannot silently shift the
+# reference the way AWAY_SHIFT_STREAK deliberately allows while away.
+ADAPT_BAND_SIGMAS = 2.0
+# Link-coverage drift: the room aggregate depends on which links are usable,
+# so a baseline learned on N links means little when 2N links report. The
+# ratio band below only flags the change in evidence; it never gates scoring.
+LINK_COVERAGE_RATIO = (0.5, 2.0)
 
 
 def _unit(value: object) -> float | None:
@@ -114,6 +124,7 @@ class RoomPresenceModel:
     _hysteresis_count: int = field(default=0, init=False)
     _away_learning: bool = field(default=False, init=False)
     _away_outlier_streak: int = field(default=0, init=False)
+    _baseline_links: int = field(default=0, init=False)
     last_eval: dict | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -150,6 +161,7 @@ class RoomPresenceModel:
         links = self._capture_links.copy()
         if kind == "empty":
             self._baseline, self._link_empty = reference, links
+            self._baseline_links = len(links)
         else:
             self._occupied, self._link_occupied = reference, links
         self._clear_session()
@@ -184,6 +196,7 @@ class RoomPresenceModel:
         self._link_weights.clear()
         self._link_empty.clear()
         self._link_occupied.clear()
+        self._baseline_links = 0
         self._clear_session()
         self._reset_label()
         self._ineligible_streak = 0
@@ -278,6 +291,33 @@ class RoomPresenceModel:
                 self._away_outlier_streak = 0
         self._baseline.append(sample)
         self._link_samples_into(self._link_empty, link_evidence)
+        self._baseline_links = len(self._link_empty)
+        return True
+
+    def adapt(self, value: float | None, *,
+              link_evidence: Iterable[tuple[str, float]] | None = None) -> bool:
+        """Fold one in-band sample into the empty baseline while calibrated.
+
+        Label-free continuous adaptation behind the ``adaptive_baseline``
+        option: only samples within ``ADAPT_BAND_SIGMAS`` robust units of the
+        baseline median are absorbed; out-of-band samples are skipped without
+        streak promotion, so sustained occupancy cannot silently re-center
+        the reference the way ``AWAY_SHIFT_STREAK`` deliberately allows
+        during a declared-away window. Never trains from own predictions —
+        the caller supplies fresh measured aggregates only.
+        """
+        if self.state == "capturing" or not self.baseline_ready:
+            return False
+        sample = _unit(value)
+        if sample is None:
+            return False
+        center, mad = _stats(self._baseline)
+        band = max(MIN_EFFECT, ADAPT_BAND_SIGMAS * MAD_SCALE * mad)
+        if abs(sample - center) > band:
+            return False
+        self._baseline.append(sample)
+        self._link_samples_into(self._link_empty, link_evidence)
+        self._baseline_links = len(self._link_empty)
         return True
 
     def _link_samples_into(self, store: dict[str, deque[float]],
@@ -337,7 +377,13 @@ class RoomPresenceModel:
         if self.state == "stale":
             self.last_reason = "recovered_eligible_samples"
         self.state = "ready"
-        return self._score(sample)
+        link_count = None
+        if link_evidence is not None:
+            try:
+                link_count = len(link_evidence)
+            except TypeError:
+                link_count = sum(1 for _ in link_evidence)
+        return self._score(sample, link_count=link_count)
 
     def _capture_link_sample(self, pairs: Iterable[tuple[str, float]] | None) -> None:
         self._link_samples_into(self._capture_links, pairs)
@@ -352,12 +398,16 @@ class RoomPresenceModel:
             return med_o, separation, "inverted"
         return med_o, separation, "usable" if separation >= MIN_OCCUPIED_SEPARATION else "weak"
 
-    def _score(self, value: float) -> dict:
+    def _score(self, value: float, *, link_count: int | None = None) -> dict:
         center, mad = _stats(self._baseline)
         scale = max(MIN_SCORE_SCALE, MAD_SCALE * mad)
         boundary = center + max(MIN_EFFECT, EMPTY_MARGIN_SIGMAS * MAD_SCALE * mad)
         occupied_center, separation, reference = self._reference()
         evidence = ["room_presence_model", MODEL_VERSION]
+        if (self._baseline_links and link_count
+                and not LINK_COVERAGE_RATIO[0] <= link_count / self._baseline_links
+                <= LINK_COVERAGE_RATIO[1]):
+            evidence.append("link_coverage_changed")
         if reference == "usable" and occupied_center is not None:
             boundary = max(boundary, (center + occupied_center) / 2)
             evidence.append("occupied_reference")
@@ -388,6 +438,7 @@ class RoomPresenceModel:
             "reference_separation": round(separation, 3) if separation is not None else None,
             "occupied_reference_status": reference, "decision_boundary": round(boundary, 4),
             "score_logit": round(z, 3), "candidate_label": candidate if boundary <= 1 else "unknown",
+            "baseline_links": self._baseline_links or None, "evidence_links": link_count,
         }
         return self._result(round(score, 4) if label != "unknown" else None, label, tuple(evidence))
 
@@ -416,6 +467,7 @@ class RoomPresenceModel:
                 "quality_gate": self.quality_gate, "threshold": self.threshold,
                 "stale_after": self.stale_after, "hysteresis_polls": self.hysteresis_polls,
                 "last_reason": self.last_reason if self.state not in ("capturing", "stale") else "restored",
+                "baseline_links": self._baseline_links,
                 "link_weights": dict(self._link_weights),
                 "link_empty": {k: list(v) for k, v in self._link_empty.items()},
                 "link_occupied": {k: list(v) for k, v in self._link_occupied.items()}}
@@ -476,6 +528,11 @@ class RoomPresenceModel:
                 value = _unit(raw)
                 if isinstance(key, str) and 1 <= len(key) <= 256 and value is not None and LINK_WEIGHT_MIN <= value < 1:
                     model._link_weights[key] = value
+        try:
+            model._baseline_links = max(0, _integer(data.get("baseline_links", 0),
+                                                    "baseline_links", 0))
+        except ValueError:
+            model._baseline_links = 0
         model.state = "ready" if model.baseline_ready else "learning"
         model.last_reason = str(data.get("last_reason") or "restored")[:200]
         return model

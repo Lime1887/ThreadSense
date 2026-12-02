@@ -12,7 +12,8 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .areas import matter_device_area_ids
-from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS,
+from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
+                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS,
                     CONF_OCCUPIED_THRESHOLD, CONF_ROOM_AREAS, CONF_SCAN_INTERVAL,
                     CONF_SOURCE, DEFAULT_SCAN_INTERVAL, DOMAIN,
                     MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
@@ -147,6 +148,30 @@ _AUTO_BASELINE_HINT = (
     "Capture buttons. Only enable while the rooms are actually empty — the "
     "baseline is learned from whatever is measured during the window."
 )
+
+_ADAPTIVE_BASELINE_HINT = (
+    "Continuous adaptation: while calibrated, in-band samples keep refining "
+    "each room's empty baseline so slow environmental drift does not "
+    "accumulate. Only samples already close to the baseline are absorbed — "
+    "sustained out-of-band signals (likely occupancy) never shift it. This "
+    "is label-free drift tracking, not self-training on predictions."
+)
+
+_AWAY_ENTITY_HINT = (
+    "Optional entity that declares 'home empty' for away mode — e.g. a "
+    "person entity reporting not_home, a motion/occupancy binary_sensor "
+    "that is off, or a device_tracker away from home. While it reports an "
+    "absence state (off / not_home / away), away mode switches on "
+    "automatically and every room keeps learning its empty baseline. It "
+    "only adds the declaration; it never turns away mode off by itself "
+    "while the manual switch is on. Unknown or unavailable states change "
+    "nothing. Leave empty to control away mode only via the switch."
+)
+
+# Domains whose 'off'/'not_home'/'away' states the coordinator treats as an
+# absence declaration for the away entity option.
+_AWAY_ENTITY_DOMAINS = ["person", "device_tracker", "binary_sensor",
+                        "switch", "input_boolean"]
 
 
 def _opt(key, default):
@@ -293,6 +318,12 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                     errors["base"] = "invalid_feed_url"
                 else:
                     user_input = {**user_input, CONF_DIAGNOSTICS_URL: url}
+            # A cleared entity picker submits an empty value; store nothing
+            # rather than a blank string so the option reads as unset.
+            away = user_input.get(CONF_AWAY_ENTITY)
+            if not isinstance(away, str) or not away.strip():
+                user_input = {k: v for k, v in user_input.items()
+                              if k != CONF_AWAY_ENTITY}
             if not errors:
                 return self.async_create_entry(title="", data=user_input)
         source = self._value(CONF_SOURCE, MATTER_SOURCE)
@@ -307,6 +338,12 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
             _scan_interval_key(self._value(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)): _SCAN_INTERVAL_VALUE,
             _opt(CONF_OCCUPIED_THRESHOLD, default=self._value(CONF_OCCUPIED_THRESHOLD, 0.55)): _OCCUPIED_THRESHOLD_VALUE,
             _opt(CONF_AUTO_BASELINE, default=bool(self._value(CONF_AUTO_BASELINE, False))): bool,
+            _opt(CONF_ADAPTIVE_BASELINE,
+                 default=bool(self._value(CONF_ADAPTIVE_BASELINE, False))): bool,
+            _opt(CONF_AWAY_ENTITY,
+                 default=self._value(CONF_AWAY_ENTITY) or None):
+                selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain=_AWAY_ENTITY_DOMAINS)),
         }
         if is_feed:
             schema_dict[vol.Required(CONF_DIAGNOSTICS_URL,
@@ -319,4 +356,6 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                                         "feed_url_hint": _FEED_URL_HINT,
                                         "scan_interval_hint": _SCAN_INTERVAL_HINT,
                                         "occupied_threshold_hint": _OCCUPIED_THRESHOLD_HINT,
-                                        "auto_baseline_hint": _AUTO_BASELINE_HINT})
+                                        "auto_baseline_hint": _AUTO_BASELINE_HINT,
+                                        "adaptive_baseline_hint": _ADAPTIVE_BASELINE_HINT,
+                                        "away_entity_hint": _AWAY_ENTITY_HINT})

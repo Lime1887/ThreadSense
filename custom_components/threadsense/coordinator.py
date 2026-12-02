@@ -10,6 +10,7 @@ import time
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -29,9 +30,9 @@ from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
                                 _ext_key, cluster_attribute_path, observer_id)
 from .collectors.neighbors import parse_feed_payload
 from .config_flow import valid_feed_url
-from .const import (CONF_AUTO_BASELINE, CONF_DIAGNOSTICS_URL,
-                    CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL,
-                    CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
+from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
+                    CONF_DIAGNOSTICS_URL, CONF_OCCUPIED_THRESHOLD,
+                    CONF_SCAN_INTERVAL, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
 from .core.model import MODEL_VERSION, RoomPresenceModel, capture_status
@@ -189,7 +190,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # User-declared "home empty" window (away-mode switch): while on,
         # every room keeps folding fresh eligible samples into its empty
         # baseline instead of only scoring against the frozen reference.
+        # Two independent declaration sources are OR-ed: the manual switch
+        # (_away_manual) and the optional away entity (_away_entity, e.g. a
+        # person/binary_sensor that reports "nobody home"). The entity can
+        # only add the declaration, never revoke a manual one.
         self._away_mode = False
+        self._away_manual = False
+        self._away_entity = False
+        self._away_entity_id = ""
+        # Last reported label per room, for transition logging.
+        self._last_room_labels: dict[str, str] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -239,6 +249,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _auto_baseline(self) -> bool:
         return bool(entry_value(self.entry, CONF_AUTO_BASELINE, False))
+
+    def _adaptive_baseline(self) -> bool:
+        return bool(entry_value(self.entry, CONF_ADAPTIVE_BASELINE, False))
 
     def _configured_room_ids(self) -> list[str]:
         return configured_room_ids(self.entry)
@@ -388,24 +401,68 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         continuation, not replacement. The ``unassigned`` bucket is skipped
         for the same reason it never auto-captures.
         """
-        if self._away_mode:
+        if self._away_manual:
             return
-        self._away_mode = True
-        for model in self.room_models.values():
-            model.begin_away_learning()
-        self._models_dirty = True
-        self._schedule_model_save()
-        _LOGGER.info("away mode enabled: %d room models learning empty baselines",
-                     len(self.room_models))
+        self._away_manual = True
+        self._apply_away_mode()
 
     def stop_away_mode(self) -> None:
-        if not self._away_mode:
+        if not self._away_manual:
             return
-        self._away_mode = False
+        self._away_manual = False
+        self._apply_away_mode()
+
+    def _apply_away_mode(self) -> None:
+        """Recompute the effective away flag from its two declaration sources."""
+        active = self._away_manual or self._away_entity
+        if active == self._away_mode:
+            return
+        self._away_mode = active
         for model in self.room_models.values():
-            model.end_away_learning()
+            if active:
+                model.begin_away_learning()
+            else:
+                model.end_away_learning()
         self._models_dirty = True
         self._schedule_model_save()
+        _LOGGER.info("away mode %s (manual=%s entity=%s%s): %d room models",
+                     "enabled" if active else "disabled",
+                     self._away_manual, self._away_entity, self._away_entity_id,
+                     len(self.room_models))
+
+    # Entity states that count as an absence declaration for the optional
+    # away entity: person/device_tracker "not_home"/"away", binary_sensor
+    # and switch "off". Unknown/unavailable deliberately do not qualify —
+    # a missing state is not evidence of an empty home.
+    _AWAY_ENTITY_STATES = frozenset({"off", "not_home", "away"})
+
+    def _sync_away_entity(self) -> None:
+        """Drive the entity half of away mode from the configured option.
+
+        Runs once per poll before room models are updated. The entity is an
+        OR-ed declaration source next to the manual switch: it can switch
+        away mode on but never revoke a manual 'on'. Changing the option
+        clears the entity flag so a stale entity cannot keep the mode alive.
+        """
+        entity_id = str(entry_value(self.entry, CONF_AWAY_ENTITY, "") or "").strip()
+        if entity_id != self._away_entity_id:
+            self._away_entity_id = entity_id
+            if self._away_entity:
+                self._away_entity = False
+                _LOGGER.info("away entity option changed to %r; entity flag cleared",
+                             entity_id or "<unset>")
+                self._apply_away_mode()
+        if not entity_id:
+            return
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return
+        away = state.state.strip().lower() in self._AWAY_ENTITY_STATES
+        if away != self._away_entity:
+            self._away_entity = away
+            _LOGGER.info("away entity %s reports %r -> entity away flag %s",
+                         entity_id, state.state, away)
+            self._apply_away_mode()
 
     def request_baseline_capture(self, room_id: str, kind: str = "empty") -> None:
         """User-declared calibration window for one room (button action).
@@ -722,6 +779,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _notify_capture(self, room_id: str, outcome: str, detail: str) -> None:
         """Surface capture-session outcomes as a persistent notification."""
+        _LOGGER.info("capture %s for room %s: %s", outcome, room_id, detail)
         try:
             from homeassistant.components import persistent_notification
             label = room_label(self.hass, room_id) if room_id != UNASSIGNED_ROOM else room_id
@@ -777,6 +835,21 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                         model.learn_empty(
                             value,
                             link_evidence=(raw.link_evidence if raw else None))
+                elif (self._adaptive_baseline() and room_id != UNASSIGNED_ROOM
+                        and sample_eligible):
+                    # Continuous, label-free baseline adaptation: only
+                    # in-band samples are absorbed (never while the declared
+                    # away window already learns, to avoid double-counting).
+                    model.adapt(
+                        value,
+                        link_evidence=(raw.link_evidence if raw else None))
+                previous_label = self._last_room_labels.get(room_id)
+                if previous_label is not None and previous_label != out["label"]:
+                    _LOGGER.info(
+                        "room %s label %s -> %s (score=%s model_state=%s)",
+                        room_id, previous_label, out["label"],
+                        out["probability"], out["model_state"])
+                self._last_room_labels[room_id] = out["label"]
                 if model.state == "capturing":
                     self._maybe_complete_capture(room_id, model)
             except Exception:  # noqa: BLE001 - one bad room must not sink the poll
@@ -1003,8 +1076,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     async def _async_update_data_inner(self):
         poll_started = time.monotonic()
         await self._ensure_models_loaded()
-        # Options may change the room mapping or feed URL; re-read each cycle.
+        # Options may change the room mapping, feed URL or away entity;
+        # re-read each cycle.
         self.link_rooms = self._configured_link_rooms()
+        self._sync_away_entity()
         source = entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE)
         if source == FEED_SOURCE:
             data = await self._update_feed()
@@ -1692,6 +1767,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # user-visible occupancy state.
             "room_states": self._room_states_summary(data),
             "feed_configured": bool(self._diagnostics_url()),
+            # Effective option values per poll, so a diagnostics export can
+            # be tied back to the exact configuration that produced it.
+            "options": {
+                "occupied_threshold": self._occupied_threshold(),
+                "scan_interval": self._scan_interval(self.entry),
+                "auto_baseline": self._auto_baseline(),
+                "adaptive_baseline": self._adaptive_baseline(),
+                "away_entity": entry_value(self.entry, CONF_AWAY_ENTITY, "") or "",
+                "away_mode": {"manual": self._away_manual,
+                              "entity": self._away_entity,
+                              "effective": self._away_mode},
+            },
             "room_models": self.room_model_states(),
             # Plain-language calibration view: status, instruction and last
             # session outcome per room, ready to render on a dashboard card.

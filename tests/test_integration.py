@@ -624,6 +624,99 @@ async def test_away_switch_reflects_and_drives_coordinator_mode(tmp_path):
     assert switch.is_on is False
 
 
+async def test_away_entity_option_drives_away_mode(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "person.max"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("person.max", "home")
+
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+    # Absence state switches the entity half on.
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+    assert coordinator._away_entity is True
+
+    # Back home clears only the entity half.
+    hass.states.async_set("person.max", "home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    assert coordinator._away_entity is False
+
+    # A manual declaration survives the entity reporting home: the entity
+    # can add the declaration but never revoke a manual 'on'.
+    coordinator.start_away_mode()
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+    hass.states.async_set("person.max", "home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+    coordinator.stop_away_mode()
+    assert coordinator.away_mode is False
+
+    # Unknown/unavailable states never change the flag.
+    hass.states.async_set("person.max", "unavailable")
+    coordinator._sync_away_entity()
+    assert coordinator._away_entity is False
+    assert coordinator.away_mode is False
+
+
+async def test_away_entity_option_change_clears_stale_flag(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "person.max"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+    # Clearing the option must not leave the entity flag holding the mode on.
+    entry.options = {}
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+
+async def test_adaptive_baseline_option_extends_baseline_in_band(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"adaptive_baseline": True})
+    coordinator = _coordinator(hass, entry)
+    model = coordinator._model_for("kitchen")
+    model.request_capture("empty")
+    for _ in range(model.min_baseline):
+        model.update(0.1, eligible=True)
+    model.complete_capture()
+    baseline_size = len(model._baseline)
+
+    in_band = RoomState("kitchen", 0.105, "clear", "heuristic", 3, 0.9, None, ())
+    for _ in range(10):
+        coordinator._apply_room_models({"kitchen": in_band}, eligible=True)
+    assert len(model._baseline) == baseline_size + 10
+
+    # Occupied-scale samples are never absorbed into the empty baseline.
+    high = RoomState("kitchen", 0.9, "occupied", "heuristic", 3, 0.9, None, ())
+    for _ in range(10):
+        coordinator._apply_room_models({"kitchen": high}, eligible=True)
+    assert len(model._baseline) == baseline_size + 10
+
+
+async def test_adaptive_baseline_off_by_default(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry())
+    model = coordinator._model_for("kitchen")
+    model.request_capture("empty")
+    for _ in range(model.min_baseline):
+        model.update(0.1, eligible=True)
+    model.complete_capture()
+    baseline_size = len(model._baseline)
+
+    raw = RoomState("kitchen", 0.105, "clear", "heuristic", 3, 0.9, None, ())
+    for _ in range(10):
+        coordinator._apply_room_models({"kitchen": raw}, eligible=True)
+    assert len(model._baseline) == baseline_size
+
+
 async def test_boundary_only_room_reports_low_confidence(tmp_path):
     # A room whose links all cross boundaries (flur/badezimmer-style) gets
     # a real score but only boundary evidence, so confidence drops to low.

@@ -322,12 +322,63 @@ function awayCard(hass, away) {
   </section>`;
 }
 
+function settingsCard(quality, draft, status, saving) {
+  const attrs = quality?.attributes || {};
+  const val = (key, fallback = "") =>
+    (draft[key] !== undefined ? draft[key] : (attrs[key] ?? fallback));
+  const threshold = val("occupied_threshold", "0.55");
+  const interval = val("scan_interval", "5");
+  const autoBaseline = Boolean(val("auto_baseline", false));
+  const adaptiveBaseline = Boolean(val("adaptive_baseline", false));
+  const awayEntity = val("away_entity", "");
+  const feedUrl = val("diagnostics_url", "");
+  const linkRooms = val("link_rooms", "");
+  const isFeed = attrs.source === "thread_neighbor_feed";
+  const areas = Array.isArray(attrs.room_areas) ? attrs.room_areas : [];
+  const areasText = areas.length ? areas.join(", ") : "–";
+  const statusHtml = status && (Date.now() - status.ts < 60000)
+    ? `<p class="${status.ok ? "guide" : "warn-text"}">${esc(status.text)}</p>` : "";
+  return `<section class="card" id="ts-settings">
+    <h2>Einstellungen</h2>
+    ${quality ? "" : '<p class="meta">Optionen können gerade nicht gelesen werden — evtl. lädt die Integration neu.</p>'}
+    <p class="guide">Speichern schreibt die Optionen in den Konfigurationseintrag; die Integration wird danach neu geladen — Entitäten sind kurz nicht verfügbar. Die Raumauswahl bleibt in den HA-Integrationsoptionen.</p>
+    <div class="fields">
+      <label class="field"><span>Belegungs-Schwelle (0,3–0,9)</span>
+        <input type="number" min="0.3" max="0.9" step="0.05" inputmode="decimal"
+          data-setting="occupied_threshold" value="${esc(threshold)}"></label>
+      <label class="field"><span>Abfrageintervall (Sekunden, 2–3600)</span>
+        <input type="number" min="2" max="3600" step="1" inputmode="numeric"
+          data-setting="scan_interval" value="${esc(interval)}"></label>
+      <label class="field check"><input type="checkbox" data-setting="auto_baseline" ${autoBaseline ? "checked" : ""}>
+        <span>Auto-Baseline: Leer kalibrieren, wenn learning</span></label>
+      <label class="field check"><input type="checkbox" data-setting="adaptive_baseline" ${adaptiveBaseline ? "checked" : ""}>
+        <span>Adaptive Baseline: Leer-Referenz driftet langsam mit (nur In-Band-Samples)</span></label>
+      <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder binary_sensor.y)</span></span>
+        <input type="text" data-setting="away_entity" value="${esc(awayEntity)}"
+          placeholder="person.max"></label>
+      ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
+        <input type="text" data-setting="diagnostics_url" value="${esc(feedUrl)}"
+          placeholder="http://…/feed.json"></label>` : ""}
+      <label class="field"><span>Link→Raum-Zuordnung <span class="meta-inline">(eine Zeile: <span class="mono">link_id = raum</span>)</span></span>
+        <textarea rows="4" data-setting="link_rooms">${esc(linkRooms)}</textarea></label>
+      <div class="field"><span>Räume (schreibgeschützt)</span>
+        <p class="meta mono">${esc(areasText)}</p>
+        <p class="meta">Die Auswahl der überwachten Bereiche bleibt in den HA-Integrationsoptionen.</p></div>
+    </div>
+    <div class="actions"><button class="action" data-action="save-settings" ${saving ? "disabled" : ""}>${saving ? "Speichern …" : "Speichern"}</button></div>
+    ${statusHtml}
+  </section>`;
+}
+
 class ThreadsensePanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._timer = null;
+    this._settingsDraft = {};
+    this._settingsStatus = null;
+    this._savingSettings = false;
   }
 
   set hass(hass) {
@@ -337,8 +388,13 @@ class ThreadsensePanel extends HTMLElement {
 
   connectedCallback() {
     // Progress timers and score changes need periodic refresh even when the
-    // frontend does not reassign `hass`.
+    // frontend does not reassign `hass`. Input values live in _settingsDraft
+    // so the 5 s re-render does not wipe what the user is typing.
     this._timer = setInterval(() => this._render(), 5000);
+    if (this._listenersAttached) return;
+    this._listenersAttached = true;
+    this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
+    this.shadowRoot.addEventListener("input", (ev) => this._onInput(ev));
   }
 
   disconnectedCallback() {
@@ -362,6 +418,87 @@ class ThreadsensePanel extends HTMLElement {
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: away switch failed", entityId, err);
+    }
+  }
+
+  _setSettingsStatus(ok, text) {
+    this._settingsStatus = { ok, text, ts: Date.now() };
+  }
+
+  _onInput(ev) {
+    const el = ev.target.closest("[data-setting]");
+    if (!el) return;
+    this._settingsDraft[el.dataset.setting] =
+      el.type === "checkbox" ? el.checked : el.value;
+    this._settingsStatus = null;
+  }
+
+  _onClick(ev) {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn) return;
+    const { away } = entitiesByRoom(this._hass);
+    if (btn.dataset.action === "press") {
+      const entityId = btn.dataset.entity;
+      if (entityId?.includes("reset") || btn.classList.contains("reset")) {
+        if (!window.confirm("Modell wirklich zurücksetzen? Alle Kalibrierungen des Raums gehen verloren.")) return;
+      }
+      this._press(entityId);
+    } else if (btn.dataset.action === "away" && away) {
+      this._toggleAway(away.entity_id, away.state !== "on");
+    } else if (btn.dataset.action === "save-settings") {
+      this._saveSettings();
+    }
+  }
+
+  _settingValue(key, fallback = "") {
+    const el = this.shadowRoot.querySelector(`[data-setting="${key}"]`);
+    if (!el) return this._settingsDraft[key] ?? fallback;
+    return el.type === "checkbox" ? el.checked : el.value;
+  }
+
+  async _saveSettings() {
+    if (this._savingSettings || !this._hass) return;
+    const threshold = Number(this._settingValue("occupied_threshold"));
+    const interval = Number(this._settingValue("scan_interval"));
+    if (!Number.isFinite(threshold) || threshold < 0.3 || threshold > 0.9) {
+      this._setSettingsStatus(false, "Ungültige Belegungs-Schwelle — bitte einen Wert zwischen 0,3 und 0,9 eingeben.");
+      this._render();
+      return;
+    }
+    if (!Number.isInteger(interval) || interval < 2 || interval > 3600) {
+      this._setSettingsStatus(false, "Ungültiges Abfrageintervall — bitte eine ganze Zahl zwischen 2 und 3600 eingeben.");
+      this._render();
+      return;
+    }
+    const { quality } = entitiesByRoom(this._hass);
+    const isFeed = quality?.attributes?.source === "thread_neighbor_feed";
+    const payload = {
+      occupied_threshold: threshold,
+      scan_interval: interval,
+      auto_baseline: Boolean(this._settingValue("auto_baseline", false)),
+      adaptive_baseline: Boolean(this._settingValue("adaptive_baseline", false)),
+      away_entity: String(this._settingValue("away_entity", "")).trim(),
+      link_rooms: String(this._settingValue("link_rooms", "")),
+    };
+    // Only meaningful for the feed source; writing "" would shadow a stored
+    // value for feed users whose sensor attributes are briefly unavailable.
+    if (isFeed || this._settingsDraft.diagnostics_url !== undefined) {
+      payload.diagnostics_url = String(this._settingValue("diagnostics_url", "")).trim();
+    }
+    this._savingSettings = true;
+    this._render();
+    try {
+      await this._hass.callService("threadsense", "set_options", payload);
+      this._settingsDraft = {};
+      this._setSettingsStatus(true,
+        "Gespeichert. Die Integration wird neu geladen — Entitäten sind kurz nicht verfügbar.");
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn("ThreadSense panel: set_options failed", err);
+      this._setSettingsStatus(false, "Speichern fehlgeschlagen — Details in der Browser-Konsole.");
+    } finally {
+      this._savingSettings = false;
+      this._render();
     }
   }
 
@@ -416,28 +553,26 @@ class ThreadsensePanel extends HTMLElement {
         details.tech { margin-top: 8px; font-size: 0.85rem; }
         .warn-text { color: var(--warning-color, #ef6c00); }
         .empty { color: var(--secondary-text-color, #999); padding: 24px; text-align: center; }
+        .fields { display: grid; gap: 12px; margin: 10px 0; }
+        .field > span { display: block; font-size: 0.85rem; color: var(--secondary-text-color, #bbb); margin-bottom: 4px; }
+        .field input[type="number"], .field input[type="text"], .field textarea {
+          width: 100%; box-sizing: border-box; padding: 8px; border-radius: 8px;
+          border: 1px solid var(--divider-color, #444);
+          background: var(--card-background-color, #111); color: inherit; font: inherit;
+        }
+        .field.check { display: flex; align-items: center; gap: 8px; }
+        .field.check > span { margin: 0; }
+        .meta-inline { font-size: 0.8rem; color: var(--secondary-text-color, #999); }
       </style>
       <h1>ThreadSense</h1>
       <p class="sub">Kalibrierung und Status der bereichsbezogenen Belegungs-Erkennung.</p>
       <div class="grid">
         ${infoCard()}
         ${awayCard(this._hass, away)}
+        ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings)}
         ${qualityCard(quality)}
         ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
       </div>`;
-
-    this.shadowRoot.addEventListener("click", (ev) => {
-      const btn = ev.target.closest("button[data-action]");
-      if (!btn) return;
-      if (btn.dataset.action === "press") {
-        if (btn.dataset.entity?.includes("reset") || btn.classList.contains("reset")) {
-          if (!window.confirm("Modell wirklich zurücksetzen? Alle Kalibrierungen des Raums gehen verloren.")) return;
-        }
-        this._press(btn.dataset.entity);
-      } else if (btn.dataset.action === "away" && away) {
-        this._toggleAway(away.entity_id, away.state !== "on");
-      }
-    });
   }
 }
 

@@ -10,7 +10,9 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN
+from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
+                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS, CONF_OCCUPIED_THRESHOLD,
+                    CONF_SCAN_INTERVAL, DOMAIN)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -26,7 +28,69 @@ PANEL_PATH = "threadsense"
 async def async_setup(hass: "HomeAssistant", config: dict) -> bool:
     hass.data.setdefault(DOMAIN, {})
     await _async_register_panel(hass)
+    _async_register_services(hass)
     return True
+
+
+def _async_register_services(hass: "HomeAssistant") -> None:
+    """Register ``threadsense.set_options`` for the sidebar settings card."""
+    try:
+        import voluptuous as vol
+
+        schema = vol.Schema({
+            vol.Optional(CONF_OCCUPIED_THRESHOLD): vol.All(
+                vol.Coerce(float), vol.Range(min=0.3, max=0.9)),
+            vol.Optional(CONF_SCAN_INTERVAL): vol.All(
+                vol.Coerce(int), vol.Range(min=2, max=3600)),
+            vol.Optional(CONF_AUTO_BASELINE): bool,
+            vol.Optional(CONF_ADAPTIVE_BASELINE): bool,
+            vol.Optional(CONF_AWAY_ENTITY): vol.All(str, vol.Length(max=255)),
+            vol.Optional(CONF_DIAGNOSTICS_URL): vol.All(str, vol.Length(max=2048)),
+            vol.Optional(CONF_LINK_ROOMS): vol.All(str, vol.Length(max=8000)),
+        })
+        hass.services.async_register(DOMAIN, "set_options", _async_set_options,
+                                     schema=schema)
+    except Exception:  # noqa: BLE001 - settings stay editable via options flow
+        _LOGGER.warning("ThreadSense set_options service registration failed",
+                        exc_info=True)
+
+
+async def _async_set_options(hass: "HomeAssistant", call) -> None:
+    """Merge the given option keys into every loaded entry's options.
+
+    ``async_update_entry`` fires the update listener, which reloads the
+    entry; the new coordinator then reads the values via ``entry_value``
+    (options take precedence over setup data). ``room_areas``, ``source``
+    and ``data`` are deliberately not touched.
+    """
+    from homeassistant.exceptions import ServiceValidationError
+
+    updates = {key: value for key, value in call.data.items() if value is not None}
+    if not updates:
+        return
+    url = updates.get(CONF_DIAGNOSTICS_URL)
+    if isinstance(url, str):
+        url = url.strip()
+        if url:
+            from .config_flow import valid_feed_url
+
+            if not valid_feed_url(url):
+                raise ServiceValidationError(
+                    "diagnostics_url is not a valid http(s) feed URL")
+        updates[CONF_DIAGNOSTICS_URL] = url
+    entries = hass.config_entries.async_entries(DOMAIN)
+    if not entries:
+        return
+    for entry in entries:
+        try:
+            await hass.config_entries.async_update_entry(
+                entry, options={**entry.options, **updates})
+        except Exception:  # noqa: BLE001 - one entry must not block others
+            _LOGGER.warning("ThreadSense set_options failed for entry %s",
+                            entry.entry_id, exc_info=True)
+    # Keys only: values like the feed URL stay out of the log.
+    _LOGGER.info("ThreadSense options updated for %d entries: %s",
+                 len(entries), sorted(updates))
 
 
 async def _async_register_panel(hass: "HomeAssistant") -> None:

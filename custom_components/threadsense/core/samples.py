@@ -80,7 +80,8 @@ class RoomState:
     # Strongest contributing links as (link_id, weight) pairs, so a score
     # can be traced back to concrete observer->neighbor measurements.
     top_links: tuple = ()
-    # Per-link raw evidence (feature * quality, before room/link weights) as
-    # (link_id, value) pairs. Captures use it to learn which links actually
-    # discriminate empty from occupied; it is bounded and link ids stay opaque.
+    # Per-link raw evidence (feature * quality, after common-mode rejection
+    # when applied, before room/link weights) as (link_id, value) pairs.
+    # Captures use it to learn which links actually discriminate empty from
+    # occupied; it is bounded and link ids stay opaque.
     link_evidence: tuple = ()

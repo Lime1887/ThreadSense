@@ -631,6 +631,69 @@ def test_away_learning_survives_serialization_roundtrip():
     assert m2.learn_empty(0.2) is False
 
 
+def test_adapt_absorbs_only_in_band_samples_while_ready():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    # Without a baseline there is nothing to adapt into.
+    assert m.adapt(0.1) is False
+
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    before = len(m._baseline)
+
+    # Small in-band drift is absorbed; occupancy-scale jumps never are —
+    # and without a declared away window there is no streak promotion.
+    assert m.adapt(0.41) is True
+    for _ in range(60):
+        assert m.adapt(0.9) is False
+    assert len(m._baseline) == before + 1
+
+    # An explicit capture suspends adaptation entirely.
+    m.request_capture("occupied")
+    assert m.adapt(0.41) is False
+    m.abort_capture()
+
+
+def test_adapt_accumulates_link_evidence_and_baseline_links():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.request_capture("empty")
+    for _ in range(3):
+        m.update(0.2, eligible=True,
+                 link_evidence=(("a", 0.1), ("b", 0.2)))
+    m.complete_capture()
+    assert m._baseline_links == 2
+
+    assert m.adapt(0.21, link_evidence=(("a", 0.15),)) is True
+    assert list(m._link_empty["a"])[-1] == 0.15
+
+    # Coverage count survives serialization; junk falls back to zero.
+    m2 = RoomPresenceModel.from_dict(m.to_dict())
+    assert m2._baseline_links == 2
+    restored = RoomPresenceModel.from_dict({**m.to_dict(), "baseline_links": "junk"})
+    assert restored._baseline_links == 0
+
+
+def test_link_coverage_change_is_flagged_in_evidence():
+    m = RoomPresenceModel(room_id="r", min_baseline=3)
+    m.request_capture("empty")
+    for _ in range(3):
+        m.update(0.1, eligible=True,
+                 link_evidence=tuple((f"l{i}", 0.1) for i in range(4)))
+    m.complete_capture()
+
+    # Baseline learned on 4 links; a poll reporting a single link flags
+    # the coverage drift instead of silently scoring on a different mix.
+    out = m.update(0.1, eligible=True, link_evidence=(("only", 0.1),))
+    assert "link_coverage_changed" in out["evidence"]
+    assert m.last_eval["baseline_links"] == 4
+    assert m.last_eval["evidence_links"] == 1
+
+    out = m.update(0.1, eligible=True,
+                   link_evidence=tuple((f"l{i}", 0.1) for i in range(4)))
+    assert "link_coverage_changed" not in out["evidence"]
+
+
 def test_score_scale_floor_keeps_mid_margins_graded():
     # A perfectly flat baseline (MAD 0) must not turn a modest margin into
     # a saturated ~1.0 score; the scale floor keeps the logit graded.

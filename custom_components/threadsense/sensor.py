@@ -11,9 +11,12 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
-from .const import DOMAIN
+from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
+                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS, CONF_OCCUPIED_THRESHOLD,
+                    CONF_ROOM_AREAS, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL,
+                    DOMAIN)
 from .core.model import capture_status
-from .core.rooms import safe_entity_rooms
+from .core.rooms import entry_value, safe_entity_rooms
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,6 +104,7 @@ class ThreadSenseQualitySensor(ThreadSenseBase):
 
     def __init__(self, coordinator, entry):
         super().__init__(coordinator, entry, "data_quality", "Data quality")
+        self._entry = entry
 
     @property
     def native_value(self):
@@ -109,7 +113,30 @@ class ThreadSenseQualitySensor(ThreadSenseBase):
     @property
     def extra_state_attributes(self):
         return {"source": self._data.get("source"), "status": self._data.get("status"),
-                "diagnostic": self._data.get("diagnostic"), "simulated": self._data.get("simulated", False)}
+                "diagnostic": self._data.get("diagnostic"), "simulated": self._data.get("simulated", False),
+                # Current option values for the sidebar settings card.
+                "occupied_threshold": entry_value(self._entry, CONF_OCCUPIED_THRESHOLD, 0.55),
+                "scan_interval": entry_value(self._entry, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+                "auto_baseline": bool(entry_value(self._entry, CONF_AUTO_BASELINE, False)),
+                "adaptive_baseline": bool(entry_value(self._entry, CONF_ADAPTIVE_BASELINE, False)),
+                "away_entity": entry_value(self._entry, CONF_AWAY_ENTITY, "") or "",
+                "diagnostics_url": entry_value(self._entry, CONF_DIAGNOSTICS_URL, "") or "",
+                "link_rooms": entry_value(self._entry, CONF_LINK_ROOMS, "") or "",
+                "room_areas": self._room_area_names()}
+
+    def _room_area_names(self) -> list[str]:
+        """Configured room area names; falls back to ids, never raises."""
+        areas = entry_value(self._entry, CONF_ROOM_AREAS, []) or []
+        if isinstance(areas, str):
+            areas = [areas]
+        try:
+            from homeassistant.helpers import area_registry as ar
+
+            registry = ar.async_get(self.hass)
+            return [getattr(registry.async_get_area(area_id), "name", None) or str(area_id)
+                    for area_id in areas]
+        except Exception:  # noqa: BLE001 - display only, ids are fine
+            return [str(area_id) for area_id in areas]
 
 
 class ThreadSenseRoomScoreSensor(ThreadSenseBase):

@@ -290,3 +290,80 @@ def test_infer_shadow_occupancy_reports_top_contributing_links():
     assert state.top_links
     assert state.top_links[0][0] == "matter-1:b"
     assert state.top_links[0][1] >= state.top_links[-1][1]
+
+
+def test_persistence_feature_detects_sustained_small_offset():
+    # A steady ~3 dB shadow sits exactly at the instantaneous deviation
+    # floor, so the deviation feature alone scores ~0. The persistence
+    # channel still accumulates evidence because the offset never leaves.
+    processor = LinkProcessor()
+    for i in range(10):
+        processor.add(sample(-60.0, i))
+    spike = processor.add(sample(-63.0, 10))
+    assert spike.feature is None or spike.feature < 0.5
+    state = spike
+    for i in range(11, 20):
+        state = processor.add(sample(-63.0, i))
+    assert state.feature is not None and state.feature >= 0.9
+
+
+def test_topology_change_discards_link_baseline():
+    # path_cost/rloc16/is_child identify the measured route; when they
+    # change, the old baseline describes a different radio path.
+    meta = {"path_cost": 1.0, "rloc16": 100.0, "is_child": False}
+
+    def routed(i, **overrides):
+        return SignalSample("test", "link-a",
+                            datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=i),
+                            rssi_dbm=-60.0, metadata={**meta, **overrides})
+
+    processor = LinkProcessor()
+    for i in range(10):
+        processor.add(routed(i))
+    changed = processor.add(routed(10, path_cost=2.0))
+    assert "topology_changed" in changed.flags
+    assert changed.feature is None
+    assert changed.baseline is None
+    # The link re-learns under the new route instead of scoring the jump.
+    for i in range(11, 20):
+        processor.add(routed(i, path_cost=2.0))
+    relearned = processor.add(routed(20, path_cost=2.0))
+    assert relearned.baseline is not None
+    assert "topology_changed" not in relearned.flags
+
+
+def test_common_mode_rejection_removes_network_wide_elevation():
+    # Every link reporting the same moderate evidence is a common
+    # disturbance, not room-local signal: aggregate_links subtracts the
+    # network-wide median before scoring rooms.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(10)]
+    rooms = {f"l{i}": "r" for i in range(10)}
+    direct = infer_shadow_occupancy("r", states)
+    aggregated = aggregate_links(states, rooms)["r"]
+    assert "common_mode_rejected" in aggregated.evidence
+    assert aggregated.probability == pytest.approx(0.0)
+    assert aggregated.probability < direct.probability
+
+
+def test_common_mode_rejection_preserves_local_residual():
+    # Links above the common level keep their residual evidence: eight
+    # links at the common 0.5 are zeroed, two at 0.9 keep 0.4 each.
+    now = datetime.now(timezone.utc)
+    states = ([LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(8)]
+              + [LinkState(f"l{i}", 8, -60, 1, -50, 3, 1.0, 0.9, now) for i in range(8, 10)])
+    rooms = {f"l{i}": "r" for i in range(10)}
+    aggregated = aggregate_links(states, rooms)["r"]
+    # top-5 mean = (0.4 + 0.4) / 5 = 0.16; corroboration 0.8 releases 0.93
+    assert aggregated.probability == pytest.approx(0.1488, abs=1e-3)
+
+
+def test_common_mode_rejection_needs_minimum_link_count():
+    # Below COMMON_MODE_MIN_LINKS there is no stable median, so nothing is
+    # subtracted and the evidence flags stay honest.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.9, now) for i in range(4)]
+    rooms = {f"l{i}": "r" for i in range(4)}
+    aggregated = aggregate_links(states, rooms)["r"]
+    assert "common_mode_rejected" not in aggregated.evidence
+    assert aggregated.probability == pytest.approx(0.9)
