@@ -47,22 +47,33 @@ class _FakeResponse:
         return False
 
 
-def _feed_coordinator(tmp_path, monkeypatch, responses):
+class _Calls(list):
+    """List of allow_redirects flags that also records request headers."""
+
+    def __init__(self):
+        super().__init__()
+        self.headers = []
+
+
+def _feed_coordinator(tmp_path, monkeypatch, responses, entry_data=None):
     """``responses``: one body (bytes) / response, or a list served in order."""
     queue = list(responses) if isinstance(responses, list) else [responses]
-    calls = []
+    calls = _Calls()
 
-    def get(url, timeout=None, allow_redirects=True):
+    def get(url, timeout=None, allow_redirects=True, headers=None):
         calls.append(allow_redirects)
+        calls.headers.append(headers)
         item = queue.pop(0) if len(queue) > 1 else queue[0]
         return item if isinstance(item, _FakeResponse) else _FakeResponse(item)
 
     monkeypatch.setattr(coordinator_module, "async_get_clientsession",
                         lambda hass: SimpleNamespace(get=get))
+    data = {"source": "thread_neighbor_feed",
+            "diagnostics_url": "http://feed.local/feed.json",
+            "scan_interval": 5, "occupied_threshold": 0.55}
+    data.update(entry_data or {})
     entry = SimpleNamespace(entry_id="entry1", title="ThreadSense",
-                            data={"source": "thread_neighbor_feed",
-                                  "diagnostics_url": "http://feed.local/feed.json",
-                                  "scan_interval": 5, "occupied_threshold": 0.55},
+                            data=data,
                             options={}, async_on_unload=lambda _cb: None)
     coordinator = ThreadSenseCoordinator(HomeAssistant(str(tmp_path)), entry)
     coordinator._models_loaded = True
@@ -135,6 +146,33 @@ async def test_invalid_feed_url_reports_unavailable_without_request(tmp_path, mo
     data = await coordinator._async_update_data()
     assert data["status"] == "source_unavailable"
     assert calls == []  # no HTTP request is attempted for a malformed URL
+
+
+async def test_feed_token_is_sent_as_bearer_header(tmp_path, monkeypatch):
+    body = json.dumps(_feed()).encode()
+    coordinator, calls = _feed_coordinator(
+        tmp_path, monkeypatch, body, entry_data={"feed_token": "  s3cret  "})
+    data = await coordinator._async_update_data()
+    assert data["status"] == "measured"
+    assert calls.headers == [{"Authorization": "Bearer s3cret"}]
+    # The token travels in the header only — never inside the feed URL.
+    assert data["feed_url"] == "http://feed.local/feed.json"
+
+
+async def test_feed_without_token_sends_no_auth_header(tmp_path, monkeypatch):
+    body = json.dumps(_feed()).encode()
+    coordinator, calls = _feed_coordinator(tmp_path, monkeypatch, body)
+    await coordinator._async_update_data()
+    assert calls.headers == [None]
+
+
+async def test_feed_token_option_overrides_stale_data(tmp_path, monkeypatch):
+    body = json.dumps(_feed()).encode()
+    coordinator, calls = _feed_coordinator(
+        tmp_path, monkeypatch, body, entry_data={"feed_token": "old"})
+    coordinator.entry.options = {"feed_token": "new"}
+    await coordinator._async_update_data()
+    assert calls.headers == [{"Authorization": "Bearer new"}]
 
 
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):

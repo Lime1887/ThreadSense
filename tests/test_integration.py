@@ -310,6 +310,67 @@ async def test_details_step_rejects_feed_without_url():
     assert shown["errors"] == {"base": "missing_feed_url"}
 
 
+async def test_config_flow_details_stores_stripped_feed_token():
+    flow = ThreadSenseConfigFlow()
+    flow.hass = SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_entries=lambda domain: [],
+            async_entry_for_domain_unique_id=lambda domain, unique_id: None,
+            flow=SimpleNamespace(async_progress_by_handler=lambda *a, **k: []),
+        ),
+    )
+    flow.handler = "threadsense"
+    flow.flow_id = "flow-test"
+    flow.context = {}
+    flow._pending_user = {"name": "ThreadSense", "source": "thread_neighbor_feed"}
+
+    created = await flow.async_step_details({
+        "room_areas": [],
+        "diagnostics_url": "http://otbr.local:8080/feed.json",
+        "feed_token": "  s3cret  ",
+        "link_rooms": "",
+    })
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["data"]["feed_token"] == "s3cret"
+
+    flow2 = ThreadSenseConfigFlow()
+    flow2.hass = flow.hass
+    flow2.handler = "threadsense"
+    flow2.flow_id = "flow-test2"
+    flow2.context = {}
+    flow2._pending_user = {"name": "ThreadSense", "source": "thread_neighbor_feed"}
+    created2 = await flow2.async_step_details({
+        "room_areas": [],
+        "diagnostics_url": "http://otbr.local:8080/feed.json",
+        "feed_token": "   ",
+        "link_rooms": "",
+    })
+    assert "feed_token" not in created2["data"]
+
+
+async def test_options_flow_stores_and_clears_feed_token():
+    entry = _entry(data={"source": "thread_neighbor_feed",
+                         "diagnostics_url": "http://feed.local/feed.json"})
+    flow = _options_flow(entry)
+    created = await flow.async_step_init({
+        "diagnostics_url": "http://feed.local/feed.json",
+        "feed_token": "  tok  ",
+        "link_rooms": "", "room_areas": [], "scan_interval": 5,
+        "occupied_threshold": 0.55, "auto_baseline": False,
+    })
+    assert created["type"] is FlowResultType.CREATE_ENTRY
+    assert created["data"]["feed_token"] == "tok"
+
+    # Clearing stores an empty string so it shadows any setup-time value.
+    created = await flow.async_step_init({
+        "diagnostics_url": "http://feed.local/feed.json",
+        "feed_token": "",
+        "link_rooms": "", "room_areas": [], "scan_interval": 5,
+        "occupied_threshold": 0.55, "auto_baseline": False,
+    })
+    assert created["data"]["feed_token"] == ""
+
+
 def test_discovered_feed_url_rejects_paths_that_change_the_host():
     from custom_components.threadsense.config_flow import discovered_feed_url
 

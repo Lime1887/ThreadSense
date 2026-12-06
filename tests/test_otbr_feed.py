@@ -1,7 +1,12 @@
 """Tests for the OTBR neighbor-table feed exporter (tools/otbr_neighbor_feed.py)."""
+import http.client
 import importlib.util
 import json
+import threading
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 from custom_components.threadsense.collectors.neighbors import parse_feed_payload
 
@@ -108,3 +113,125 @@ def test_feed_payload_feeds_threadsense_parser():
     assert all(s.link_id.startswith("otbr-1:") for s in samples)
     assert all(s.rssi_dbm is not None for s in samples)
     assert all(s.source_id == "thread_neighbor_feed" for s in samples)
+
+
+# --- HTTP hardening: auth, caching, generic errors ---
+
+
+def _serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def _get(port, path="/feed.json", headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", path, headers=headers or {})
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
+
+
+def test_http_requires_bearer_token_when_configured():
+    handler = feed_tool._make_handler(lambda: {"ok": True}, token="s3cret")
+    server = _serve(handler)
+    try:
+        port = server.server_address[1]
+        assert _get(port)[0] == 401
+        assert _get(port, headers={"Authorization": "Bearer wrong"})[0] == 401
+        assert _get(port, headers={"Authorization": "Basic s3cret"})[0] == 401
+        status, body = _get(port, headers={"Authorization": "Bearer s3cret"})
+        assert status == 200
+        assert json.loads(body) == {"ok": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_is_open_without_token():
+    handler = feed_tool._make_handler(lambda: {"ok": True}, token=None)
+    server = _serve(handler)
+    try:
+        status, _ = _get(server.server_address[1])
+        assert status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_error_body_does_not_leak_collector_details():
+    def boom():
+        raise RuntimeError("docker exec otbr-posix ot-ctl failed: /secret/path")
+
+    handler = feed_tool._make_handler(boom, token=None)
+    server = _serve(handler)
+    try:
+        status, body = _get(server.server_address[1])
+        assert status == 503
+        assert json.loads(body) == {"error": "neighbor table unavailable"}
+        assert b"secret" not in body and b"ot-ctl" not in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_payload_cache_serves_within_ttl_and_recovers(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(feed_tool.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    def factory():
+        calls.append(1)
+        return {"n": len(calls)}
+
+    cache = feed_tool._PayloadCache(factory, ttl_seconds=5.0)
+    assert cache.get() == {"n": 1}
+    clock[0] += 4.9
+    assert cache.get() == {"n": 1}
+    assert len(calls) == 1
+    clock[0] += 0.2  # past the TTL
+    assert cache.get() == {"n": 2}
+    assert len(calls) == 2
+
+
+def test_payload_cache_caches_failures_for_the_ttl(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(feed_tool.time, "monotonic", lambda: clock[0])
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("ot-ctl missing")
+
+    cache = feed_tool._PayloadCache(boom, ttl_seconds=5.0)
+    with pytest.raises(RuntimeError):
+        cache.get()
+    clock[0] += 1.0
+    with pytest.raises(RuntimeError):
+        cache.get()
+    assert len(calls) == 1  # the failure is cached, not retried per request
+    clock[0] += 5.0
+    with pytest.raises(RuntimeError):
+        cache.get()
+    assert len(calls) == 2
+
+
+def test_payload_cache_disabled_with_zero_ttl(monkeypatch):
+    monkeypatch.setattr(feed_tool.time, "monotonic", lambda: 42.0)
+    calls = []
+    cache = feed_tool._PayloadCache(lambda: calls.append(1) or {"n": len(calls)},
+                                    ttl_seconds=0)
+    cache.get()
+    cache.get()
+    assert len(calls) == 2
+
+
+def test_bearer_token_parsing():
+    assert feed_tool._bearer_token("Bearer abc") == "abc"
+    assert feed_tool._bearer_token("bearer  abc  ") == "abc"
+    assert feed_tool._bearer_token("Basic abc") is None
+    assert feed_tool._bearer_token("Bearer") is None
+    assert feed_tool._bearer_token(None) is None

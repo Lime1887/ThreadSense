@@ -26,15 +26,26 @@ Prerequisite: `python3` (3.9+) on the same host that can execute `ot-ctl`.
 ### Native ot-br-posix
 
 ```bash
-python3 tools/otbr_neighbor_feed.py --observer-id otbr --serve 8080 --host 0.0.0.0
+python3 tools/otbr_neighbor_feed.py --observer-id otbr \
+    --serve 8080 --host <lan-ip> --token-env THREADSENSE_FEED_TOKEN
 ```
+
+`--host` defaults to `127.0.0.1`, which only serves clients on the OTBR host
+itself. To let Home Assistant (or any other LAN host) poll the feed, set
+`--host` to the OTBR host's LAN address explicitly and protect it with
+`--token`/`--token-env`. The token travels as an `Authorization: Bearer`
+header — enter the same value as the *Feed access token* option in
+ThreadSense; never put it into the URL. `--token-env VAR` reads the secret
+from an environment variable so it stays off the process command line.
+Payloads are cached for `--cache-seconds` (default 5) so polls cannot spawn
+`ot-ctl` faster than that; `0` disables caching.
 
 By default the exporter also advertises itself via mDNS as
 `_threadsense._tcp` — Home Assistant then discovers it automatically and
-prefills the feed source and URL in the setup flow (no manual URL entry).
-Advertisement needs either `pip install zeroconf` on the OTBR host or
-`avahi-daemon` (`avahi-publish-service` fallback); disable with
-`--no-advertise`.
+prefills the feed source and URL in the setup flow (no manual URL entry;
+the token is still entered manually). Advertisement needs either
+`pip install zeroconf` on the OTBR host or `avahi-daemon`
+(`avahi-publish-service` fallback); disable with `--no-advertise`.
 
 ### OTBR in Docker
 
@@ -42,7 +53,8 @@ Point `--otctl` at the container's CLI:
 
 ```bash
 python3 tools/otbr_neighbor_feed.py --observer-id otbr \
-    --otctl "docker exec otbr-posix ot-ctl" --serve 8080 --host 0.0.0.0
+    --otctl "docker exec otbr-posix ot-ctl" \
+    --serve 8080 --host <lan-ip> --token-env THREADSENSE_FEED_TOKEN
 ```
 
 ### Offline check
@@ -56,8 +68,12 @@ python3 tools/otbr_neighbor_feed.py --observer-id otbr \
 
 ## Keep it running (systemd)
 
-`tools/threadsense-otbr-feed.service` is an example unit. Adjust the paths and
-the `--otctl` command, then:
+`tools/threadsense-otbr-feed.service` is an example unit with the feed bound
+to a dedicated unprivileged user (`DynamicUser=yes`), `NoNewPrivileges`,
+`ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and the token supplied
+via `EnvironmentFile` (`/etc/threadsense/feed.env`, mode 600). Adjust the
+paths, the `--otctl` command, the `--host` address and the observer id,
+then:
 
 ```bash
 sudo cp tools/threadsense-otbr-feed.service /etc/systemd/system/
@@ -77,7 +93,9 @@ and confirm the ThreadSense card; source and feed URL are prefilled.
 1. **Settings → Devices & services → ThreadSense → Configure** (or during setup)
 2. Data source: **Thread neighbor feed**
 3. Diagnostics feed URL: `http://<otbr-host>:8080/feed.json`
-4. Link to room mapping, e.g. `otbr = living_room`
+4. Feed access token: the same value passed to the exporter via `--token`/
+   `--token-env` (leave empty when the exporter runs without `--token`)
+5. Link to room mapping, e.g. `otbr = living_room`
 5. Capture an **empty baseline** per room (button on the ThreadSense device)
    while the room is actually empty, then optionally capture an occupied
    reference.

@@ -602,6 +602,7 @@ function settingsCard(quality, draft, status, saving) {
   const adaptiveBaseline = Boolean(val("adaptive_baseline", false));
   const awayEntity = val("away_entity", "");
   const feedUrl = val("diagnostics_url", "");
+  const feedTokenSet = Boolean(attrs.feed_token_set);
   const linkRooms = val("link_rooms", "");
   const isFeed = attrs.source === "thread_neighbor_feed";
   const areas = Array.isArray(attrs.room_areas) ? attrs.room_areas : [];
@@ -645,7 +646,10 @@ function settingsCard(quality, draft, status, saving) {
               placeholder="person.max"></label>
           ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
             <input type="text" data-setting="diagnostics_url" value="${esc(feedUrl)}"
-              placeholder="http://…/feed.json"></label>` : ""}
+              placeholder="http://…/feed.json"></label>
+          <label class="field"><span>Feed-Zugriffstoken <span class="meta-inline">(optional${feedTokenSet ? ", hinterlegt" : ""})</span></span>
+            <input type="password" data-setting="feed_token" autocomplete="off"
+              placeholder="${feedTokenSet ? "hinterlegt — leer lassen zum Behalten" : "optional"}"></label>` : ""}
         </div>
       </div>
 
@@ -780,6 +784,13 @@ class ThreadsensePanel extends HTMLElement {
     // value for feed users whose sensor attributes are briefly unavailable.
     if (isFeed || this._settingsDraft.diagnostics_url !== undefined) {
       payload.diagnostics_url = String(this._settingValue("diagnostics_url", "")).trim();
+    }
+    // The token is write-only here: an empty field keeps the stored value so
+    // it is never echoed back into the DOM. Clearing works via the HA
+    // integration options instead.
+    const feedToken = String(this._settingValue("feed_token", "")).trim();
+    if (isFeed && feedToken) {
+      payload.feed_token = feedToken;
     }
     this._savingSettings = true;
     this._render();

@@ -12,9 +12,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS, CONF_OCCUPIED_THRESHOLD,
-                    CONF_ROOM_AREAS, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL,
-                    DOMAIN)
+                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
+                    CONF_OCCUPIED_THRESHOLD, CONF_ROOM_AREAS, CONF_SCAN_INTERVAL,
+                    DEFAULT_SCAN_INTERVAL, DOMAIN)
 from .core.model import capture_status
 from .core.rooms import entry_value, safe_entity_rooms
 
@@ -121,6 +121,9 @@ class ThreadSenseQualitySensor(ThreadSenseBase):
                 "adaptive_baseline": bool(entry_value(self._entry, CONF_ADAPTIVE_BASELINE, False)),
                 "away_entity": entry_value(self._entry, CONF_AWAY_ENTITY, "") or "",
                 "diagnostics_url": entry_value(self._entry, CONF_DIAGNOSTICS_URL, "") or "",
+                # Only whether a token is configured — the secret itself is
+                # never exposed in entity attributes.
+                "feed_token_set": bool(entry_value(self._entry, CONF_FEED_TOKEN, "") or ""),
                 "link_rooms": entry_value(self._entry, CONF_LINK_ROOMS, "") or "",
                 "room_areas": self._room_area_names()}
 

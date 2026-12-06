@@ -31,7 +31,7 @@ from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
 from .collectors.neighbors import parse_feed_payload
 from .config_flow import valid_feed_url
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_OCCUPIED_THRESHOLD,
+                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_OCCUPIED_THRESHOLD,
                     CONF_SCAN_INTERVAL, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
@@ -242,6 +242,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def _diagnostics_url(self) -> str | None:
         return entry_value(self.entry, CONF_DIAGNOSTICS_URL)
+
+    def _feed_token(self) -> str:
+        token = entry_value(self.entry, CONF_FEED_TOKEN, "")
+        return token.strip() if isinstance(token, str) else ""
 
     def _occupied_threshold(self) -> float:
         raw = entry_value(self.entry, CONF_OCCUPIED_THRESHOLD, 0.55)
@@ -1114,7 +1118,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         try:
             session = async_get_clientsession(self.hass)
             # No redirects: the feed is the URL the user configured, nothing else.
-            async with session.get(url, timeout=FEED_TIMEOUT, allow_redirects=False) as response:
+            # The token travels as a Bearer header — never inside the URL — so
+            # it cannot leak into logs, redirects or the stored feed_url attr.
+            headers = None
+            token = self._feed_token()
+            if token:
+                headers = {"Authorization": f"Bearer {token}"}
+            async with session.get(url, timeout=FEED_TIMEOUT, allow_redirects=False,
+                                   headers=headers) as response:
                 response.raise_for_status()
                 if response.status != 200:
                     raise aiohttp.ClientResponseError(

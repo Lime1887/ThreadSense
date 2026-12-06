@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS, CONF_OCCUPIED_THRESHOLD,
-                    CONF_SCAN_INTERVAL, DOMAIN)
+                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
+                    CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL, DOMAIN)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -46,6 +46,7 @@ def _async_register_services(hass: "HomeAssistant") -> None:
             vol.Optional(CONF_ADAPTIVE_BASELINE): bool,
             vol.Optional(CONF_AWAY_ENTITY): vol.All(str, vol.Length(max=255)),
             vol.Optional(CONF_DIAGNOSTICS_URL): vol.All(str, vol.Length(max=2048)),
+            vol.Optional(CONF_FEED_TOKEN): vol.All(str, vol.Length(max=512)),
             vol.Optional(CONF_LINK_ROOMS): vol.All(str, vol.Length(max=8000)),
         })
         hass.services.async_register(DOMAIN, "set_options", _async_set_options,
@@ -78,6 +79,9 @@ async def _async_set_options(hass: "HomeAssistant", call) -> None:
                 raise ServiceValidationError(
                     "diagnostics_url is not a valid http(s) feed URL")
         updates[CONF_DIAGNOSTICS_URL] = url
+    token = updates.get(CONF_FEED_TOKEN)
+    if isinstance(token, str):
+        updates[CONF_FEED_TOKEN] = token.strip()
     entries = hass.config_entries.async_entries(DOMAIN)
     if not entries:
         return

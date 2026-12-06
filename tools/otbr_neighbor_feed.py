@@ -26,10 +26,12 @@ Usage::
     # print one payload snapshot to stdout
     python3 otbr_neighbor_feed.py --observer-id otbr-1
 
-    # serve fresh payloads over HTTP (default: all interfaces, port 8080)
-    python3 otbr_neighbor_feed.py --observer-id otbr-1 --serve 8080
+    # serve fresh payloads over HTTP (default: loopback only, port 8080)
+    python3 otbr_neighbor_feed.py --observer-id otbr-1 \
+        --serve 8080 --host <lan-ip> --token "$FEED_TOKEN"
     # then in ThreadSense: source = Thread neighbor feed,
     # diagnostics_url = http://<this-host>:8080/feed.json
+    # (the token goes into the feed access token option, never into the URL)
 
     # ot-ctl inside a container/remote host
     python3 otbr_neighbor_feed.py --observer-id otbr-1 \
@@ -37,18 +39,30 @@ Usage::
 
     # offline / fixture mode
     python3 otbr_neighbor_feed.py --observer-id otbr-1 --table-file table.txt
+
+Serving binds to 127.0.0.1 by default so the feed is not exposed to the LAN
+by accident. To share it, pass the LAN address explicitly with ``--host``;
+when binding beyond loopback, protect the feed with ``--token`` (or
+``--token-env VAR`` so the secret stays off the command line). Payloads are
+cached for ``--cache-seconds`` (default 5) so HTTP polls cannot spawn
+``ot-ctl`` subprocesses faster than that interval.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
+import os
 import re
+import secrets
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
@@ -299,20 +313,88 @@ def stop_advertisement(handle) -> None:
         pass
 
 
-def serve(factory: Callable[[], dict[str, Any]], host: str, port: int,
-          advertise_handle=None) -> None:
+class _PayloadCache:
+    """TTL cache so HTTP polls don't spawn ``ot-ctl`` per request.
+
+    Failures are cached for the same TTL: a broken ``ot-ctl`` must not turn
+    every LAN request into a subprocess either. ``ttl_seconds <= 0`` disables
+    caching entirely.
+    """
+
+    def __init__(self, factory: Callable[[], dict[str, Any]], ttl_seconds: float):
+        self._factory = factory
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._payload: dict[str, Any] | None = None
+        self._error: Exception | None = None
+        self._fetched_at: float | None = None
+
+    def get(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            fresh = (self._ttl > 0 and self._fetched_at is not None
+                     and now - self._fetched_at < self._ttl)
+            if not fresh:
+                try:
+                    self._payload = self._factory()
+                    self._error = None
+                except Exception as err:  # noqa: BLE001 - re-raised to the handler
+                    self._payload = None
+                    self._error = err
+                self._fetched_at = now
+            if self._error is not None:
+                raise self._error
+            assert self._payload is not None
+            return self._payload
+
+
+def _bearer_token(authorization: str | None) -> str | None:
+    """Extract the token from an ``Authorization: Bearer ...`` header."""
+    if not authorization:
+        return None
+    scheme, _, value = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _request_authorized(headers, token: str | None) -> bool:
+    """Constant-time bearer check; no token configured means open access."""
+    if not token:
+        return True
+    provided = _bearer_token(headers.get("Authorization"))
+    return provided is not None and secrets.compare_digest(provided, token)
+
+
+def _is_loopback_bind(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() in {"localhost", "localhost.localdomain"}
+
+
+def _make_handler(get_payload: Callable[[], dict[str, Any]], token: str | None):
+    """Build the HTTP handler class; module-level for testability."""
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
-            if self.path.split("?", 1)[0] not in {"/", "/feed.json", "/health"}:
+            if not _request_authorized(self.headers, token):
+                body = b'{"error": "unauthorized"}'
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="threadsense"')
+            elif self.path.split("?", 1)[0] not in {"/", "/feed.json", "/health"}:
                 self.send_error(404)
                 return
-            try:
-                body = json.dumps(factory()).encode("utf-8")
-            except Exception as err:  # noqa: BLE001 - report collector failure honestly
-                body = json.dumps({"error": f"neighbor table unavailable: {err}"}).encode("utf-8")
-                self.send_response(503)
             else:
-                self.send_response(200)
+                try:
+                    body = json.dumps(get_payload()).encode("utf-8")
+                except Exception as err:  # noqa: BLE001 - details stay on stderr
+                    sys.stderr.write(f"feed collection failed: {err}\n")
+                    body = b'{"error": "neighbor table unavailable"}'
+                    self.send_response(503)
+                else:
+                    self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
@@ -322,10 +404,16 @@ def serve(factory: Callable[[], dict[str, Any]], host: str, port: int,
         def log_message(self, fmt: str, *log_args: Any) -> None:
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % log_args))
 
-    class _FeedHTTPServer(ThreadingHTTPServer):
-        daemon_threads = True  # don't let a stuck client block shutdown
+    return Handler
 
-    server = _FeedHTTPServer((host, port), Handler)
+
+def serve(factory: Callable[[], dict[str, Any]], host: str, port: int,
+          advertise_handle=None, token: str | None = None,
+          cache_seconds: float = 5.0) -> None:
+    cache = _PayloadCache(factory, cache_seconds) if cache_seconds > 0 else None
+    get_payload = cache.get if cache is not None else factory
+    server = ThreadingHTTPServer((host, port), _make_handler(get_payload, token))
+    server.daemon_threads = True  # don't let a stuck client block shutdown
     sys.stderr.write(f"serving ThreadSense feed on http://{host}:{port}/feed.json\n")
     try:
         server.serve_forever()
@@ -348,7 +436,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-router-table", action="store_true",
                         help="skip the best-effort 'ot-ctl router table' enrichment")
     parser.add_argument("--serve", type=int, metavar="PORT", help="serve feed JSON over HTTP")
-    parser.add_argument("--host", default="0.0.0.0", help="bind address for --serve (default: 0.0.0.0)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="bind address for --serve (default: 127.0.0.1; "
+                             "set the LAN address explicitly to share the feed)")
+    parser.add_argument("--token", default=None,
+                        help="require 'Authorization: Bearer <token>' on HTTP "
+                             "requests (recommended when --host is not loopback)")
+    parser.add_argument("--token-env", metavar="VAR", default=None,
+                        help="read the bearer token from environment variable VAR "
+                             "instead of passing it on the command line")
+    parser.add_argument("--cache-seconds", type=float, default=5.0, metavar="SECONDS",
+                        help="serve a cached payload for this many seconds so HTTP "
+                             "polls do not spawn ot-ctl per request (0 disables; "
+                             "default: 5)")
     parser.add_argument("--advertise", dest="advertise", action="store_true", default=True,
                         help="advertise the feed via mDNS for HA auto-discovery (default)")
     parser.add_argument("--no-advertise", dest="advertise", action="store_false",
@@ -356,10 +456,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="print one payload and exit (default)")
     args = parser.parse_args(argv)
 
+    token = (args.token or "").strip() or None
+    if args.token_env:
+        env_token = os.environ.get(args.token_env, "").strip()
+        if token is None and not env_token:
+            parser.error(f"--token-env {args.token_env}: environment variable is unset or empty")
+        token = token or env_token or None
+
     factory = payload_factory(args)
     if args.serve:
+        if not token and not _is_loopback_bind(args.host):
+            sys.stderr.write(
+                "warning: serving on a non-loopback address without a token; "
+                "anyone on the network can read the feed. "
+                "Pass --token/--token-env or bind 127.0.0.1.\n")
         advertise_handle = start_advertisement(args.observer_id, args.serve) if args.advertise else None
-        serve(factory, args.host, args.serve, advertise_handle)
+        serve(factory, args.host, args.serve, advertise_handle,
+             token=token, cache_seconds=args.cache_seconds)
         return 0
     print(json.dumps(factory(), indent=2))
     return 0

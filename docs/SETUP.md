@@ -33,6 +33,7 @@ If an OTBR feed exporter is running on your network it is discovered automatical
 | --- | --- |
 | Rooms (HA areas) | The Home Assistant areas ThreadSense monitors; each becomes a room with its own sensors. For Matter, areas containing Matter devices are preselected |
 | Diagnostics feed URL | Required for `thread_neighbor_feed` only (http(s)://…) |
+| Feed access token | Optional for `thread_neighbor_feed`: shared secret sent as `Authorization: Bearer` when the exporter runs with `--token` |
 | Manual link mapping | Optional override, one `observer = room` assignment per line |
 
 All fields can be changed later via the entry's **Configure** options page; changes reload the entry automatically.
@@ -104,8 +105,10 @@ The feed source itself does not open OTBR or Matter connections; use the Matter 
 
 ```bash
 # on the OTBR/Thread-router host (or via docker exec into the OTBR container)
-python3 otbr_neighbor_feed.py --observer-id buero-node --serve 8080
+python3 otbr_neighbor_feed.py --observer-id buero-node --serve 8080 \
+    --host <lan-ip> --token-env THREADSENSE_FEED_TOKEN
 # ThreadSense diagnostics_url: http://<that-host>:8080/feed.json
+# ThreadSense feed access token: the same secret (omit --token for open feeds)
 ```
 
 Run one exporter per Thread observer you want to sense with; the `--observer-id` becomes the left side of every link id for that node.
@@ -177,7 +180,7 @@ Every room behaves like its own configurable presence sensor:
   Put it on a dashboard card next to the capture buttons — it explains every step and reports the outcome.
 - The integration also registers a **ThreadSense sidebar page** (`panel_custom`, icon `mdi:access-point-network`) that gathers all of this in one guided view: a plain-language explanation of what "belegt" means (area-level presence only — never who, how many people, or what they do; a motionless person can read as free), per-room status badges, live capture progress, the capture/abort/weights/reset buttons in context, the away-mode switch and the data-quality summary.
   The page only reads existing entities; if panel registration fails (e.g. `panel_custom` unavailable) the integration still works normally.
-  An **Einstellungen** card on the same page edits the occupancy threshold, scan interval, auto-baseline, adaptive baseline, away entity, diagnostics feed URL and link→room mapping in place via the `threadsense.set_options` service — saving reloads the config entry, so entities are briefly unavailable; the room-area selection itself stays in the HA integration options.
+  An **Einstellungen** card on the same page edits the occupancy threshold, scan interval, auto-baseline, adaptive baseline, away entity, diagnostics feed URL, feed access token and link→room mapping in place via the `threadsense.set_options` service — saving reloads the config entry, so entities are briefly unavailable; the room-area selection itself stays in the HA integration options.
   **Enhanced UI features:** each room card shows a circular score gauge, sparkline history graph, reliability scoring (0-100% with detailed breakdown), and an expandable decision explanation panel showing model internals (baseline, decision boundary, reference status, link coverage). Settings are organized into logical sections (Detection, Baseline learning, Context, Room mapping).
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.

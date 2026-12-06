@@ -13,7 +13,7 @@ from homeassistant.helpers import selector
 
 from .areas import matter_device_area_ids
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_LINK_ROOMS,
+                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
                     CONF_OCCUPIED_THRESHOLD, CONF_ROOM_AREAS, CONF_SCAN_INTERVAL,
                     CONF_SOURCE, DEFAULT_SCAN_INTERVAL, DOMAIN,
                     MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
@@ -128,6 +128,12 @@ _FEED_URL_HINT = (
     "insufficient_thread_diagnostics."
 )
 
+_FEED_TOKEN_HINT = (
+    "Optional shared secret for feeds that require authentication "
+    "(otbr_neighbor_feed.py --token). Sent as an 'Authorization: Bearer' "
+    "header — never put it into the URL. Leave empty for open feeds."
+)
+
 _SCAN_INTERVAL_HINT = (
     "How often ThreadSense polls the diagnostics source (2-3600 s). Shorter "
     "intervals react faster but increase Matter/feed traffic; the Matter "
@@ -180,6 +186,7 @@ def _opt(key, default):
 
 _SCAN_INTERVAL_VALUE = vol.All(vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=MAX_SCAN_INTERVAL))
 _OCCUPIED_THRESHOLD_VALUE = vol.All(vol.Coerce(float), vol.Range(min=0.3, max=0.9))
+_FEED_TOKEN_VALUE = vol.All(str, vol.Length(max=512))
 
 
 def _scan_interval_key(default):
@@ -264,6 +271,9 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data[CONF_LINK_ROOMS] = link_rooms
                 if source == FEED_SOURCE:
                     data[CONF_DIAGNOSTICS_URL] = url
+                    token = (user_input.get(CONF_FEED_TOKEN) or "").strip()
+                    if token:
+                        data[CONF_FEED_TOKEN] = token
                 # A pending discovery card holds the same unique id; a user
                 # submission must win over it, not abort as "in progress".
                 await self.async_set_unique_id("threadsense_default", raise_on_progress=False)
@@ -278,13 +288,15 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if source == FEED_SOURCE:
             schema_dict[vol.Required(CONF_DIAGNOSTICS_URL,
                                      default=self._discovered_feed_url())] = str
+            schema_dict[vol.Optional(CONF_FEED_TOKEN, default="")] = _FEED_TOKEN_VALUE
         schema_dict[vol.Optional(CONF_LINK_ROOMS, default="")] = str
         return self.async_show_form(step_id="details", data_schema=vol.Schema(schema_dict),
                                     errors=errors,
                                     description_placeholders={
                                         "room_areas_hint": _ROOM_AREAS_HINT,
                                         "link_rooms_hint": _LINK_ROOMS_HINT,
-                                        "feed_url_hint": _FEED_URL_HINT})
+                                        "feed_url_hint": _FEED_URL_HINT,
+                                        "feed_token_hint": _FEED_TOKEN_HINT})
 
     @staticmethod
     @callback
@@ -317,7 +329,8 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                 if valid is False:
                     errors["base"] = "invalid_feed_url"
                 else:
-                    user_input = {**user_input, CONF_DIAGNOSTICS_URL: url}
+                    user_input = {**user_input, CONF_DIAGNOSTICS_URL: url,
+                                  CONF_FEED_TOKEN: (user_input.get(CONF_FEED_TOKEN) or "").strip()}
             # A cleared entity picker submits an empty value; store nothing
             # rather than a blank string so the option reads as unset.
             away = user_input.get(CONF_AWAY_ENTITY)
@@ -348,12 +361,15 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
         if is_feed:
             schema_dict[vol.Required(CONF_DIAGNOSTICS_URL,
                                      default=self._value(CONF_DIAGNOSTICS_URL, ""))] = str
+            schema_dict[_opt(CONF_FEED_TOKEN,
+                             default=self._value(CONF_FEED_TOKEN, ""))] = _FEED_TOKEN_VALUE
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema_dict),
                                     errors=errors,
                                     description_placeholders={
                                         "room_areas_hint": _ROOM_AREAS_HINT,
                                         "link_rooms_hint": _LINK_ROOMS_HINT,
                                         "feed_url_hint": _FEED_URL_HINT,
+                                        "feed_token_hint": _FEED_TOKEN_HINT,
                                         "scan_interval_hint": _SCAN_INTERVAL_HINT,
                                         "occupied_threshold_hint": _OCCUPIED_THRESHOLD_HINT,
                                         "auto_baseline_hint": _AUTO_BASELINE_HINT,

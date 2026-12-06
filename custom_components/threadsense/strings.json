@@ -11,10 +11,11 @@
       },
       "details": {
         "title": "Rooms and source",
-        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint}",
         "data": {
           "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
+          "feed_token": "Feed access token (optional)",
           "link_rooms": "Manual link mapping (optional)"
         }
       }
@@ -36,10 +37,11 @@
     "step": {
       "init": {
         "title": "ThreadSense options",
-        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint}",
         "data": {
           "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
+          "feed_token": "Feed access token (optional)",
           "link_rooms": "Manual link mapping (optional)",
           "scan_interval": "Scan interval (seconds)",
           "occupied_threshold": "Occupied threshold (0.3-0.9)",
@@ -50,6 +52,7 @@
         "data_description": {
           "room_areas": "Home Assistant areas that become sensing rooms. For the Matter source, the Thread devices assigned to an area feed that area's calculation.",
           "diagnostics_url": "Only for the neighbor-feed source: HTTP(S) JSON endpoint with real neighbor diagnostics.",
+          "feed_token": "Only for the neighbor-feed source: shared secret sent as an Authorization Bearer header when the exporter requires one (otbr_neighbor_feed.py --token). Stored in the config entry; leave empty for open feeds.",
           "link_rooms": "Optional override, one per line: 'matter-5 = kitchen' or a full link id on the left, room id on the right.",
           "scan_interval": "Poll interval in seconds (2-3600). Matter table refreshes are additionally capped at once per minute per node.",
           "occupied_threshold": "Score threshold for 'occupied' (0.3-0.9). Lower = more sensitive.",

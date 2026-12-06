@@ -1,5 +1,6 @@
 # Example systemd unit for tools/otbr_neighbor_feed.py on an OTBR host.
-# Adjust paths, the ot-ctl command and the observer id before installing.
+# Adjust paths, the ot-ctl command, the bind address and the observer id
+# before installing.
 [Unit]
 Description=ThreadSense OTBR neighbor feed exporter
 After=network-online.target docker.service
@@ -7,16 +8,39 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Native ot-br-posix:
-# ExecStart=/usr/bin/python3 /opt/threadsense/tools/otbr_neighbor_feed.py --observer-id otbr --serve 8080 --host 0.0.0.0
-# OTBR in Docker:
-ExecStart=/usr/bin/python3 /opt/threadsense/tools/otbr_neighbor_feed.py --observer-id otbr --otctl "docker exec otbr-posix ot-ctl" --serve 8080 --host 0.0.0.0
-Restart=on-failure
-RestartSec=5
+# Run unprivileged. DynamicUser=yes is the safest default; if your OTBR
+# packaging needs a fixed account for ot-ctl socket/dbus access, replace it
+# with User=<name> (plus SupplementaryGroups= for the OTBR group if needed).
+DynamicUser=yes
+# Pick exactly one ExecStart:
+#
+# Native ot-br-posix (recommended: no docker socket, least privilege):
+# ExecStart=/usr/bin/python3 /opt/threadsense/tools/otbr_neighbor_feed.py --observer-id otbr --serve 8080 --host <lan-ip> --token-env THREADSENSE_FEED_TOKEN
+#
+# OTBR in Docker — docker socket access is root-equivalent, so prefer the
+# native path whenever possible. Uncomment SupplementaryGroups=docker and
+# drop DynamicUser=yes if your distro does not allow combining them:
+# User=threadsense
+# SupplementaryGroups=docker
+# ExecStart=/usr/bin/python3 /opt/threadsense/tools/otbr_neighbor_feed.py --observer-id otbr --otctl "docker exec otbr-posix ot-ctl" --serve 8080 --host <lan-ip> --token-env THREADSENSE_FEED_TOKEN
+#
+# --host defaults to 127.0.0.1, which Home Assistant on another host cannot
+# reach — set the OTBR host's LAN address explicitly. --token-env keeps the
+# bearer token out of the process command line; provide it via the optional
+# EnvironmentFile below (chmod 600, owned by root).
+EnvironmentFile=-/etc/threadsense/feed.env
 # mDNS advertisement (_threadsense._tcp) is enabled by default so Home
 # Assistant auto-discovers the feed; add --no-advertise to disable it.
 # The feed contains only pseudonymized neighbor ids, but keep it LAN-only:
-# bind a specific interface with --host if the OTBR host has several.
+# bind a specific interface with --host if the OTBR host has several, and
+# always set a token when binding beyond loopback.
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+Environment=PYTHONDONTWRITEBYTECODE=1
 
 [Install]
 WantedBy=multi-user.target
