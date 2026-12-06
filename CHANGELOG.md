@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- Add enhanced panel UI with score graphs, reliability indicators, and improved settings organization.
+
+  **New features:**
+
+  - Score history sparklines for each room (last 20 values)
+  - Circular gauge visualization for current score
+  - Reliability scoring system with detailed breakdown
+  - Decision explanation panel showing model internals
+  - Improved settings UI with grouped sections
+  - Enhanced button styling with hover effects
+
+  **Reliability scoring**
+
+  Each room now shows a reliability percentage based on:
+  - Baseline completeness (40 points)
+  - Occupied reference availability (30 points)
+  - Reference quality and separation (20 points)
+  - Model state (10 points)
+  - Quality warnings (-15 points penalty)
+
+  Reliability levels: Excellent (80%+), Good (60%+), Fair (40%+), Poor (20%+), Unreliable (<20%)
+
+  **Decision explanations**
+
+  Expandable panel showing model evaluation details:
+  - Current measurement value
+  - Baseline median and spread
+  - Decision boundary
+  - Reference status and separation
+  - Score logit and candidate label
+  - Link coverage metrics
+
+  This helps users understand why a room shows a particular state.
+- Fixed model version naming inconsistency: confidence field now uses `heuristic_{MODEL_VERSION}` format instead of legacy `model_v2_heuristic`, ensuring consistency with the actual model version.
+- Added validation metrics infrastructure (`core/validation.py`): compute AUC, accuracy, balanced accuracy, precision, recall, F1, and MCC for evaluating room presence model performance against reference labels.
+- Added temporal split functionality to prevent data leakage in validation: `temporal_split()` and `evaluate_room()` support time-based train/test separation.
+- Added comprehensive validation tests covering perfect/random classifiers, imbalanced data, edge cases, and temporal splitting.
+- Created signal direction analysis documentation (`docs/SIGNAL_DIRECTION_ANALYSIS.md`) explaining why certain rooms show inverted RF behavior and architectural considerations for improvement.
+- Fixed inverted occupied reference handling: rooms where occupied captures show LOWER RF evidence than empty baseline (physically impossible for presence detection) now trigger explicit quality warnings, ignore the inverted reference for scoring, and use a more conservative decision boundary.
+- Added capture quality validation: weak separation (<2.0 robust SDs) and inverted references now surface warnings in calibration status with actionable guidance for re-capture.
+- Added safeguard for rooms without occupied references: moderate scores (<0.8) are suppressed to "unknown" to prevent false positives; high scores (≥0.8) still report "occupied" for strong evidence.
+- Improved calibration status reporting: rooms with quality warnings now show "Calibrated (with warning)" status and include the warning in the detail field for visibility.
+- Persisted capture quality warnings across restarts so users see calibration issues until they are resolved.
 - Traceability and per-unit robustness: link evidence flags now name the winning channel (`feature_deviation`/`feature_spread`/`feature_persistence`/`feature_divergence`), noise floors and change scales are per measurement unit so LQI links are no longer scored on the dB scale, room scores flag `link_coverage_changed` when the reporting link count drifts outside 0.5–2× of what the baseline was learned on, room label transitions and capture outcomes are logged, `set_options` logs which keys changed, and diagnostics export an `options` block with the effective configuration.
 - The ThreadSense sidebar page now has an **Einstellungen** card: occupancy threshold, scan interval, auto-baseline, the diagnostics feed URL and the link→room mapping can be edited directly in the panel via the new `threadsense.set_options` service, which merges the values into the config-entry options and reloads the entry (entities are briefly unavailable). Room-area selection stays in the HA integration options.
 - Room evidence pipeline upgraded to `room-presence-v8`: per-link features now include a persistence channel (the fraction of recent samples beyond ~2 robust units, so a small steady shadow accumulates evidence), links whose route identity (`path_cost`, `rloc16`, `is_child`) changes discard their baseline and re-learn (`topology_changed` flag) instead of scoring mesh re-routes, and room aggregation subtracts the network-wide median raw link evidence as common mode when at least 8 links report (`common_mode_rejected` evidence flag) so disturbances that lift most links at once no longer read as room occupancy. Stored v7 calibrations are reset on upgrade — re-run the captures.
