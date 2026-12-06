@@ -148,13 +148,19 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
     def __init__(self, coordinator, entry, room_id: str, label: str):
         super().__init__(coordinator, entry, _entity_key(room_id, "score"), f"{label} score")
         self._room_id = room_id
+        self._history = []
 
     @property
     def native_value(self):
         room = self._data.get("rooms", {}).get(self._room_id)
         if not room or room.probability is None:
             return None
-        return round(room.probability * 100, 1)
+        value = round(room.probability * 100, 1)
+        # Track history for sparklines in the panel
+        self._history.append(value)
+        if len(self._history) > 20:
+            self._history = self._history[-20:]
+        return value
 
     @property
     def extra_state_attributes(self):
@@ -165,6 +171,7 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
                 "link_count": room.link_count if room else 0,
                 "basis": "unvalidated heuristic", "simulated": self._data.get("simulated", False),
                 "source_status": self._data.get("status"),
+                "history": self._history,
                 **_room_details(self.coordinator, self._data, self._room_id)}
 
 

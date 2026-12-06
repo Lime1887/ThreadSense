@@ -15,10 +15,18 @@ const LABELS = {
 
 const CONFIDENCE = {
   heuristic: "heuristische Schätzung",
-  model_v2_heuristic: "heuristische Schätzung",
+  model_v2_heuristic: "heuristische Schätzung",  // Legacy format
   low: "niedrig — begrenzte Link-Abdeckung",
   unavailable: "nicht verfügbar",
 };
+
+function confidenceLabel(confidence) {
+  // Handle both legacy "model_v2_heuristic" and new "heuristic_room-presence-v8" formats
+  if (confidence && confidence.startsWith("heuristic_")) {
+    return CONFIDENCE.heuristic;
+  }
+  return CONFIDENCE[confidence] || confidence || "unbekannt";
+}
 
 const KIND_TEXT = {
   empty: "Leerer Raum",
@@ -29,6 +37,183 @@ const CAPTURE_KIND_GUIDE = {
   empty: "Der Raum muss während der gesamten Aufzeichnung leer bleiben. Normale Hintergrundgeräusche sind okay.",
   occupied: "Eine Person sollte sich während der gesamten Aufzeichnung im Raum aufhalten und zwischen verschiedenen Stellen wechseln — auch Sitzen ist okay, aber Bewegung verbessert die Messung.",
 };
+
+// Reliability scoring based on calibration status
+function reliabilityScore(room) {
+  const cal = room.calibration?.attributes || {};
+  const st = room.stateSensor?.attributes || {};
+  const modelState = cal.model_state || st.model_state || "learning";
+  const baseline = cal.baseline_samples ?? st.baseline_samples ?? 0;
+  const minBaseline = cal.min_baseline ?? st.min_baseline ?? 30;
+  const occupied = cal.occupied_samples ?? st.occupied_samples ?? 0;
+  const hasOccupiedRef = cal.occupied_reference ?? st.occupied_reference ?? false;
+  const evalData = cal.eval || st.eval || {};
+  const referenceStatus = evalData.occupied_reference_status;
+  const separation = evalData.reference_separation;
+
+  let score = 0;
+  let maxScore = 100;
+  let factors = [];
+
+  // Baseline completeness (40 points)
+  if (baseline >= minBaseline) {
+    score += 40;
+    factors.push({ label: "Baseline vollständig", points: 40, max: 40 });
+  } else if (baseline > 0) {
+    const ratio = baseline / minBaseline;
+    const points = Math.round(40 * ratio);
+    score += points;
+    factors.push({ label: `Baseline ${baseline}/${minBaseline}`, points, max: 40 });
+  } else {
+    factors.push({ label: "Keine Baseline", points: 0, max: 40 });
+  }
+
+  // Occupied reference (30 points)
+  if (hasOccupiedRef && occupied >= minBaseline) {
+    score += 30;
+    factors.push({ label: "Belegt-Referenz vorhanden", points: 30, max: 30 });
+  } else if (hasOccupiedRef) {
+    const ratio = occupied / minBaseline;
+    const points = Math.round(30 * ratio);
+    score += points;
+    factors.push({ label: `Belegt-Referenz ${occupied}/${minBaseline}`, points, max: 30 });
+  } else {
+    factors.push({ label: "Keine Belegt-Referenz", points: 0, max: 30 });
+  }
+
+  // Reference quality (20 points)
+  if (referenceStatus === "usable" && separation >= 2.0) {
+    score += 20;
+    factors.push({ label: "Gute Referenz-Trennung", points: 20, max: 20 });
+  } else if (referenceStatus === "weak") {
+    score += 10;
+    factors.push({ label: "Schwache Referenz-Trennung", points: 10, max: 20 });
+  } else if (referenceStatus === "inverted") {
+    score += 0;
+    factors.push({ label: "Invertierte Referenz", points: 0, max: 20 });
+  } else {
+    factors.push({ label: "Keine Referenz-Evaluierung", points: 0, max: 20 });
+  }
+
+  // Model state (10 points)
+  if (modelState === "ready") {
+    score += 10;
+    factors.push({ label: "Modell bereit", points: 10, max: 10 });
+  } else if (modelState === "stale") {
+    score += 5;
+    factors.push({ label: "Modell veraltet", points: 5, max: 10 });
+  } else {
+    factors.push({ label: "Modell nicht bereit", points: 0, max: 10 });
+  }
+
+  // Quality warnings penalty
+  const hasWarning = cal.capture_quality_warning || st.capture_quality_warning;
+  if (hasWarning) {
+    score = Math.max(0, score - 15);
+    factors.push({ label: "Qualitätswarnung", points: -15, max: 0 });
+  }
+
+  return {
+    score: Math.min(100, Math.max(0, score)),
+    maxScore,
+    factors,
+    level: score >= 80 ? "excellent" : score >= 60 ? "good" : score >= 40 ? "fair" : score >= 20 ? "poor" : "unreliable",
+    label: score >= 80 ? "Hoch zuverlässig" : score >= 60 ? "Zuverlässig" : score >= 40 ? "Mäßig" : score >= 20 ? "Unzuverlässig" : "Sehr unzuverlässig"
+  };
+}
+
+function reliabilityBadge(reliability) {
+  const colors = {
+    excellent: "var(--success-color, #43a047)",
+    good: "var(--success-color, #66bb6a)",
+    fair: "var(--warning-color, #ef6c00)",
+    poor: "var(--warning-color, #ff9800)",
+    unreliable: "var(--error-color, #c62828)"
+  };
+  return `<span class="badge" style="background: ${colors[reliability.level]};">${esc(reliability.label)}</span>`;
+}
+
+function reliabilityBar(reliability) {
+  const percentage = (reliability.score / reliability.maxScore) * 100;
+  const color = reliability.level === "excellent" || reliability.level === "good" ? "var(--success-color, #43a047)" :
+                reliability.level === "fair" || reliability.level === "poor" ? "var(--warning-color, #ef6c00)" :
+                "var(--error-color, #c62828)";
+  return `<div class="reliability-bar">
+    <div class="reliability-fill" style="width: ${percentage}%; background: ${color};"></div>
+    <span class="reliability-text">${reliability.score}%</span>
+  </div>`;
+}
+
+function reliabilityDetails(reliability) {
+  return `<details class="reliability-details">
+    <summary>Zuverlässigkeits-Analyse</summary>
+    <div class="reliability-factors">
+      ${reliability.factors.map(f => `
+        <div class="factor ${f.points < 0 ? 'negative' : ''}">
+          <span class="factor-label">${esc(f.label)}</span>
+          <span class="factor-points">${f.points > 0 ? '+' : ''}${f.points}/${f.max}</span>
+        </div>
+      `).join('')}
+    </div>
+  </details>`;
+}
+
+// Simple sparkline graph for score history
+function scoreSparkline(room) {
+  const scoreSensor = room.scoreSensor;
+  if (!scoreSensor || !scoreSensor.attributes?.history) return "";
+
+  const history = scoreSensor.attributes.history.slice(-20); // Last 20 points
+  if (history.length < 2) return "";
+
+  const width = 120;
+  const height = 30;
+  const padding = 2;
+
+  // History is now a simple array of numbers
+  const values = history.filter(v => v !== null && v !== undefined && !isNaN(v));
+  if (values.length < 2) return "";
+
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = max - min || 1;
+
+  const points = values.map((v, i) => {
+    const x = padding + (i / (values.length - 1)) * (width - 2 * padding);
+    const y = height - padding - ((v - min) / range) * (height - 2 * padding);
+    return `${x},${y}`;
+  }).join(' ');
+
+  return `<svg class="sparkline" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <polyline points="${points}" fill="none" stroke="var(--primary-color, #03a9f4)" stroke-width="1.5"/>
+  </svg>`;
+}
+
+// Gauge chart for current score
+function scoreGauge(scoreValue) {
+  if (scoreValue === null) return "";
+
+  const percentage = scoreValue;
+  const radius = 40;
+  const circumference = 2 * Math.PI * radius;
+  const strokeDasharray = circumference;
+  const strokeDashoffset = circumference - (percentage / 100) * circumference;
+
+  const color = percentage >= 70 ? "var(--error-color, #c62828)" :
+                percentage >= 50 ? "var(--warning-color, #ef6c00)" :
+                percentage >= 30 ? "var(--warning-color, #ff9800)" :
+                "var(--success-color, #43a047)";
+
+  return `<div class="gauge-container">
+    <svg class="gauge" width="100" height="100" viewBox="0 0 100 100">
+      <circle cx="50" cy="50" r="${radius}" fill="none" stroke="var(--divider-color, #333)" stroke-width="8"/>
+      <circle cx="50" cy="50" r="${radius}" fill="none" stroke="${color}" stroke-width="8"
+              stroke-dasharray="${strokeDasharray}" stroke-dashoffset="${strokeDashoffset}"
+              stroke-linecap="round" transform="rotate(-90 50 50)"/>
+      <text x="50" y="50" text-anchor="middle" dy=".3em" class="gauge-text">${percentage.toFixed(0)}%</text>
+    </svg>
+  </div>`;
+}
 
 function esc(value) {
   return String(value ?? "")
@@ -199,6 +384,8 @@ function evidenceText(room) {
     occupied_reference: "Belegt-Referenz aktiv",
     weak_reference_separation: "schwache Trennung leer/belegt",
     inverted_occupied_reference: "invertierte Belegt-Referenz",
+    inverted_occupied_reference_ignored: "invertierte Belegt-Referenz ignoriert",
+    occupied_label_suppressed_no_reference: "Belegt-Label unterdrückt (keine Referenz)",
     no_score_headroom: "kein Bewertungs-Spielraum",
     model_state_ready: "",
     model_state_learning: "",
@@ -211,6 +398,68 @@ function evidenceText(room) {
     .join("; ");
 }
 
+function decisionExplanation(room) {
+  const st = room.stateSensor?.attributes || {};
+  const evalData = st.eval || {};
+  const cal = room.calibration?.attributes || {};
+
+  if (!evalData.value && !cal.baseline_samples) return "";
+
+  const parts = [];
+
+  // Current evaluation
+  if (evalData.value !== undefined) {
+    parts.push(`Aktueller Messwert: ${evalData.value.toFixed(3)}`);
+  }
+
+  // Baseline comparison
+  if (evalData.baseline_median !== undefined) {
+    parts.push(`Baseline-Median: ${evalData.baseline_median.toFixed(3)}`);
+    if (evalData.baseline_spread !== undefined) {
+      parts.push(`Baseline-Streuung: ±${evalData.baseline_spread.toFixed(3)}`);
+    }
+  }
+
+  // Decision boundary
+  if (evalData.decision_boundary !== undefined) {
+    parts.push(`Entscheidungsgrenze: ${evalData.decision_boundary.toFixed(3)}`);
+  }
+
+  // Reference status
+  if (evalData.occupied_reference_status) {
+    const statusMap = {
+      usable: "verwendbar",
+      weak: "schwach",
+      inverted: "invertiert",
+      missing: "fehlend"
+    };
+    parts.push(`Referenz-Status: ${statusMap[evalData.occupied_reference_status] || evalData.occupied_reference_status}`);
+  }
+
+  // Separation
+  if (evalData.reference_separation !== undefined && evalData.reference_separation !== null) {
+    parts.push(`Referenz-Trennung: ${evalData.reference_separation.toFixed(2)}σ`);
+  }
+
+  // Score logit
+  if (evalData.score_logit !== undefined) {
+    parts.push(`Score-Logit: ${evalData.score_logit.toFixed(2)}`);
+  }
+
+  // Candidate label
+  if (evalData.candidate_label) {
+    const labelMap = { occupied: "belegt", clear: "frei", unknown: "unbekannt" };
+    parts.push(`Kandidaten-Label: ${labelMap[evalData.candidate_label] || evalData.candidate_label}`);
+  }
+
+  // Link coverage
+  if (evalData.baseline_links !== undefined || evalData.evidence_links !== undefined) {
+    parts.push(`Links: ${evalData.evidence_links || 0}/${evalData.baseline_links || 0}`);
+  }
+
+  return parts.join(" · ");
+}
+
 function roomCard(hass, room, roomId) {
   const label = roomId === "unassigned" ? "Nicht zugeordnete Links" : roomLabel(room, roomId);
   const status = roomStatus(room);
@@ -219,9 +468,14 @@ function roomCard(hass, room, roomId) {
   const scoreValue = score?.state !== null && score?.state !== undefined && score.state !== "unknown" && score.state !== "unavailable"
     ? Number(score.state) : null;
   const labelText = LABELS[st.label] || st.label || LABELS.unknown;
-  const confidence = CONFIDENCE[st.confidence] || st.confidence || "";
+  const confidence = confidenceLabel(st.confidence);
   const linkCount = st.link_count ?? 0;
   const ev = evidenceText(room);
+  const reliability = reliabilityScore(room);
+  const explanation = decisionExplanation(room);
+  const sparkline = scoreSparkline(room);
+  const gauge = scoreGauge(scoreValue);
+
   const buttons = (room.buttons || []).slice().sort((a, b) =>
     ["empty", "occupied", "abort", "weights", "reset"].indexOf(a.attributes.calibration)
     - ["empty", "occupied", "abort", "weights", "reset"].indexOf(b.attributes.calibration));
@@ -251,9 +505,19 @@ function roomCard(hass, room, roomId) {
     : statusGuide(room, status);
 
   const scoreHtml = scoreValue !== null
-    ? `<div class="score"><span class="score-num">${scoreValue.toFixed(0)}&nbsp;%</span>
-       <span class="score-label">${esc(labelText)}</span></div>`
-    : `<div class="score"><span class="score-label">${esc(labelText)}</span></div>`;
+    ? `<div class="score-display">
+       ${gauge}
+       <div class="score-info">
+         <div class="score-num">${scoreValue.toFixed(0)}&nbsp;%</div>
+         <div class="score-label">${esc(labelText)}</div>
+         ${sparkline}
+       </div>
+     </div>`
+    : `<div class="score-display">
+       <div class="score-info">
+         <div class="score-label">${esc(labelText)}</div>
+       </div>
+     </div>`;
 
   const details = [
     linkCount ? `Links: ${linkCount}` : "",
@@ -271,13 +535,19 @@ function roomCard(hass, room, roomId) {
   return `<section class="card room">
     <header class="room-head">
       <h2>${esc(label)}</h2>
-      ${statusBadge(status)}
+      <div class="status-badges">
+        ${statusBadge(status)}
+        ${reliabilityBadge(reliability)}
+      </div>
     </header>
     ${scoreHtml}
+    ${reliabilityBar(reliability)}
     <p class="guide">${esc(guide)}</p>
+    ${explanation ? `<details class="explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono">${esc(explanation)}</p></details>` : ""}
     ${ev ? `<p class="evidence">${esc(ev)}</p>` : ""}
     <p class="meta">${esc(details)}</p>
     ${topLinks ? `<details class="tech"><summary>Stärkste Links</summary><p class="mono">${topLinks}</p></details>` : ""}
+    ${reliabilityDetails(reliability)}
     <div class="actions">${buttonHtml}</div>
   </section>`;
 }
@@ -338,33 +608,59 @@ function settingsCard(quality, draft, status, saving) {
   const areasText = areas.length ? areas.join(", ") : "–";
   const statusHtml = status && (Date.now() - status.ts < 60000)
     ? `<p class="${status.ok ? "guide" : "warn-text"}">${esc(status.text)}</p>` : "";
+
   return `<section class="card" id="ts-settings">
     <h2>Einstellungen</h2>
     ${quality ? "" : '<p class="meta">Optionen können gerade nicht gelesen werden — evtl. lädt die Integration neu.</p>'}
     <p class="guide">Speichern schreibt die Optionen in den Konfigurationseintrag; die Integration wird danach neu geladen — Entitäten sind kurz nicht verfügbar. Die Raumauswahl bleibt in den HA-Integrationsoptionen.</p>
-    <div class="fields">
-      <label class="field"><span>Belegungs-Schwelle (0,3–0,9)</span>
-        <input type="number" min="0.3" max="0.9" step="0.05" inputmode="decimal"
-          data-setting="occupied_threshold" value="${esc(threshold)}"></label>
-      <label class="field"><span>Abfrageintervall (Sekunden, 2–3600)</span>
-        <input type="number" min="2" max="3600" step="1" inputmode="numeric"
-          data-setting="scan_interval" value="${esc(interval)}"></label>
-      <label class="field check"><input type="checkbox" data-setting="auto_baseline" ${autoBaseline ? "checked" : ""}>
-        <span>Auto-Baseline: Leer kalibrieren, wenn learning</span></label>
-      <label class="field check"><input type="checkbox" data-setting="adaptive_baseline" ${adaptiveBaseline ? "checked" : ""}>
-        <span>Adaptive Baseline: Leer-Referenz driftet langsam mit (nur In-Band-Samples)</span></label>
-      <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder binary_sensor.y)</span></span>
-        <input type="text" data-setting="away_entity" value="${esc(awayEntity)}"
-          placeholder="person.max"></label>
-      ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
-        <input type="text" data-setting="diagnostics_url" value="${esc(feedUrl)}"
-          placeholder="http://…/feed.json"></label>` : ""}
-      <label class="field"><span>Link→Raum-Zuordnung <span class="meta-inline">(eine Zeile: <span class="mono">link_id = raum</span>)</span></span>
-        <textarea rows="4" data-setting="link_rooms">${esc(linkRooms)}</textarea></label>
-      <div class="field"><span>Räume (schreibgeschützt)</span>
-        <p class="meta mono">${esc(areasText)}</p>
-        <p class="meta">Die Auswahl der überwachten Bereiche bleibt in den HA-Integrationsoptionen.</p></div>
+
+    <div class="settings-grid">
+      <div class="settings-section">
+        <h3>Erkennung</h3>
+        <div class="fields">
+          <label class="field"><span>Belegungs-Schwelle (0,3–0,9)</span>
+            <input type="number" min="0.3" max="0.9" step="0.05" inputmode="decimal"
+              data-setting="occupied_threshold" value="${esc(threshold)}"></label>
+          <label class="field"><span>Abfrageintervall (Sekunden, 2–3600)</span>
+            <input type="number" min="2" max="3600" step="1" inputmode="numeric"
+              data-setting="scan_interval" value="${esc(interval)}"></label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Baseline-Lernen</h3>
+        <div class="fields">
+          <label class="field check"><input type="checkbox" data-setting="auto_baseline" ${autoBaseline ? "checked" : ""}>
+            <span>Auto-Baseline: Leer kalibrieren, wenn learning</span></label>
+          <label class="field check"><input type="checkbox" data-setting="adaptive_baseline" ${adaptiveBaseline ? "checked" : ""}>
+            <span>Adaptive Baseline: Leer-Referenz driftet langsam mit (nur In-Band-Samples)</span></label>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Kontext</h3>
+        <div class="fields">
+          <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder binary_sensor.y)</span></span>
+            <input type="text" data-setting="away_entity" value="${esc(awayEntity)}"
+              placeholder="person.max"></label>
+          ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
+            <input type="text" data-setting="diagnostics_url" value="${esc(feedUrl)}"
+              placeholder="http://…/feed.json"></label>` : ""}
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Raum-Zuordnung</h3>
+        <div class="fields">
+          <label class="field"><span>Link→Raum-Zuordnung <span class="meta-inline">(eine Zeile: <span class="mono">link_id = raum</span>)</span></span>
+            <textarea rows="4" data-setting="link_rooms">${esc(linkRooms)}</textarea></label>
+          <div class="field"><span>Räume (schreibgeschützt)</span>
+            <p class="meta mono">${esc(areasText)}</p>
+            <p class="meta">Die Auswahl der überwachten Bereiche bleibt in den HA-Integrationsoptionen.</p></div>
+        </div>
+      </div>
     </div>
+
     <div class="actions"><button class="action" data-action="save-settings" ${saving ? "disabled" : ""}>${saving ? "Speichern …" : "Speichern"}</button></div>
     ${statusHtml}
   </section>`;
@@ -512,7 +808,7 @@ class ThreadsensePanel extends HTMLElement {
 
     this.shadowRoot.innerHTML = `
       <style>
-        :host { display: block; padding: 16px; max-width: 960px; color: var(--primary-text-color, #ddd); }
+        :host { display: block; padding: 16px; max-width: 1200px; color: var(--primary-text-color, #ddd); }
         h1 { font-size: 1.4rem; margin: 0 0 4px; }
         .sub { color: var(--secondary-text-color, #999); margin-bottom: 16px; }
         .grid { display: grid; gap: 16px; }
@@ -523,10 +819,12 @@ class ThreadsensePanel extends HTMLElement {
           padding: 16px;
         }
         .card h2 { font-size: 1.05rem; margin: 0 0 8px; }
+        .card h3 { font-size: 0.95rem; margin: 12px 0 8px; color: var(--primary-color, #03a9f4); }
         .card ul { margin: 8px 0; padding-left: 20px; }
         .card li { margin-bottom: 6px; }
         .room-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
         .room-head h2 { margin: 0; }
+        .status-badges { display: flex; gap: 8px; align-items: center; }
         .badge {
           display: inline-block; padding: 2px 10px; border-radius: 999px;
           font-size: 0.78rem; background: var(--badge-color, #444); color: #fff;
@@ -534,9 +832,35 @@ class ThreadsensePanel extends HTMLElement {
         .badge.ok { background: var(--success-color, #43a047); }
         .badge.warn { background: var(--warning-color, #ef6c00); }
         .badge.error { background: var(--error-color, #c62828); }
-        .score { display: flex; align-items: baseline; gap: 10px; margin: 8px 0 4px; }
+        .score-display { display: flex; align-items: center; gap: 16px; margin: 12px 0; }
+        .score-info { flex: 1; }
         .score-num { font-size: 1.6rem; font-weight: 600; }
         .score-label { font-size: 1rem; }
+        .gauge-container { flex-shrink: 0; }
+        .gauge { transform: rotate(-90deg); }
+        .gauge-text { font-size: 12px; font-weight: 600; fill: var(--primary-text-color, #ddd); }
+        .sparkline { margin-top: 4px; opacity: 0.8; }
+        .reliability-bar {
+          position: relative; height: 24px; background: var(--divider-color, #333);
+          border-radius: 12px; margin: 8px 0; overflow: hidden;
+        }
+        .reliability-fill {
+          height: 100%; border-radius: 12px; transition: width 0.3s ease;
+        }
+        .reliability-text {
+          position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+          font-size: 0.75rem; font-weight: 600; color: var(--primary-text-color, #fff);
+          text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+        }
+        .reliability-details { margin-top: 8px; font-size: 0.85rem; }
+        .reliability-factors { margin-top: 8px; }
+        .factor {
+          display: flex; justify-content: space-between; padding: 4px 0;
+          border-bottom: 1px solid var(--divider-color, #333);
+        }
+        .factor.negative .factor-points { color: var(--error-color, #c62828); }
+        .factor-label { color: var(--secondary-text-color, #bbb); }
+        .factor-points { font-weight: 600; }
         .guide { color: var(--secondary-text-color, #bbb); margin: 6px 0; }
         .evidence { color: var(--warning-color, #ef6c00); font-size: 0.9rem; margin: 4px 0; }
         .meta { color: var(--secondary-text-color, #999); font-size: 0.85rem; margin: 4px 0; }
@@ -545,15 +869,33 @@ class ThreadsensePanel extends HTMLElement {
         .action {
           background: var(--primary-color, #03a9f4); color: #fff; border: 0;
           border-radius: var(--ha-button-border-radius, 8px); padding: 8px 14px;
-          font-size: 0.9rem; cursor: pointer;
+          font-size: 0.9rem; cursor: pointer; transition: all 0.2s;
         }
+        .action:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
+        .action:active:not(:disabled) { transform: translateY(0); }
         .action.occupied, .action.weights { background: var(--warning-color, #ef6c00); }
         .action.abort, .action.reset { background: var(--error-color, #c62828); }
         .action:disabled { opacity: 0.45; cursor: default; }
-        details.tech { margin-top: 8px; font-size: 0.85rem; }
+        details.tech, details.explanation, details.reliability-details {
+          margin-top: 8px; font-size: 0.85rem;
+        }
+        details.tech summary, details.explanation summary, details.reliability-details summary {
+          cursor: pointer; color: var(--primary-color, #03a9f4); user-select: none;
+        }
+        details.tech summary:hover, details.explanation summary:hover, details.reliability-details summary:hover {
+          text-decoration: underline;
+        }
         .warn-text { color: var(--warning-color, #ef6c00); }
         .empty { color: var(--secondary-text-color, #999); padding: 24px; text-align: center; }
-        .fields { display: grid; gap: 12px; margin: 10px 0; }
+        .settings-grid {
+          display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+          gap: 16px; margin: 16px 0;
+        }
+        .settings-section {
+          background: var(--secondary-background-color, #161b22);
+          border-radius: 8px; padding: 12px;
+        }
+        .fields { display: grid; gap: 12px; }
         .field > span { display: block; font-size: 0.85rem; color: var(--secondary-text-color, #bbb); margin-bottom: 4px; }
         .field input[type="number"], .field input[type="text"], .field textarea {
           width: 100%; box-sizing: border-box; padding: 8px; border-radius: 8px;

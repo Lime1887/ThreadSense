@@ -745,4 +745,4 @@ async def test_boundary_only_room_reports_low_confidence(tmp_path):
 
     coordinator._link_signals["matter-1:a"]["link_scope"] = "intra_room"
     rooms = coordinator._apply_room_models({"kitchen": raw}, eligible=True)
-    assert rooms["kitchen"].confidence == "model_v2_heuristic"
+    assert rooms["kitchen"].confidence.startswith("heuristic_")

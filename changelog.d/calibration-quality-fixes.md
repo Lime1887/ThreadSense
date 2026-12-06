@@ -1,0 +1,5 @@
+- Fixed inverted occupied reference handling: rooms where occupied captures show LOWER RF evidence than empty baseline (physically impossible for presence detection) now trigger explicit quality warnings, ignore the inverted reference for scoring, and use a more conservative decision boundary.
+- Added capture quality validation: weak separation (<2.0 robust SDs) and inverted references now surface warnings in calibration status with actionable guidance for re-capture.
+- Added safeguard for rooms without occupied references: moderate scores (<0.8) are suppressed to "unknown" to prevent false positives; high scores (≥0.8) still report "occupied" for strong evidence.
+- Improved calibration status reporting: rooms with quality warnings now show "Calibrated (with warning)" status and include the warning in the detail field for visibility.
+- Persisted capture quality warnings across restarts so users see calibration issues until they are resolved.

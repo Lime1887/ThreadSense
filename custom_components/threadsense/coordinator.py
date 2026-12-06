@@ -582,6 +582,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       # here until a caller opts in via
                       # ``apply_pending_link_weights``.
                       "pending_link_weights": m.pending_link_weights,
+                      # Capture quality warning if the last capture had issues
+                      "capture_quality_warning": getattr(m, "_capture_quality_warning", None),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
         return states
 
@@ -869,7 +871,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 # leakage, so a real score is reported with low confidence
                 # rather than the usual heuristic grade.
                 confidence=("low" if room_id in boundary_only
-                            and out["confidence"] == "model_v2_heuristic"
+                            and out["confidence"].startswith("heuristic_")
                             else out["confidence"]),
                 link_count=raw.link_count if raw else 0,
                 data_quality=quality,

@@ -1,0 +1,5 @@
+- Fixed model version naming inconsistency: confidence field now uses `heuristic_{MODEL_VERSION}` format instead of legacy `model_v2_heuristic`, ensuring consistency with the actual model version.
+- Added validation metrics infrastructure (`core/validation.py`): compute AUC, accuracy, balanced accuracy, precision, recall, F1, and MCC for evaluating room presence model performance against reference labels.
+- Added temporal split functionality to prevent data leakage in validation: `temporal_split()` and `evaluate_room()` support time-based train/test separation.
+- Added comprehensive validation tests covering perfect/random classifiers, imbalanced data, edge cases, and temporal splitting.
+- Created signal direction analysis documentation (`docs/SIGNAL_DIRECTION_ANALYSIS.md`) explaining why certain rooms show inverted RF behavior and architectural considerations for improvement.

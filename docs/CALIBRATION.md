@@ -53,3 +53,40 @@ If diagnostics are stale, too sparse, unsupported or topologically unstable, pub
 ## Evaluation before claims
 
 Measure per-area presence precision/recall, false-state events per hour, transition latency, unknown coverage, adjacent-area leakage and stability across days. Include present-but-still periods, pets where relevant, doors, HVAC, route changes, endpoint outages and reboots. Split calibration and held-out evaluation by time. Do not produce activity or person identity classifications.
+
+## Panel interface and reliability scoring
+
+The ThreadSense sidebar panel provides visual feedback for calibration status and model reliability.
+
+**Reliability scoring**
+
+Each room displays a reliability percentage (0-100%) calculated from:
+
+- **Baseline completeness** (40 points): proportion of required baseline samples collected
+- **Occupied reference** (30 points): availability and completeness of occupied-state calibration
+- **Reference quality** (20 points): separation between empty and occupied references; inverted or weak references score lower
+- **Model state** (10 points): whether the model is ready, learning, or stale
+- **Quality warnings** (-15 points penalty): inverted references, weak separation, or missing references reduce the score
+
+Reliability levels: Excellent (80%+), Good (60%+), Fair (40%+), Poor (20%+), Unreliable (<20%).
+
+**Decision explanations**
+
+Each room card includes an expandable "Entscheidungs-Erklärung" (decision explanation) panel showing:
+
+- Current measurement value and baseline statistics
+- Decision boundary and score logit
+- Reference status (usable/weak/inverted/missing) and separation metrics
+- Candidate label and link coverage
+
+This transparency helps users understand why a room shows a particular state and identify calibration issues.
+
+**Score visualization**
+
+- Circular gauge showing current score percentage
+- Sparkline graph of last 20 score values for trend analysis
+- Color-coded reliability bar with percentage
+
+**Settings organization**
+
+Settings are grouped into logical sections: Detection (threshold, interval), Baseline learning (auto/adaptive), Context (away entity, feed URL), and Room mapping.

@@ -125,6 +125,7 @@ class RoomPresenceModel:
     _away_learning: bool = field(default=False, init=False)
     _away_outlier_streak: int = field(default=0, init=False)
     _baseline_links: int = field(default=0, init=False)
+    _capture_quality_warning: str | None = field(default=None, init=False, repr=False)
     last_eval: dict | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -147,6 +148,7 @@ class RoomPresenceModel:
             raise ValueError("kind must be 'empty' or 'occupied'")
         self._clear_session()
         self._reset_label()
+        self._capture_quality_warning = None  # Clear previous warning on new capture
         self.state = "capturing"
         self.capture_kind = kind
         self._capture_remaining = self.min_baseline
@@ -162,13 +164,22 @@ class RoomPresenceModel:
         if kind == "empty":
             self._baseline, self._link_empty = reference, links
             self._baseline_links = len(links)
+            # Empty capture clears any previous warning
+            self._capture_quality_warning = None
         else:
             self._occupied, self._link_occupied = reference, links
+        # Validate capture quality after commit (only for occupied captures)
+        quality_warning = self._validate_capture_quality(kind, self._reference()) if kind == "occupied" else None
+        if quality_warning:
+            self.last_reason = f"{kind}_capture_complete_with_warning"
+            # Store warning for diagnostics (will be picked up by room_model_states)
+            self._capture_quality_warning = quality_warning
         self._clear_session()
         self._reset_label()
         self._ineligible_streak = 0
         self.state = "ready" if self.baseline_ready else "learning"
-        self.last_reason = f"{kind}_capture_complete"
+        if not quality_warning:
+            self.last_reason = f"{kind}_capture_complete"
 
     def abort_capture(self) -> None:
         if self.state != "capturing":
@@ -201,6 +212,7 @@ class RoomPresenceModel:
         self._reset_label()
         self._ineligible_streak = 0
         self._away_outlier_streak = 0
+        self._capture_quality_warning = None
         self.state = "learning"
         self.last_reason = "reset"
 
@@ -398,6 +410,23 @@ class RoomPresenceModel:
             return med_o, separation, "inverted"
         return med_o, separation, "usable" if separation >= MIN_OCCUPIED_SEPARATION else "weak"
 
+    def _validate_capture_quality(self, kind: str, reference: tuple[float | None, float | None, str]) -> str | None:
+        """Return warning message if capture quality is suspect, else None."""
+        if kind != "occupied":
+            return None
+        _, separation, status = reference
+        if status == "inverted":
+            return ("Occupied reference shows LOWER RF evidence than empty baseline. "
+                    "This is physically inverted - presence should increase RF disturbance. "
+                    "Possible causes: capture contamination (room not truly empty during baseline), "
+                    "interference from outside sources, or network topology issues. "
+                    "Re-capture with strict empty baseline and verify no movement during capture.")
+        if status == "weak":
+            return (f"Occupied reference separation is weak ({separation:.2f} < {MIN_OCCUPIED_SEPARATION}). "
+                    "Detection reliability may be poor. Consider re-capturing with more movement "
+                    "or check for environmental interference.")
+        return None
+
     def _score(self, value: float, *, link_count: int | None = None) -> dict:
         center, mad = _stats(self._baseline)
         scale = max(MIN_SCORE_SCALE, MAD_SCALE * mad)
@@ -408,11 +437,26 @@ class RoomPresenceModel:
                 and not LINK_COVERAGE_RATIO[0] <= link_count / self._baseline_links
                 <= LINK_COVERAGE_RATIO[1]):
             evidence.append("link_coverage_changed")
+        # Only use occupied reference for boundary if it's usable, not inverted or weak
         if reference == "usable" and occupied_center is not None:
             boundary = max(boundary, (center + occupied_center) / 2)
             evidence.append("occupied_reference")
+        elif reference == "inverted":
+            # Inverted reference: occupied shows LOWER evidence than empty.
+            # This is physically impossible for presence detection, so we:
+            # 1. Ignore the occupied reference for scoring
+            # 2. Add explicit warning evidence
+            # 3. Use a more conservative boundary (higher threshold)
+            evidence.append("inverted_occupied_reference_ignored")
+            # Increase boundary by 50% to be more conservative with inverted refs
+            boundary = boundary * 1.5
+        elif reference == "weak":
+            evidence.append("weak_reference_separation")
         elif reference != "missing":
-            evidence.append("weak_reference_separation" if reference == "weak" else "inverted_occupied_reference")
+            evidence.append("inverted_occupied_reference")
+        # Safeguard: rooms without occupied reference should be cautious about "occupied" labels.
+        # Only suppress moderate scores (<0.8) to avoid false positives; allow high scores to pass.
+        no_occupied_ref = reference == "missing"
         threshold_logit = _logit(self.threshold)
         boundary = max(center + MIN_EFFECT, boundary + scale * (threshold_logit - _logit(0.55)))
         if boundary > 1:
@@ -425,6 +469,11 @@ class RoomPresenceModel:
         bounded_z = max(-700.0, min(700.0, z))
         score = 1 / (1 + exp(-bounded_z))
         candidate = "occupied" if margin >= 0 else "clear"
+        # Apply safeguard: suppress "occupied" label for rooms without occupied reference
+        # only for moderate scores. High scores (>0.8) indicate strong evidence and should pass.
+        if no_occupied_ref and candidate == "occupied" and score < 0.8:
+            candidate = "unknown"
+            evidence.append("occupied_label_suppressed_no_reference")
         if boundary > 1:
             self._reset_label()
             label = "unknown"
@@ -455,7 +504,7 @@ class RoomPresenceModel:
 
     def _result(self, score: float | None, label: str, evidence: tuple[str, ...]) -> dict:
         return {"probability": score, "label": label,
-                "confidence": "model_v2_heuristic" if score is not None else "unavailable",
+                "confidence": f"heuristic_{MODEL_VERSION}" if score is not None else "unavailable",
                 "model_state": self.state, "model_version": MODEL_VERSION, "evidence": evidence}
 
     def to_dict(self) -> dict:
@@ -470,7 +519,8 @@ class RoomPresenceModel:
                 "baseline_links": self._baseline_links,
                 "link_weights": dict(self._link_weights),
                 "link_empty": {k: list(v) for k, v in self._link_empty.items()},
-                "link_occupied": {k: list(v) for k, v in self._link_occupied.items()}}
+                "link_occupied": {k: list(v) for k, v in self._link_occupied.items()},
+                "capture_quality_warning": self._capture_quality_warning}
 
     @classmethod
     def from_dict(cls, data: dict) -> RoomPresenceModel:
@@ -535,6 +585,9 @@ class RoomPresenceModel:
             model._baseline_links = 0
         model.state = "ready" if model.baseline_ready else "learning"
         model.last_reason = str(data.get("last_reason") or "restored")[:200]
+        # Restore capture quality warning if present
+        warning = data.get("capture_quality_warning")
+        model._capture_quality_warning = str(warning)[:500] if warning else None
         return model
 
 
@@ -543,11 +596,14 @@ def capture_status(model_state: dict) -> dict:
     state = model_state.get("state", "learning")
     kind = model_state.get("capture_kind") or "empty"
     reason = str(model_state.get("last_reason") or "")
+    quality_warning = model_state.get("capture_quality_warning")
     last_result = None
     if "recalibrate" in reason:
         last_result = "recalibration_required"
     elif "partial_coverage" in reason:
         last_result = "capture_finished_partial_coverage"
+    elif "with_warning" in reason:
+        last_result = "capture_finished_with_warning"
     elif reason.endswith("capture_complete"):
         last_result = "capture_finished"
     elif reason == "capture_aborted":
@@ -579,7 +635,10 @@ def capture_status(model_state: dict) -> dict:
         detail = f"baseline {model_state.get('baseline_samples', 0)} samples"
         if model_state.get("occupied_reference"):
             detail += f" · occupied reference {model_state.get('occupied_samples', 0)} samples"
-        return {**result, "status": "Calibrated", "detail": detail}
+        if quality_warning:
+            detail += f" · ⚠️ {quality_warning[:100]}..."
+        return {**result, "status": "Calibrated" if not quality_warning else "Calibrated (with warning)",
+                "detail": detail, "instruction": quality_warning or ""}
     if state == "stale":
         return {**result, "status": "Stale: insufficient fresh data",
                 "instruction": "Check that the room's Thread devices are reachable."}
