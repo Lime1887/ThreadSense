@@ -29,7 +29,7 @@ from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
                                 WIFI_DIAGNOSTICS_ATTRIBUTES,
                                 WIFI_NETWORK_DIAGNOSTICS_CLUSTER,
                                 MatterNeighborReader, MatterNodeSnapshot,
-                                _ext_key, cluster_attribute_path, observer_id)
+                                cluster_attribute_path, observer_id)
 from .collectors.neighbors import parse_feed_payload
 from .config_flow import valid_feed_url
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
@@ -43,6 +43,7 @@ from .core.rooms import (configured_room_ids, entity_rooms, entry_value,
                          normalize_room_id, resolve_link_room,
                          room_link_assignments)
 from .core.samples import RoomState
+from .core.thread_diagnostics import normalize_ext_address
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1558,10 +1559,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         ext_to_node = {}
         for node_id, identity in self._node_identity.items():
             for candidate in identity.get("ext_candidates") or []:
-                ext_to_node.setdefault(candidate, node_id)
+                canonical = normalize_ext_address(candidate)
+                if canonical is not None:
+                    ext_to_node.setdefault(canonical, node_id)
         for link, room in link_rooms.items():
             entry = self._link_signals.setdefault(link, {})
-            target_node = ext_to_node.get(_ext_key(link_ext.get(link)))
+            raw_ext = link_ext.get(link)
+            target_node = ext_to_node.get(
+                normalize_ext_address(raw_ext) or str(raw_ext))
             target_room = (observer_rooms.get(observer_id(target_node))
                            if target_node is not None else None)
             if room == UNASSIGNED_ROOM:

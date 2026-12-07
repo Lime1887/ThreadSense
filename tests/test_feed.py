@@ -41,15 +41,18 @@ def test_parse_feed_payload_skips_rows_without_measurements():
     assert parse_feed_payload([node], timestamp=TS) == []
 
 
-def test_parse_feed_payload_carries_router_link_metrics():
+def test_parse_feed_payload_ignores_route_only_fields():
+    # PathCost/LQIIn/LQIOut are RouteTableStruct fields (forwarding state),
+    # not NeighborTable measurements; a feed row carrying them must not
+    # fabricate neighbor metadata from them.
     node = _node(rows=[{"ExtAddress": "aa", "LastRssi": -64, "Age": 3,
                         "LinkQualityIn": 3, "LinkQualityOut": 2, "PathCost": 1}])
     samples = parse_feed_payload([node], timestamp=TS)
     assert len(samples) == 1
     meta = samples[0].metadata
-    assert meta["link_quality_in"] == 3.0
-    assert meta["link_quality_out"] == 2.0
-    assert meta["path_cost"] == 1.0
+    assert "link_quality_in" not in meta
+    assert "link_quality_out" not in meta
+    assert "path_cost" not in meta
 
 
 def test_parse_feed_payload_marks_stale_rows():

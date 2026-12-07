@@ -23,31 +23,33 @@ def _row(ext=0x1122334455667788, last=-62, avg=-63, lqi=3, age=4, link_fc=100, m
 def test_neighbor_rows_maps_tags_and_sdk_names():
     rows = neighbor_rows([_row(), {"extAddress": 7, "lastRssi": -70, "lqi": 2},
                           {0: 9, 7: -71}])
-    assert rows[0]["ExtAddress"] == 0x1122334455667788
-    assert rows[0]["LastRssi"] == -62 and rows[0]["AverageRssi"] == -63
-    assert rows[0]["LQI"] == 3 and rows[0]["Age"] == 4
+    assert rows is not None and len(rows) == 3
+    first = rows[0]
+    # ExtAddress is normalized to the canonical 16-hex form before use.
+    assert first.ext_address == "1122334455667788"
+    assert first.rssi_last_dbm == -62 and first.rssi_avg_dbm == -63
+    assert first.lqi == 3 and first.age_seconds == 4
     # Full NeighborTableStruct coverage: error rates, RLOC16 and device flags.
-    assert rows[0]["Rloc16"] == 0x1800
-    assert rows[0]["MessageErrorRate"] == 0
-    assert rows[0]["RxOnWhenIdle"] is True and rows[0]["IsChild"] is False
-    assert rows[1] == {"ExtAddress": 7, "LastRssi": -70, "LQI": 2}
-    assert rows[2] == {"ExtAddress": 9, "LastRssi": -71}
+    assert first.rloc16 == 0x1800
+    assert first.frame_error_rate == 0 and first.message_error_rate == 0
+    assert first.rx_on_when_idle is True and first.is_child is False
+    assert first.link_frame_counter == 100 and first.mle_frame_counter == 10
+    assert rows[1].ext_address == "0000000000000007"
+    assert rows[1].rssi_last_dbm == -70 and rows[1].lqi == 2
+    assert rows[2].ext_address == "0000000000000009"
+    assert rows[2].rssi_last_dbm == -71
 
 
-def test_route_rows_and_merge_route_metrics():
-    from custom_components.threadsense.collectors.matter import merge_route_metrics, route_rows
+def test_route_table_is_counted_for_coverage_but_never_sampled():
+    # RouteTableStruct (pathCost, LQIIn/LQIOut, nextHop) describes forwarding
+    # state, not a direct link measurement: it feeds diagnostics counters
+    # only and must not enrich or fabricate neighbor rows.
+    from custom_components.threadsense.collectors.matter import route_row_count
 
-    routes = route_rows([{"0": 0x1122334455667788, "1": 0x1800, "2": 3, "3": 1,
-                          "4": 2, "5": 200, "6": 180, "7": 9, "8": True}])
-    assert routes[0]["PathCost"] == 2 and routes[0]["LQIIn"] == 200
-    neighbors = neighbor_rows([_row()])
-    merged = merge_route_metrics(neighbors, routes)
-    assert merged[0]["PathCost"] == 2
-    assert merged[0]["LinkQualityIn"] == 200 and merged[0]["LinkQualityOut"] == 180
-    # Direct neighbor fields win over route estimates when both exist.
-    direct = neighbor_rows([{**_row(), "9": None}])
-    direct[0]["PathCost"] = 7
-    assert merge_route_metrics(direct, routes)[0]["PathCost"] == 7
+    assert route_row_count([{"0": 1}, {"0": 2}]) == 2
+    assert route_row_count(None) == 0
+    rows = neighbor_rows([_row()])
+    assert rows is not None and rows[0].rloc16 == 0x1800
 
 
 def test_neighbor_rows_absent_attribute_is_none_and_invalid_rssi_is_missing():
@@ -55,7 +57,10 @@ def test_neighbor_rows_absent_attribute_is_none_and_invalid_rssi_is_missing():
     assert neighbor_rows({"not": "a list"}) is None
     assert neighbor_rows([]) == []
     rows = neighbor_rows([_row(last=127, avg=None)])  # OpenThread "invalid RSSI"
-    assert rows[0]["LastRssi"] is None and rows[0]["AverageRssi"] is None
+    assert rows is not None
+    # OT_RADIO_RSSI_INVALID (127) is an explicit sentinel, not a measurement.
+    assert rows[0].rssi_last_dbm is None and rows[0].rssi_avg_dbm is None
+    assert rows[0].rssi_sentinel_dropped is True
 
 
 def test_out_of_range_lqi_is_missing_and_does_not_abort_other_nodes():
@@ -120,7 +125,9 @@ def test_reader_observed_links_follow_row_presence_not_value_changes():
                            now=T0 + timedelta(seconds=30002)).observed_link_ids
 
 
-def test_reader_route_table_enriches_links_and_counts_coverage():
+def test_reader_route_table_counts_coverage_without_touching_links():
+    # RouteTable is forwarding state, not a link measurement: it is counted
+    # for diagnostics coverage but never enriches neighbor samples.
     reader = MatterNeighborReader()
     route = {"0": 0x1122334455667788, "1": 0x1800, "2": 3, "3": 1,
              "4": 2, "5": 200, "6": 180, "7": 9, "8": True}
@@ -128,12 +135,12 @@ def test_reader_route_table_enriches_links_and_counts_coverage():
     result = reader.poll([node], now=T0)
     assert result.nodes_with_route_table == 1 and result.routes_seen == 1
     meta = result.samples[0].metadata
-    assert meta["path_cost"] == 2
-    assert meta["link_quality_in"] == 200 and meta["link_quality_out"] == 180
-    # A route-table value change counts as a link change.
+    assert "path_cost" not in meta
+    assert "link_quality_in" not in meta and "link_quality_out" not in meta
+    # A route-table change alone must not count as a link measurement change.
     route["4"] = 5
     changed = reader.poll([node], now=T0 + timedelta(seconds=5))
-    assert changed.changed_links == 1
+    assert changed.changed_links == 0 and changed.unchanged_links == 1
 
 
 def test_reader_skips_unavailable_nodes_and_counts_capability():
@@ -458,10 +465,11 @@ async def test_matter_source_reads_route_table_and_network_attributes(tmp_path):
     assert data["nodes_with_route_table"] == 1 and data["routes_seen"] == 1
     assert data["network"]["channel"] == 11
     assert data["network"]["network_name"] == "ThreadSenseTest"
-    # Route metrics are merged into the link's signal metadata.
+    # Route metrics are forwarding state, not link measurements: they are
+    # counted for coverage but never merged into sample metadata.
     meta = data["sample"].metadata
-    assert meta["path_cost"] == 2
-    assert meta["link_quality_in"] == 200 and meta["link_quality_out"] == 180
+    assert "path_cost" not in meta
+    assert "link_quality_in" not in meta and "link_quality_out" not in meta
     # Full NeighborTableStruct fields reach the sample metadata.
     assert meta["message_error_rate"] == 0
     assert meta["rloc16"] == 0x1800

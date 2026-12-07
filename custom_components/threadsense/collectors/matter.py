@@ -34,7 +34,9 @@ import logging
 from typing import Any, Iterable
 
 from ..core.samples import SignalSample
-from ..core.thread_diagnostics import neighbor_token, parse_neighbor_table
+from ..core.thread_diagnostics import (NeighborRow, neighbor_token,
+                                       normalize_ext_address, parse_neighbor_table,
+                                       rssi_dbm)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,25 +128,32 @@ WIFI_DIAGNOSTICS_ATTRIBUTES = {
 }
 
 
-# NeighborTableStruct field tags (Matter Thread Network Diagnostics cluster)
-# mapped onto the field names ``parse_neighbor_table`` reads.
+# NeighborTableStruct field tags (Matter Thread Network Diagnostics cluster,
+# verified against connectedhomeip's NeighborTable encoder and the Matter
+# spec struct: extAddress=0 .. isChild=13). ``lqi`` is populated from
+# ``otNeighborInfo.mLinkQualityIn`` — the OpenThread link-quality enum
+# 0..3 — not an 802.15.4 LQI; it stays a quality hint only.
+# ``PathCost``/``LQIIn``/``LQIOut`` do not exist in NeighborTableStruct;
+# they belong to RouteTableStruct and describe forwarding state, so they
+# are deliberately not mapped onto neighbor rows.
 _FIELD_NAMES = {
-    0: "ExtAddress",
-    1: "Age",
-    2: "Rloc16",
-    3: "LinkFrameCounter",
-    4: "MleFrameCounter",
-    5: "LQI",
-    6: "AverageRssi",
-    7: "LastRssi",
-    8: "FrameErrorRate",
-    9: "MessageErrorRate",
-    10: "RxOnWhenIdle",
-    11: "FullThreadDevice",
-    12: "FullNetworkData",
-    13: "IsChild",
+    0: "ext_address",
+    1: "age_seconds",
+    2: "rloc16",
+    3: "link_frame_counter",
+    4: "mle_frame_counter",
+    5: "lqi",
+    6: "rssi_avg_dbm",
+    7: "rssi_last_dbm",
+    8: "frame_error_rate",
+    9: "message_error_rate",
+    10: "rx_on_when_idle",
+    11: "full_thread_device",
+    12: "full_network_data",
+    13: "is_child",
 }
-# The same fields as named by the CHIP SDK's Python cluster objects.
+# The same fields as named by the CHIP SDK's Python cluster objects
+# (camelCase labels produced by home-assistant-chip-clusters).
 _CAMEL_TAGS = {
     "extAddress": 0,
     "age": 1,
@@ -161,37 +170,7 @@ _CAMEL_TAGS = {
     "fullNetworkData": 12,
     "isChild": 13,
 }
-# RouteTableStruct field tags mapped onto parser-friendly names.
-_ROUTE_FIELD_NAMES = {
-    0: "ExtAddress",
-    1: "Rloc16",
-    2: "RouterId",
-    3: "NextHop",
-    4: "PathCost",
-    5: "LQIIn",
-    6: "LQIOut",
-    7: "Age",
-    8: "LinkEstablished",
-}
-_ROUTE_CAMEL_TAGS = {
-    "extAddress": 0,
-    "rloc16": 1,
-    "routerId": 2,
-    "nextHop": 3,
-    "pathCost": 4,
-    "lqiIn": 5,
-    "lqiOut": 6,
-    "age": 7,
-    "linkEstablished": 8,
-    # CHIP SDK struct spellings differ in case for these two fields.
-    "LQIIn": 5,
-    "LQIOut": 6,
-}
-# Numeric fields checked against the ranges ``SignalSample`` accepts, so one
-# malformed row degrades to "missing" instead of raising. OpenThread reports
-# an unknown RSSI as 127, which falls outside the plausible radio range.
-_VALUE_RANGES = {5: (0, 255), 6: (-150, 20), 7: (-150, 20)}
-# A real Thread neighbor/route table is far smaller than this; the cap keeps
+# A real Thread neighbor table is far smaller than this; the cap keeps
 # a malfunctioning or hostile device from making one poll allocate
 # unbounded sample objects. Rows beyond the cap are treated as absent.
 _MAX_STRUCT_ROWS = 512
@@ -214,58 +193,84 @@ def _tag(key: Any, camel: dict[str, int]) -> int | None:
     return None
 
 
-def _struct_rows(value: Any, field_names: dict[int, str],
-                 camel: dict[str, int], ranges: dict[int, tuple[float, float]]) -> list[dict[str, Any]] | None:
-    """Map a raw struct-list attribute value onto named-field rows.
+def _bounded(value: Any, low: float, high: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if low <= value <= high else None
 
-    Returns ``None`` when the attribute is absent or not a list, meaning the
-    node does not expose that table. Struct keys may be numeric field tags
-    (as cached by the Matter Server, as strings or ints) or CHIP SDK
-    attribute names.
+
+def neighbor_row_from_struct(entry: Any) -> NeighborRow | None:
+    """Map one raw ``NeighborTable`` struct entry onto :class:`NeighborRow`.
+
+    Accepts dict entries keyed by numeric field tags (as cached by the
+    Matter Server, as strings or ints), dicts keyed by CHIP SDK field
+    names, and structured cluster objects (``endpoint.clusters`` after a
+    ``refresh_attribute`` read). ``None`` when the entry is unusable.
+    """
+    if isinstance(entry, dict):
+        pairs = entry.items()
+    elif hasattr(entry, "__dict__") or hasattr(entry, "__dataclass_fields__"):
+        pairs = ((name, getattr(entry, name, None)) for name in _CAMEL_TAGS)
+    else:
+        return None
+    fields: dict[str, Any] = {}
+    sentinel_dropped = False
+    for key, raw in pairs:
+        if raw is None or type(raw).__name__ == "NullValue":
+            raw = None
+        tag = _tag(key, _CAMEL_TAGS)
+        if tag is None or tag not in _FIELD_NAMES:
+            continue
+        name = _FIELD_NAMES[tag]
+        if name in ("rssi_avg_dbm", "rssi_last_dbm"):
+            value, sentinel = rssi_dbm(raw)
+            sentinel_dropped = sentinel_dropped or sentinel
+            raw = value
+        elif name in ("lqi", "rloc16", "link_frame_counter", "mle_frame_counter",
+                      "frame_error_rate", "message_error_rate", "age_seconds"):
+            high = {"lqi": 255, "rloc16": 65535, "link_frame_counter": 0xFFFFFFFF,
+                    "mle_frame_counter": 0xFFFFFFFF, "frame_error_rate": 100,
+                    "message_error_rate": 100, "age_seconds": float("inf")}[name]
+            low = 0
+            raw = _bounded(raw, low, high)
+        elif name in ("rx_on_when_idle", "full_thread_device",
+                      "full_network_data", "is_child"):
+            raw = raw if isinstance(raw, bool) else None
+        fields[name] = raw
+    ext = normalize_ext_address(fields.get("ext_address"))
+    if ext is None:
+        return None
+    return NeighborRow(ext_address=ext, rssi_sentinel_dropped=sentinel_dropped,
+                       **{k: v for k, v in fields.items() if k != "ext_address"})
+
+
+def neighbor_rows(value: Any) -> list[NeighborRow] | None:
+    """Map a raw ``NeighborTable`` attribute value onto typed rows.
+
+    Returns ``None`` when the attribute is absent or not a list, meaning
+    the node does not expose that table; an empty list is a real (empty)
+    table.
     """
     if not isinstance(value, list):
         return None
-    rows: list[dict[str, Any]] = []
+    rows = []
     for entry in value[:_MAX_STRUCT_ROWS]:
-        if isinstance(entry, dict):
-            pairs = entry.items()
-        elif hasattr(entry, "__dict__") or hasattr(entry, "__dataclass_fields__"):
-            # Structured cluster object (e.g. NeighborTableStruct) as stored
-            # by python-matter-server's endpoint.clusters after a
-            # refresh_attribute read; fields carry CHIP SDK names.
-            pairs = ((name, getattr(entry, name, None)) for name in camel)
-        else:
-            continue
-        row: dict[str, Any] = {}
-        for key, raw in pairs:
-            if raw is None or type(raw).__name__ == "NullValue":
-                raw = None
-            tag = _tag(key, camel)
-            if tag not in field_names:
-                continue
-            if tag in ranges:
-                low, high = ranges[tag]
-                if not (isinstance(raw, (int, float)) and not isinstance(raw, bool)
-                        and low <= raw <= high):
-                    raw = None
-            row[field_names[tag]] = raw
-        rows.append(row)
+        row = neighbor_row_from_struct(entry)
+        if row is not None:
+            rows.append(row)
     return rows
 
 
-def neighbor_rows(value: Any) -> list[dict[str, Any]] | None:
-    """Map a raw ``NeighborTable`` value onto parser rows (see module docstring)."""
-    return _struct_rows(value, _FIELD_NAMES, _CAMEL_TAGS, _VALUE_RANGES)
+def route_row_count(value: Any) -> int:
+    """Number of RouteTable entries present, for diagnostics only.
 
-
-def route_rows(value: Any) -> list[dict[str, Any]] | None:
-    """Map a raw ``RouteTable`` value onto named-field rows.
-
-    Route entries describe mesh forwarding state toward a destination, not a
-    direct RF measurement; they enrich neighbor rows with ``PathCost`` and
-    directional LQI where the node reports both tables.
+    Route entries describe mesh forwarding state (path cost, next hop),
+    not direct RF measurements; they are counted for coverage reporting
+    but never produce link samples.
     """
-    return _struct_rows(value, _ROUTE_FIELD_NAMES, _ROUTE_CAMEL_TAGS, {})
+    if not isinstance(value, list):
+        return 0
+    return min(len(value), _MAX_STRUCT_ROWS)
 
 
 def _ext_key(value: Any) -> Any:
@@ -285,29 +290,6 @@ def _ext_key(value: Any) -> Any:
         except ValueError:
             continue
     return text.lower()
-
-
-def merge_route_metrics(rows: list[dict[str, Any]],
-                        routes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Attach route-table metrics to neighbor rows with the same ExtAddress.
-
-    Only fills metrics the neighbor row does not already carry, so direct
-    neighbor measurements always win over forwarded-route estimates.
-    """
-    if not routes:
-        return rows
-    by_ext = {_ext_key(r.get("ExtAddress")): r for r in routes if r.get("ExtAddress") is not None}
-    if not by_ext:
-        return rows
-    mapping = {"PathCost": "PathCost", "LQIIn": "LinkQualityIn", "LQIOut": "LinkQualityOut"}
-    for row in rows:
-        route = by_ext.get(_ext_key(row.get("ExtAddress")))
-        if route is None:
-            continue
-        for src, dst in mapping.items():
-            if row.get(dst) is None and route.get(src) is not None:
-                row[dst] = route[src]
-    return rows
 
 
 @dataclass(frozen=True)
@@ -341,8 +323,7 @@ def _fingerprint(sample: SignalSample) -> tuple:
     meta = sample.metadata
     return (sample.rssi_dbm, sample.lqi, meta.get("average_rssi_dbm"), meta.get("age_seconds"),
             meta.get("link_frame_counter"), meta.get("mle_frame_counter"),
-            meta.get("frame_error_rate"), meta.get("message_error_rate"),
-            meta.get("path_cost"))
+            meta.get("frame_error_rate"), meta.get("message_error_rate"))
 
 
 class MatterNeighborReader:
@@ -380,15 +361,14 @@ class MatterNeighborReader:
             if rows is None:
                 continue
             result.nodes_with_neighbor_table += 1
-            routes = route_rows(node.route_table)
+            routes = route_row_count(node.route_table)
             if routes:
                 result.nodes_with_route_table += 1
-                result.routes_seen += len(routes)
-                rows = merge_route_metrics(rows, routes)
+                result.routes_seen += routes
             ext_by_link = {
-                f"{observer_id(node.node_id)}:{neighbor_token(row.get('ExtAddress'))}":
-                    _ext_key(row.get("ExtAddress"))
-                for row in rows if row.get("ExtAddress") is not None
+                f"{observer_id(node.node_id)}:{neighbor_token(row.ext_address)}":
+                    row.ext_address
+                for row in rows if row.ext_address is not None
             }
             try:
                 samples = parse_neighbor_table(observer_id(node.node_id), rows,

@@ -12,7 +12,7 @@ from math import exp, isfinite, log
 from statistics import median
 from typing import Iterable
 
-MODEL_VERSION = "room-presence-v9"
+MODEL_VERSION = "room-presence-v10"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
