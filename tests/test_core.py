@@ -3,7 +3,8 @@ from datetime import datetime, timezone, timedelta
 import pytest
 
 from models.samples import LinkState, SignalSample
-from processing.algorithm import LinkProcessor, aggregate_links, infer_shadow_occupancy, robust_mad
+from processing.algorithm import (LinkProcessor, aggregate_links, group_link_paths,
+                                  infer_shadow_occupancy, robust_mad)
 
 
 def sample(value, i=0, flags=()):
@@ -80,11 +81,12 @@ def test_quiet_links_do_not_add_up_to_occupied():
     # top-links aggregate used to saturate (10 links: 100% occupied).
     import random
 
-    occupied = 0
+    high = 0
     for i, states in _quiet_links(LinkProcessor(), 10, 400, random.Random(1)):
         if i >= 60:
-            occupied += infer_shadow_occupancy("room", states).label == "occupied"
-    assert occupied == 0
+            room = infer_shadow_occupancy("room", states)
+            high += room.probability is not None and room.probability >= 0.55
+    assert high == 0
 
 
 def test_step_on_links_among_many_quiet_links_is_detected():
@@ -96,10 +98,10 @@ def test_step_on_links_among_many_quiet_links_is_detected():
     def person_on_links(i, k):
         return -10.0 if k < 4 and i >= 300 else 0.0
 
-    labels = [infer_shadow_occupancy("room", states).label
+    scores = [infer_shadow_occupancy("room", states).probability
               for i, states in _quiet_links(LinkProcessor(), 10, 330, random.Random(1),
                                             person_on_links) if i >= 300]
-    assert labels.count("occupied") >= 0.8 * len(labels)
+    assert sum(1 for s in scores if s is not None and s >= 0.55) >= 0.8 * len(scores)
 
 
 def test_signal_unit_switch_restarts_link_statistics():
@@ -148,19 +150,22 @@ def test_occupancy_aggregates_links_and_bounds_probability():
     states = [LinkState(f"l{i}", 8, -60, 1, -65, -3, 0.9, 0.7, now) for i in range(2)]
     room = aggregate_links(states, {"l0": "living", "l1": "living"})["living"]
     assert 0 <= room.probability <= 1
-    assert room.label == "occupied"
+    # Evidence-only: the occupied/clear decision belongs to RoomPresenceModel.
+    assert room.label == "evidence_only"
     assert room.link_count == 2
     assert room.confidence == "heuristic"
 
 
-def test_occupied_threshold_changes_label():
+def test_occupancy_reports_evidence_only_regardless_of_score():
+    # RoomState carries calibrated evidence; the label never decides —
+    # that is RoomPresenceModel's single decision point.
     now = datetime.now(timezone.utc)
-    states = [LinkState(f"l{i}", 8, -60, 1, -65, -3, 0.9, 0.4, now) for i in range(2)]
-    strict = aggregate_links(states, {"l0": "r", "l1": "r"}, occupied_threshold=0.9)["r"]
-    loose = aggregate_links(states, {"l0": "r", "l1": "r"}, occupied_threshold=0.1)["r"]
-    assert strict.probability == loose.probability
-    assert strict.label == "clear"
-    assert loose.label == "occupied"
+    for feature in (0.1, 0.9):
+        states = [LinkState(f"l{i}", 8, -60, 1, -65, -3, 0.9, feature, now)
+                  for i in range(3)]
+        room = infer_shadow_occupancy("r", states)
+        assert room.label == "evidence_only"
+        assert room.probability is not None
 
 
 def test_link_weights_scale_room_evidence():
@@ -370,12 +375,13 @@ def test_topology_change_discards_link_baseline():
 
 def test_common_mode_rejection_removes_network_wide_elevation():
     # Every link reporting the same moderate evidence is a common
-    # disturbance, not room-local signal: aggregate_links subtracts the
-    # network-wide median before scoring rooms.
+    # disturbance, not room-local signal. The median is computed
+    # leave-room-out: room "r" is scored against the other eight links.
     now = datetime.now(timezone.utc)
-    states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(10)]
-    rooms = {f"l{i}": "r" for i in range(10)}
-    direct = infer_shadow_occupancy("r", states)
+    states = ([LinkState(f"r{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(3)]
+              + [LinkState(f"o{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(8)])
+    rooms = {f"r{i}": "r" for i in range(3)} | {f"o{i}": "other" for i in range(8)}
+    direct = infer_shadow_occupancy("r", states[:3])
     aggregated = aggregate_links(states, rooms)["r"]
     assert "common_mode_rejected" in aggregated.evidence
     assert aggregated.probability == pytest.approx(0.0)
@@ -383,15 +389,14 @@ def test_common_mode_rejection_removes_network_wide_elevation():
 
 
 def test_common_mode_rejection_preserves_local_residual():
-    # Links above the common level keep their residual evidence: eight
-    # links at the common 0.5 are zeroed, two at 0.9 keep 0.4 each.
+    # Links above the common level keep their residual evidence: the eight
+    # background links set the 0.5 center, the room's two 0.9 links keep 0.4.
     now = datetime.now(timezone.utc)
-    states = ([LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(8)]
-              + [LinkState(f"l{i}", 8, -60, 1, -50, 3, 1.0, 0.9, now) for i in range(8, 10)])
-    rooms = {f"l{i}": "r" for i in range(10)}
+    states = ([LinkState(f"r{i}", 8, -60, 1, -50, 3, 1.0, 0.9, now) for i in range(2)]
+              + [LinkState(f"o{i}", 8, -60, 1, -60, 0, 1.0, 0.5, now) for i in range(8)])
+    rooms = {f"r{i}": "r" for i in range(2)} | {f"o{i}": "other" for i in range(8)}
     aggregated = aggregate_links(states, rooms)["r"]
-    # top-5 mean = (0.4 + 0.4) / 5 = 0.16; corroboration 0.8 releases 0.93
-    assert aggregated.probability == pytest.approx(0.1488, abs=1e-3)
+    assert aggregated.probability == pytest.approx(0.4)
 
 
 def test_common_mode_rejection_needs_minimum_link_count():
@@ -400,6 +405,62 @@ def test_common_mode_rejection_needs_minimum_link_count():
     now = datetime.now(timezone.utc)
     states = [LinkState(f"l{i}", 8, -60, 1, -60, 0, 1.0, 0.9, now) for i in range(4)]
     rooms = {f"l{i}": "r" for i in range(4)}
+    aggregated = aggregate_links(states, rooms)["r"]
+    assert "common_mode_rejected" not in aggregated.evidence
+    assert aggregated.probability == pytest.approx(0.9)
+
+
+def test_bidirectional_links_count_as_one_path():
+    # A->B and B->A measure the same physical path and must not corroborate
+    # each other: the group collapses to one path with the mean feature.
+    now = datetime.now(timezone.utc)
+    a_to_b = LinkState("matter-1:aa", 8, -60, 1, -65, -3, 0.9, 0.8, now)
+    b_to_a = LinkState("matter-2:bb", 8, -60, 1, -70, -5, 0.7, 0.6, now)
+    endpoints = {"matter-1:aa": ("AA" * 8, "BB" * 8),
+                 "matter-2:bb": ("BB" * 8, "AA" * 8)}
+    states, members = group_link_paths([a_to_b, b_to_a], endpoints)
+    assert len(states) == 1
+    assert states[0].feature == pytest.approx(0.7)
+    assert states[0].quality == pytest.approx(0.8)
+    assert set(members[states[0].link_id]) == {"matter-1:aa", "matter-2:bb"}
+    room = aggregate_links([a_to_b, b_to_a],
+                           {"matter-1:aa": "kitchen", "matter-2:bb": "kitchen"},
+                           link_endpoints=endpoints)["kitchen"]
+    assert room.link_count == 1
+
+
+def test_links_without_endpoints_stay_singleton_paths():
+    now = datetime.now(timezone.utc)
+    states = [LinkState("l0", 8, -60, 1, -65, -3, 0.9, 0.8, now),
+              LinkState("l1", 8, -60, 1, -65, -3, 0.9, 0.8, now)]
+    paths, members = group_link_paths(states, {"l0": ("AA" * 8, "BB" * 8)})
+    # l0 has resolvable endpoints so it becomes a single-member path; l1
+    # has none and stays a singleton under its own id.
+    assert len(paths) == 2
+    path0 = next(s for s in paths if s.link_id != "l1")
+    assert members[path0.link_id] == ("l0",)
+    assert members["l1"] == ("l1",)
+
+
+def test_single_path_room_is_damped():
+    # One physical path cannot corroborate itself: below MIN_ROOM_PATHS the
+    # aggregate is damped by BREADTH_DAMPING regardless of corroboration.
+    now = datetime.now(timezone.utc)
+    states = [LinkState("l0", 8, -60, 1, -50, 3, 1.0, 0.9, now)]
+    single = infer_shadow_occupancy("r", states)
+    pair = infer_shadow_occupancy("r", states + [LinkState("l1", 8, -60, 1, -50, 3, 1.0, 0.9, now)])
+    assert single.probability is not None and pair.probability is not None
+    assert single.probability == pytest.approx(pair.probability * 0.5, rel=0.2)
+    assert "insufficient_path_breadth" in single.evidence
+
+
+def test_leave_room_out_common_mode_uses_other_rooms():
+    # A large occupied room must not subtract its own evidence: the pool for
+    # room "r" excludes r's links, so with fewer than MIN links elsewhere no
+    # rejection happens even though r dominates the network.
+    now = datetime.now(timezone.utc)
+    states = [LinkState(f"r{i}", 8, -60, 1, -50, 3, 1.0, 0.9, now) for i in range(10)]
+    rooms = {f"r{i}": "r" for i in range(10)}
     aggregated = aggregate_links(states, rooms)["r"]
     assert "common_mode_rejected" not in aggregated.evidence
     assert aggregated.probability == pytest.approx(0.9)

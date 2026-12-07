@@ -25,7 +25,8 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from hashlib import sha256
 from math import erfc, isfinite, log, sqrt
 from statistics import median
 from typing import Any, Iterable
@@ -91,6 +92,12 @@ _PURGE_INTERVAL_SECONDS = 60.0
 # clearly above noise — otherwise the subtraction would erase real signal.
 COMMON_MODE_MIN_LINKS = 8
 COMMON_MODE_MIN_CENTER = 0.05
+# Breadth requirement: a room supported by fewer than MIN_ROOM_PATHS
+# physical paths cannot corroborate itself — one noisy link must not
+# produce a full score. The aggregate is damped by BREADTH_DAMPING and the
+# confidence drops to "low", independent of the corroboration factor.
+MIN_ROOM_PATHS = 2
+BREADTH_DAMPING = 0.5
 # Per-link persistence: a body leaves a *sustained* one-sided deviation,
 # mesh jitter does not. The fraction of the recent window spent below
 # PERSISTENCE_SIGMA robust units on the attenuation side is itself a
@@ -575,12 +582,8 @@ def _weight(x: object) -> float:
     return min(1.0, max(0.0, value)) if isfinite(value) else 1.0
 
 
-def _common_mode_adjustments(states: Iterable[LinkState]) -> dict[str, float] | None:
-    """Per-link raw evidence minus the network-wide common level.
-
-    Returns ``None`` when the link set is too small or the common level is
-    noise-like, meaning no rejection should happen at all.
-    """
+def _link_evidence_raws(states: Iterable[LinkState]) -> dict[str, float]:
+    """Newest raw evidence (feature * quality) per link, capped at 0.95."""
     newest: dict[str, LinkState] = {}
     for state in states:
         stamp = state.updated_at
@@ -596,35 +599,124 @@ def _common_mode_adjustments(states: Iterable[LinkState]) -> dict[str, float] | 
                 or not 0 <= feature <= 1 or not 0 < quality <= 1):
             continue
         raws[state.link_id] = min(0.95, feature * quality)
-    if len(raws) < COMMON_MODE_MIN_LINKS:
+    return raws
+
+
+def _common_mode_adjustments(raws: dict[str, float],
+                             room_links: set[str]) -> dict[str, float] | None:
+    """Leave-room-out common-mode rejection for one room's links.
+
+    The network-wide median is computed *without* the considered room's own
+    paths — otherwise a large occupied room would subtract its own evidence.
+    ``COMMON_MODE_MIN_LINKS`` therefore refers to the remaining pool. Returns
+    ``{link: adjusted}`` for the room's links, or ``None`` when the pool is
+    too small or the common level is noise-like.
+    """
+    pool = [raw for link, raw in raws.items() if link not in room_links]
+    if len(pool) < COMMON_MODE_MIN_LINKS:
         return None
-    center = median(raws.values())
+    center = median(pool)
     if center is None or center < COMMON_MODE_MIN_CENTER:
         return None
-    return {link: max(0.0, raw - center) for link, raw in raws.items()}
+    return {link: max(0.0, raw - center)
+            for link, raw in raws.items() if link in room_links}
+
+
+def group_link_paths(
+    states: Iterable[LinkState],
+    endpoints: dict[str, tuple[str, str] | None] | None = None,
+) -> tuple[list[LinkState], dict[str, tuple[str, ...]]]:
+    """Merge directed links measuring the same physical path into one evidence.
+
+    ``endpoints`` maps link_id -> ``(ext_a, ext_b)`` canonical ExtAddresses in
+    any order (observer and neighbor). A link A->B and its reverse B->A share
+    the unordered pair, so both directions become a single path whose feature
+    is the *mean* of the directions' calibrated features — mean rather than
+    max because the directions are strongly correlated measurements of one
+    physical path, and max would let a single noisy direction dominate.
+    Quality is averaged the same way; ``updated_at`` is the newest member's.
+
+    Links without resolvable endpoints stay singleton paths under their own
+    link_id, so room mappings and weights keep working unchanged. Returns
+    ``(path_states, members)``: synthetic path LinkStates plus
+    ``path link_id -> member link_ids``.
+    """
+    ends = endpoints or {}
+    groups: dict[tuple[str, ...], list[LinkState]] = {}
+    order: list[tuple[str, ...]] = []
+    for state in states:
+        pair = ends.get(state.link_id)
+        key = ("path", *sorted(pair)) if pair is not None else ("link", state.link_id)
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(state)
+    path_states: list[LinkState] = []
+    members: dict[str, tuple[str, ...]] = {}
+    for key in order:
+        group = groups[key]
+        ids = tuple(s.link_id for s in group)
+        if key[0] == "link":
+            path_states.append(group[0])
+            members[group[0].link_id] = ids
+            continue
+        feats = [s.feature for s in group if s.feature is not None]
+        quals = [s.quality for s in group]
+        feature = (sum(feats) / len(feats)) if feats else None
+        quality = (sum(quals) / len(quals)) if quals else 0.0
+        newest = max(group, key=lambda s: s.updated_at or datetime.min.replace(tzinfo=timezone.utc))
+        baselines = [s.baseline for s in group if s.baseline is not None]
+        mads = [s.median_absolute_deviation for s in group
+                if s.median_absolute_deviation is not None]
+        path_id = "path-" + sha256("\x00".join(key[1:]).encode()).hexdigest()[:12]
+        flags = tuple(dict.fromkeys(flag for s in group for flag in s.flags))
+        path_states.append(LinkState(
+            path_id, sum(s.sample_count for s in group),
+            median(baselines) if baselines else None,
+            median(mads) if mads else None,
+            newest.latest_value, None, quality, feature, newest.updated_at, flags))
+        members[path_id] = ids
+    return path_states, members
 
 
 def aggregate_links(states: Iterable[LinkState], link_rooms: dict[str, str],
-                    *, occupied_threshold: float = 0.55, link_weights: dict[Any, float] | None = None,
-                    link_extra_rooms: dict[str, tuple[str, ...]] | None = None) -> dict[str, RoomState]:
+                    *, link_weights: dict[Any, float] | None = None,
+                    link_extra_rooms: dict[str, tuple[str, ...]] | None = None,
+                    link_endpoints: dict[str, tuple[str, str] | None] | None = None) -> dict[str, RoomState]:
     states = list(states)
+    path_states, members = group_link_paths(states, link_endpoints)
+    raws = _link_evidence_raws(path_states)
     grouped: dict[str, list[LinkState]] = defaultdict(list)
     extras, weights = link_extra_rooms or {}, link_weights or {}
-    adjustments = _common_mode_adjustments(states)
-    for link in states:
-        for room in dict.fromkeys((link_rooms.get(link.link_id), *extras.get(link.link_id, ()))):
-            if room:
-                grouped[room].append(link)
-    return {room: infer_shadow_occupancy(room, links, occupied_threshold=occupied_threshold,
-                link_weights={s.link_id: _weight(weights.get((room, s.link_id), weights.get(s.link_id, 1))) for s in links},
-                raw_adjustments=adjustments)
-            for room, links in grouped.items()}
+    for link in path_states:
+        member_ids = (link.link_id, *members.get(link.link_id, ()))
+        room_ids: list[str] = []
+        for member in member_ids:
+            for room in (link_rooms.get(member), *extras.get(member, ())):
+                if room and room not in room_ids:
+                    room_ids.append(room)
+        for room in room_ids:
+            grouped[room].append(link)
+    result = {}
+    for room, links in grouped.items():
+        room_link_ids = {s.link_id for s in links}
+        adjustments = _common_mode_adjustments(raws, room_link_ids)
+        result[room] = infer_shadow_occupancy(room, links,
+                    link_weights={s.link_id: _weight(weights.get((room, s.link_id), weights.get(s.link_id, 1))) for s in links},
+                    raw_adjustments=adjustments)
+    return result
 
 
-def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied_threshold: float = 0.55,
+def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
                            link_weights: dict[str, float] | None = None,
                            raw_adjustments: dict[str, float] | None = None) -> RoomState:
-    """Top-k mean of observed evidence. Zero is observed; absent is not zero."""
+    """Top-k mean of observed evidence. Zero is observed; absent is not zero.
+
+    This function emits *evidence only*: ``probability`` is the aggregated
+    score and ``label`` is always ``"evidence_only"`` — the occupied/clear
+    decision belongs solely to ``RoomPresenceModel``, which applies its own
+    calibrated threshold, hysteresis and references.
+    """
     weights = link_weights or {}
     newest: dict[str, LinkState] = {}
     for state in links:
@@ -656,8 +748,6 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied
     corroboration = min(1.0, elevated_weight / (0.25 * total_weight))
     score = top_mean * (1 - 0.35 + 0.35 * corroboration)
     quality = sum(x[1] for x in usable) / len(usable)
-    threshold = _finite(occupied_threshold)
-    threshold = max(0.05, min(0.95, threshold if threshold is not None else 0.55))
     latest = max(x[0].updated_at for x in usable if x[0].updated_at is not None)
     top = tuple((x[0].link_id, round(x[3], 4)) for x in ranked if x[3] > 0)
     raw_evidence = tuple((x[0].link_id, round(x[2], 4))
@@ -667,6 +757,13 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *, occupied
         evidence.append("common_mode_rejected")
     if corroboration < 1.0:
         evidence.append("weak_link_corroboration")
-    return RoomState(room_id, round(score, 4), "occupied" if score >= threshold else "clear",
-                     "low" if len(usable) < 2 or quality < 0.6 else "heuristic",
+    # Breadth gate: fewer than MIN_ROOM_PATHS physical paths cannot
+    # corroborate the room, so the score is damped and confidence is low
+    # regardless of how strong the single path's evidence looks.
+    breadth_limited = len(usable) < MIN_ROOM_PATHS
+    if breadth_limited:
+        score *= BREADTH_DAMPING
+        evidence.append("insufficient_path_breadth")
+    return RoomState(room_id, round(score, 4), "evidence_only",
+                     "low" if breadth_limited or quality < 0.6 else "heuristic",
                      len(usable), round(quality, 4), latest, tuple(evidence), top, raw_evidence)

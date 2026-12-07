@@ -2,6 +2,7 @@
 from custom_components.threadsense.core.algorithm import (
     LinkProcessor,
     aggregate_links,
+    group_link_paths,
     infer_shadow_occupancy,
     robust_mad,
 )
@@ -9,6 +10,7 @@ from custom_components.threadsense.core.algorithm import (
 __all__ = [
     "LinkProcessor",
     "aggregate_links",
+    "group_link_paths",
     "infer_shadow_occupancy",
     "robust_mad",
 ]

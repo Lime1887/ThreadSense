@@ -37,7 +37,7 @@ from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY
                     CONF_RECORD_RAW,
                     CONF_SCAN_INTERVAL, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
-from .core.algorithm import LinkProcessor, aggregate_links
+from .core.algorithm import LinkProcessor, aggregate_links, group_link_paths
 from .core.model import MODEL_VERSION, RoomPresenceModel, capture_status
 from .core.rooms import (configured_room_ids, entity_rooms, entry_value,
                          normalize_room_id, resolve_link_room,
@@ -188,6 +188,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # link_id -> {"link_frame_counter": int, "mle_frame_counter": int}
         # last seen values, for per-poll counter deltas in diagnostics.
         self._link_counter_prev: dict[str, dict] = {}
+        # link_id -> (observer_ext, neighbor_ext) canonical ExtAddresses for
+        # Matter links, rebuilt each poll; drives path-level aggregation.
+        self._link_endpoints: dict[str, tuple[str, str]] = {}
         # node_id -> {"network_type", "ext_candidates", "ip_count"} resolved
         # once via node_diagnostics(); _node_identity_failed throttles retries.
         self._node_identity: dict[int, dict] = {}
@@ -733,12 +736,122 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 weights[(room, link)] = _SECONDARY_ROOM_WEIGHT * learned
         return weights
 
+    @staticmethod
+    def _observer_node_id(link_id: str) -> int | None:
+        """Matter node id behind a ``matter-<node>:<token>`` link id."""
+        prefix = str(link_id).split(":", 1)[0]
+        if not prefix.startswith("matter-"):
+            return None
+        try:
+            return int(prefix[len("matter-"):])
+        except ValueError:
+            return None
+
+    def _observer_ext_map(self) -> dict[int, str]:
+        """Best-effort canonical ExtAddress per Matter node id.
+
+        ``node_diagnostics`` reports MAC-48/EUI-64 candidates; the device's
+        real ext address is the candidate other nodes actually report as a
+        neighbor. When exactly one candidate appears in the neighbor tables
+        it wins; otherwise the first candidate is used (pairing may then
+        simply not form — never a wrong pairing).
+        """
+        neighbor_exts = {ext for ext in self.matter_reader.link_ext_addresses.values()
+                         if ext}
+        result: dict[int, str] = {}
+        for node_id, identity in self._node_identity.items():
+            candidates = []
+            for raw in identity.get("ext_candidates") or []:
+                canonical = normalize_ext_address(raw)
+                if canonical is not None and canonical not in candidates:
+                    candidates.append(canonical)
+            if not candidates:
+                continue
+            matching = [c for c in candidates if c in neighbor_exts]
+            result[node_id] = matching[0] if matching else candidates[0]
+        return result
+
+    def _refresh_link_endpoints(self) -> None:
+        """Rebuild link_id -> (observer_ext, neighbor_ext) for path grouping."""
+        ext_map = self._observer_ext_map()
+        endpoints: dict[str, tuple[str, str]] = {}
+        for link, neighbor_ext in self.matter_reader.link_ext_addresses.items():
+            node_id = self._observer_node_id(link)
+            observer_ext = ext_map.get(node_id) if node_id is not None else None
+            canonical = normalize_ext_address(neighbor_ext) or str(neighbor_ext)
+            if observer_ext and canonical:
+                endpoints[link] = (observer_ext, canonical)
+        self._link_endpoints = endpoints
+
+    def _path_room_maps(self, members: dict[str, tuple[str, ...]],
+                        link_rooms: dict[str, str],
+                        link_extra_rooms: dict[str, tuple[str, ...]] | None,
+                        link_weights: dict | None):
+        """Room assignment and weights for path-level LinkStates.
+
+        A path belongs to the rooms of *both* endpoints: each member link
+        contributes its observer room plus its resolved target room, so A->B
+        and B->A together cover {roomA, roomB}. An explicit user mapping on
+        any member overrides the automatic geometry. The path weight is the
+        mean of its members' scope*learned weights.
+        """
+        prooms: dict[str, str] = {}
+        pextra: dict[str, tuple[str, ...]] = {}
+        pweights: dict[str, float] = {}
+        weights = link_weights or {}
+        for pid, mids in members.items():
+            if len(mids) == 1 and mids[0] == pid:
+                continue  # singleton link keeps its link-level maps
+            manual = [room for room in
+                      (resolve_link_room(m, self.link_rooms) for m in mids) if room]
+            rooms: list[str] = []
+            for member in mids:
+                candidates = (link_rooms.get(member),
+                              (self._link_signals.get(member) or {}).get("target_room"))
+                for room in candidates:
+                    if room and room != UNASSIGNED_ROOM and room not in rooms:
+                        rooms.append(room)
+            if manual:
+                rooms = list(dict.fromkeys(manual))
+            if not rooms:
+                prooms[pid] = UNASSIGNED_ROOM
+                continue
+            prooms[pid] = rooms[0]
+            if len(rooms) > 1:
+                pextra[pid] = tuple(rooms[1:])
+            member_weights = []
+            for member in mids:
+                member_room = link_rooms.get(member)
+                weight = weights.get((member_room, member), weights.get(member))
+                if weight is None:
+                    scope = _LINK_SCOPE_WEIGHTS.get(
+                        (self._link_signals.get(member) or {}).get("link_scope"), 1.0)
+                    model = self.room_models.get(member_room or "")
+                    learned = model.link_weights.get(member, 1.0) if model else 1.0
+                    weight = scope * learned
+                member_weights.append(float(weight))
+            pweights[pid] = (sum(member_weights) / len(member_weights)
+                             if member_weights else 1.0)
+        return prooms, pextra, pweights
+
     def _aggregate_rooms(self, link_rooms: dict[str, str],
                          link_weights: dict | None = None,
-                         link_extra_rooms: dict[str, tuple[str, ...]] | None = None) -> dict[str, RoomState]:
+                         link_extra_rooms: dict[str, tuple[str, ...]] | None = None,
+                         link_endpoints: dict | None = None) -> dict[str, RoomState]:
         """Aggregate links and emit an explicit unknown state per configured room."""
-        rooms = aggregate_links(self.links.values(), link_rooms,
-                                occupied_threshold=self._occupied_threshold(),
+        states = list(self.links.values())
+        if link_endpoints:
+            # Directed links measuring the same physical path (A->B and B->A)
+            # count as one evidence; room assignment then covers both
+            # endpoint areas automatically unless the user mapped links.
+            path_states, members = group_link_paths(states, link_endpoints)
+            prooms, pextra, pweights = self._path_room_maps(
+                members, link_rooms, link_extra_rooms, link_weights)
+            link_rooms = {**link_rooms, **prooms}
+            link_extra_rooms = {**(link_extra_rooms or {}), **pextra}
+            link_weights = {**(link_weights or {}), **pweights}
+            states = path_states
+        rooms = aggregate_links(states, link_rooms,
                                 link_weights=link_weights,
                                 link_extra_rooms=link_extra_rooms)
         configured = set(link_rooms.values()) | set(self._configured_room_ids())
@@ -1782,10 +1895,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._annotate_link_targets(link_rooms,
                                     self.matter_reader.link_ext_addresses,
                                     observer_rooms)
+        self._refresh_link_endpoints()
         link_extra = self._secondary_room_assignments(link_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms,
                                           self._link_weight_map(link_rooms, link_extra),
-                                          link_extra)
+                                          link_extra,
+                                          link_endpoints=self._link_endpoints)
         rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
         if result.samples:
             self.latest_sample = result.samples[-1]
