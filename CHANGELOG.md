@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added an opt-in raw-data export for offline model analysis: the `record_raw` option buffers per-link RF measurements (RSSI/LQI, averages, link age, error rates, route metrics, frame counters) in a bounded in-memory ring buffer (~100k records), and the new `threadsense.export_raw_samples` service writes them as timestamped JSONL into the HA config directory. Nothing is recorded or persisted unless enabled; the file stays local and is deleted by the user when done.
 - Hardened the OTBR feed exporter (`tools/otbr_neighbor_feed.py`): `--serve` now binds to `127.0.0.1` by default, supports `--token`/`--token-env` bearer authentication, caches payloads for `--cache-seconds` (default 5) so HTTP polls cannot spawn `ot-ctl` per request, returns generic error bodies (details go to stderr only), and warns when serving on a non-loopback address without a token.
 - The feed source gained an optional *Feed access token* option (setup, options flow, settings panel and `threadsense.set_options`): the value is sent as an `Authorization: Bearer` header and is never exposed in entity attributes or the feed URL.
 - The example systemd unit now runs unprivileged (`DynamicUser=yes`) with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` and token delivery via `EnvironmentFile`; the Docker variant documents that `docker exec` access is root-equivalent and recommends the native `ot-ctl` path.
