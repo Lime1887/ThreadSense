@@ -140,3 +140,15 @@ def test_malformed_structured_links_are_ignored():
         }},
         data={})
     assert room_link_assignments(entry) == {"node-x": "a", "node-z": "c"}
+
+
+def test_parse_link_room_map_colon_inside_link_id():
+    # Link ids look like ``observer:hash``; a colon-separated assignment must
+    # split at the LAST colon so the id keeps its own colon.
+    mapping = parse_link_room_map(
+        "matter-1:ab12cd: Kitchen\n"
+        "matter-2:ef34 = Hallway\n"
+        "plain-link: Bedroom\n")
+    assert mapping == {"matter-1:ab12cd": "kitchen",
+                       "matter-2:ef34": "hallway",
+                       "plain-link": "bedroom"}

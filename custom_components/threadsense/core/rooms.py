@@ -23,8 +23,14 @@ def parse_link_room_map(text: str | None) -> dict[str, str]:
             continue
         if "=" in line:
             link_id, room_id = line.split("=", 1)
-        elif ":" in line:
+        elif line.count(":") == 1:
+            # ``link: room`` — but only when the line has exactly one colon,
+            # because link ids themselves look like ``observer:hash``.
             link_id, room_id = line.split(":", 1)
+        elif ":" in line:
+            # ``observer:hash: room`` — split off the room at the *last*
+            # colon so the colon inside the link id survives.
+            link_id, room_id = line.rsplit(":", 1)
         else:
             continue
         link_id = link_id.strip()
