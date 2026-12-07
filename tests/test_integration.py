@@ -788,7 +788,7 @@ async def test_boundary_only_room_reports_low_confidence(tmp_path):
     coordinator = _coordinator(hass, entry)
 
     model = RoomPresenceModel("kitchen", min_baseline=4, baseline_window=8,
-                              hysteresis_polls=0)
+                              on_polls=0, off_hold_seconds=0)
     model.request_capture("empty")
     for _ in range(4):
         model.update(0.1, eligible=True)

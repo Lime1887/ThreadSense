@@ -6,18 +6,35 @@ reference remains frozen between captures and is never updated by inference.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass, field
-from math import exp, isfinite, log
+from datetime import datetime, timezone
+from math import erfc, exp, isfinite, log, pi, sqrt
 from statistics import median
 from typing import Iterable
 
-MODEL_VERSION = "room-presence-v11"
+MODEL_VERSION = "room-presence-v12"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
 DEFAULT_STALE_AFTER = 10
-DEFAULT_HYSTERESIS_POLLS = 3
+# Asymmetric hysteresis: presence switches on after ON_POLLS consecutive
+# occupied candidates (fast detection), but switching back to clear requires
+# the clear candidate to persist for OFF_HOLD_SECONDS of wall-clock time
+# (slow release, so brief signal dropouts do not flicker the room).
+DEFAULT_ON_POLLS = 2
+DEFAULT_OFF_HOLD_SECONDS = 120.0
+# Extra decision margin demanded when the occupied reference is inverted
+# (occupied capture scored *below* the empty baseline): expressed in robust
+# baseline units added to the boundary, not as a multiplicative factor.
+INVERTED_REFERENCE_MARGIN_SIGMAS = 1.0
+# Two-part empty model (D1): the room aggregate is exactly 0.0 for most
+# empty polls, so the reference is a point mass p0 at zero plus a positive
+# part modelled as a robust Gaussian. POSITIVE_DENSITY_SCALE_FLOOR keeps the
+# density finite when the positive part is (nearly) constant.
+POSITIVE_DENSITY_SCALE_FLOOR = 0.02
+DENSITY_EPS = 1e-9
 MAD_SCALE = 1.4826
 MIN_EFFECT = 0.02
 # Floor for the logit-scale denominator in _score. The room aggregate can be
@@ -84,6 +101,25 @@ def _logit(value: float) -> float:
     return log(value / (1 - value))
 
 
+def _auc(empty: Iterable[float], occupied: Iterable[float]) -> float:
+    """Mann-Whitney AUC: P(random occupied sample > random empty sample).
+
+    Ties count as 0.5. Computed in O(n log n) via sorted insertion ranks —
+    unlike a MAD-based separation this stays meaningful on the mostly-zero
+    aggregates an empty room produces.
+    """
+    e = sorted(empty)
+    o = list(occupied)
+    if not e or not o:
+        return 0.5
+    wins = 0.0
+    for value in o:
+        lo = bisect_left(e, value)
+        hi = bisect_right(e, value)
+        wins += lo + 0.5 * (hi - lo)
+    return wins / (len(e) * len(o))
+
+
 def _integer(value: object, key: str, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"{key} must be an integer >= {minimum}")
@@ -116,7 +152,8 @@ class RoomPresenceModel:
     quality_gate: float = DEFAULT_QUALITY_GATE
     threshold: float = 0.55
     stale_after: int = DEFAULT_STALE_AFTER
-    hysteresis_polls: int = DEFAULT_HYSTERESIS_POLLS
+    on_polls: int = DEFAULT_ON_POLLS
+    off_hold_seconds: float = DEFAULT_OFF_HOLD_SECONDS
     state: str = "learning"
     capture_kind: str = "empty"
     last_reason: str = "init"
@@ -130,7 +167,8 @@ class RoomPresenceModel:
     _link_empty: dict[str, deque[float]] = field(default_factory=dict, init=False, repr=False)
     _link_occupied: dict[str, deque[float]] = field(default_factory=dict, init=False, repr=False)
     _stable_label: str | None = field(default=None, init=False)
-    _hysteresis_count: int = field(default=0, init=False)
+    _on_streak: int = field(default=0, init=False)
+    _clear_since: datetime | None = field(default=None, init=False)
     _away_learning: bool = field(default=False, init=False)
     _away_outlier_streak: int = field(default=0, init=False)
     _baseline_links: int = field(default=0, init=False)
@@ -140,8 +178,16 @@ class RoomPresenceModel:
     last_eval: dict | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        for key in ("baseline_window", "min_baseline", "stale_after", "hysteresis_polls"):
-            setattr(self, key, _integer(getattr(self, key), key, int(key != "hysteresis_polls")))
+        for key in ("baseline_window", "min_baseline", "stale_after"):
+            setattr(self, key, _integer(getattr(self, key), key, 1))
+        self.on_polls = _integer(self.on_polls, "on_polls", 0)
+        try:
+            off_hold = float(self.off_hold_seconds)
+        except (TypeError, ValueError):
+            raise ValueError("off_hold_seconds must be a finite number >= 0") from None
+        if not isfinite(off_hold) or off_hold < 0:
+            raise ValueError("off_hold_seconds must be a finite number >= 0")
+        self.off_hold_seconds = off_hold
         if self.min_baseline > self.baseline_window:
             raise ValueError("min_baseline cannot exceed baseline_window")
         self.quality_gate = _number(self.quality_gate, "quality_gate")
@@ -213,7 +259,8 @@ class RoomPresenceModel:
 
     def _reset_label(self) -> None:
         self._stable_label = None
-        self._hysteresis_count = 0
+        self._on_streak = 0
+        self._clear_since = None
         self.last_eval = None
 
     def reset(self) -> None:
@@ -257,11 +304,12 @@ class RoomPresenceModel:
             empty, occupied = self._link_empty[link], self._link_occupied[link]
             if min(len(empty), len(occupied)) < min_samples:
                 continue
-            med_e, mad_e = _stats(empty)
-            med_o, mad_o = _stats(occupied)
-            separation = (med_o - med_e) / max(MIN_EFFECT, MAD_SCALE * max(mad_e, mad_o))
-            # Larger link evidence is the signal; inverted links don't get promoted.
-            relative = min(1.0, max(0.0, (separation - 1.0) / 3.0))
+            # Weight by the link's Mann-Whitney AUC between its own empty and
+            # occupied captures: robust on zero-inflated data where a MAD
+            # separation would explode. AUC <= 0.5 (inverted or flat) earns
+            # the minimum weight rather than being promoted.
+            auc = _auc(empty, occupied)
+            relative = min(1.0, max(0.0, (auc - 0.5) / 0.4))
             weight = round(LINK_WEIGHT_MIN + (1 - LINK_WEIGHT_MIN) * relative, 4)
             if weight == 1.0:
                 proposed.pop(link, None)
@@ -365,8 +413,18 @@ class RoomPresenceModel:
         sample = _unit(value)
         if sample is None:
             return False
-        center, mad = _stats(self._baseline)
-        band = max(MIN_EFFECT, ADAPT_BAND_SIGMAS * MAD_SCALE * mad)
+        center, _mad = _stats(self._baseline)
+        # Band width comes from the *anchor* baseline's spread, not the
+        # running one: like the link-level noise estimate in B1, the running
+        # MAD collapses as in-band samples accumulate and would progressively
+        # narrow the admission band (self-truncating adaptation).
+        anchor_mad = (self._baseline_anchor[1] if self._baseline_anchor is not None
+                      else _mad)
+        # A zero-MAD anchor (perfectly flat capture) still implies at least
+        # the sensor's resolution; without this floor the adapt band would
+        # collapse to MIN_EFFECT and freeze the baseline permanently.
+        band = max(MIN_EFFECT, ADAPT_BAND_SIGMAS * MAD_SCALE
+                   * max(anchor_mad, POSITIVE_DENSITY_SCALE_FLOOR))
         if abs(sample - center) > band:
             return False
         if self._drift_exceeded(sample):
@@ -411,15 +469,25 @@ class RoomPresenceModel:
 
     def update(self, value: float | None, *, eligible: bool,
                link_evidence: Iterable[tuple[str, float]] | None = None,
-               quality: float | None = None) -> dict:
-        """Process one fresh poll. If quality is omitted, the caller gates it."""
+               quality: float | None = None,
+               now: datetime | None = None) -> dict:
+        """Process one fresh poll. If quality is omitted, the caller gates it.
+
+        ``now`` timestamps the poll for the asymmetric hysteresis hold; it
+        defaults to the wall clock. ``link_evidence`` may be any iterable —
+        it is materialized once so generators are not consumed twice.
+        """
         self.last_eval = None
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        pairs = (tuple(link_evidence) if link_evidence is not None else None)
         sample = _unit(value)
         quality_value = _unit(quality)
         quality_ok = quality is None or (quality_value is not None and quality_value >= self.quality_gate)
         if not eligible or sample is None or not quality_ok:
             self._ineligible_streak = min(self.stale_after, self._ineligible_streak + 1)
-            self._hysteresis_count = 0
+            self._on_streak = 0
             if self.state == "ready" and self._ineligible_streak >= self.stale_after:
                 self.state = "stale"
                 self._reset_label()
@@ -430,20 +498,15 @@ class RoomPresenceModel:
         if self.state == "capturing":
             self._capture_buffer.append(sample)
             self._capture_remaining = max(0, self.min_baseline - len(self._capture_buffer))
-            self._capture_link_sample(link_evidence)
+            self._capture_link_sample(pairs)
             return self._result(None, "unknown", ("capture_in_progress",))
         if not self.baseline_ready:
             return self._result(None, "unknown", ("baseline_incomplete",))
         if self.state == "stale":
             self.last_reason = "recovered_eligible_samples"
         self.state = "ready"
-        link_count = None
-        if link_evidence is not None:
-            try:
-                link_count = len(link_evidence)
-            except TypeError:
-                link_count = sum(1 for _ in link_evidence)
-        return self._score(sample, link_count=link_count)
+        link_count = len(pairs) if pairs is not None else None
+        return self._score(sample, link_count=link_count, now=moment)
 
     def _capture_link_sample(self, pairs: Iterable[tuple[str, float]] | None) -> None:
         self._link_samples_into(self._capture_links, pairs)
@@ -475,7 +538,51 @@ class RoomPresenceModel:
                     "or check for environmental interference.")
         return None
 
-    def _score(self, value: float, *, link_count: int | None = None) -> dict:
+    @staticmethod
+    def _two_part(values: Iterable[float], x: float) -> tuple[float, float, float]:
+        """Two-part density model for a 0..1 reference: (density, p0, exceedance).
+
+        The empty room aggregate is usually *exactly* 0.0, so a plain robust
+        Gaussian would give that mass probability zero and every tiny positive
+        value an absurd density ratio. Instead the reference is split into a
+        point mass ``p0`` at zero and a positive part modelled as a robust
+        Gaussian (median / MAD sigma, floored). ``exceedance`` is the
+        add-half-smoothed P(reference >= x), kept as a fallback score when no
+        occupied reference exists.
+        """
+        data = [v for v in values]
+        n = len(data)
+        if n == 0:
+            return DENSITY_EPS, 0.0, 1.0
+        zeros = sum(1 for v in data if v == 0.0)
+        p0 = zeros / n
+        pos = [v for v in data if v > 0.0]
+        if pos:
+            med = median(pos)
+            spread = max(POSITIVE_DENSITY_SCALE_FLOOR,
+                         MAD_SCALE * median(abs(v - med) for v in pos))
+        else:
+            med, spread = 0.0, POSITIVE_DENSITY_SCALE_FLOOR
+        if x <= 0.0:
+            density = p0
+            # P(X >= 0) = 1 for unit-scale evidence.
+            exceedance = 1.0
+        else:
+            z = (x - med) / spread
+            density = ((1.0 - p0) * exp(-0.5 * z * z)
+                       / (spread * sqrt(2.0 * pi))) if pos else 0.0
+            # Survival of the positive part under a *wider* scale floor than
+            # the density: with a perfectly flat baseline the raw empirical
+            # exceedance is 0 for any unseen value, which would saturate the
+            # fallback score. MIN_SCORE_SCALE keeps mid-range margins graded,
+            # matching the role it played for the old logit score.
+            wide = max(MIN_SCORE_SCALE, spread)
+            zw = (x - med) / wide
+            exceedance = (1.0 - p0) * 0.5 * erfc(zw / sqrt(2.0)) if pos else 0.0
+        return density, p0, exceedance
+
+    def _score(self, value: float, *, link_count: int | None = None,
+               now: datetime | None = None) -> dict:
         center, mad = _stats(self._baseline)
         scale = max(MIN_SCORE_SCALE, MAD_SCALE * mad)
         boundary = center + max(MIN_EFFECT, EMPTY_MARGIN_SIGMAS * MAD_SCALE * mad)
@@ -493,31 +600,42 @@ class RoomPresenceModel:
             evidence.append("occupied_reference")
         elif reference == "inverted":
             # Inverted reference: occupied shows LOWER evidence than empty.
-            # This is physically impossible for presence detection, so we:
-            # 1. Ignore the occupied reference for scoring
-            # 2. Add explicit warning evidence
-            # 3. Use a more conservative boundary (higher threshold)
+            # The occupied model is excluded from the likelihood ratio below;
+            # the boundary additionally demands an additive margin in robust
+            # baseline units so a backwards calibration cannot lower the bar.
             evidence.append("inverted_occupied_reference_ignored")
-            # Increase boundary by 50% to be more conservative with inverted refs
-            boundary = boundary * 1.5
+            boundary += INVERTED_REFERENCE_MARGIN_SIGMAS * scale
         elif reference == "weak":
             evidence.append("weak_reference_separation")
-        elif reference != "missing":
-            evidence.append("inverted_occupied_reference")
-        # Safeguard: rooms without occupied reference should be cautious about "occupied" labels.
-        # Only suppress moderate scores (<0.8) to avoid false positives; allow high scores to pass.
-        no_occupied_ref = reference == "missing"
+        # The configured threshold shifts the decision boundary in robust
+        # units, preserving its meaning now that the score is a likelihood.
         threshold_logit = _logit(self.threshold)
-        boundary = max(center + MIN_EFFECT, boundary + scale * (threshold_logit - _logit(0.55)))
+        boundary = max(center + MIN_EFFECT,
+                       boundary + scale * (threshold_logit - _logit(0.55)))
         if boundary > 1:
             evidence.append("no_score_headroom")
 
+        # Score = likelihood ratio between the occupied and empty reference
+        # densities when a usable occupied capture exists; otherwise the
+        # complement of the empty exceedance probability. Both component
+        # likelihoods are exposed for Bayes-style fusion (e.g. Area Occupancy
+        # Detection) — they are densities under each hypothesis, not
+        # posteriors.
+        likelihood_empty, _p0_empty, exceedance = self._two_part(self._baseline, value)
+        likelihood_occupied: float | None = None
+        if reference == "usable":
+            likelihood_occupied, _p0_occ, _ = self._two_part(self._occupied, value)
+            lr = ((likelihood_occupied + DENSITY_EPS)
+                  / (likelihood_empty + DENSITY_EPS))
+            lr = min(1e4, max(1e-4, lr))
+            score = lr / (1.0 + lr)
+        else:
+            score = 1.0 - exceedance
+        # Safeguard: rooms without occupied reference should be cautious about "occupied" labels.
+        # Only suppress moderate scores (<0.8) to avoid false positives; allow high scores to pass.
+        no_occupied_ref = reference == "missing"
         rank = _rank(self._baseline, value)
-        # The rank refines the curve, but it cannot lower the absolute margin.
         margin = value - boundary
-        z = threshold_logit + margin / scale + 0.25 * (rank - _rank(self._baseline, boundary))
-        bounded_z = max(-700.0, min(700.0, z))
-        score = 1 / (1 + exp(-bounded_z))
         candidate = "occupied" if margin >= 0 else "clear"
         # Apply safeguard: suppress "occupied" label for rooms without occupied reference
         # only for moderate scores. High scores (>0.8) indicate strong evidence and should pass.
@@ -528,7 +646,7 @@ class RoomPresenceModel:
             self._reset_label()
             label = "unknown"
         else:
-            label = self._apply_label_hysteresis(candidate)
+            label = self._apply_label_hysteresis(candidate, now or datetime.now(timezone.utc))
         self.last_eval = {
             "value": round(value, 4), "baseline_median": round(center, 4),
             "baseline_spread": round(mad, 4), "baseline_percentile": round(rank * 100, 1),
@@ -536,22 +654,55 @@ class RoomPresenceModel:
             "occupied_percentile": round(_rank(self._occupied, value) * 100, 1) if self.occupied_reference_ready else None,
             "reference_separation": round(separation, 3) if separation is not None else None,
             "occupied_reference_status": reference, "decision_boundary": round(boundary, 4),
-            "score_logit": round(z, 3), "candidate_label": candidate if boundary <= 1 else "unknown",
+            "likelihood_empty": round(likelihood_empty, 6),
+            "likelihood_occupied": (round(likelihood_occupied, 6)
+                                    if likelihood_occupied is not None else None),
+            "candidate_label": candidate if boundary <= 1 else "unknown",
             "baseline_links": self._baseline_links or None, "evidence_links": link_count,
             "baseline_drift_suspect": self._baseline_drift_suspect,
         }
         return self._result(round(score, 4) if label != "unknown" else None, label, tuple(evidence))
 
-    def _apply_label_hysteresis(self, candidate: str) -> str:
-        if self._stable_label is None or self.hysteresis_polls <= 1:
+    def _apply_label_hysteresis(self, candidate: str, now: datetime) -> str:
+        """Asymmetric hysteresis: fast ON, slow OFF.
+
+        Turning ``occupied`` requires ``on_polls`` consecutive occupied
+        candidates; once occupied, the label only returns to ``clear`` after
+        clear candidates have persisted for ``off_hold_seconds`` of
+        wall-clock time (measured from the first contrary candidate, so a
+        long occupancy does not make the release instant).
+        """
+        if candidate not in ("occupied", "clear"):
+            # Suppressed/eval-only candidates (e.g. "unknown" without an
+            # occupied reference) bypass hysteresis without corrupting the
+            # stable label.
+            return candidate
+        if self._stable_label is None:
             self._stable_label = candidate
-        elif candidate != self._stable_label:
-            self._hysteresis_count += 1
-            if self._hysteresis_count < self.hysteresis_polls:
-                return self._stable_label
-            self._stable_label = candidate
-        self._hysteresis_count = 0
-        return candidate
+            return candidate
+        if candidate == "occupied":
+            self._clear_since = None
+            if self._stable_label != "occupied":
+                self._on_streak += 1
+                if self._on_streak >= max(1, self.on_polls):
+                    self._stable_label = "occupied"
+                    self._on_streak = 0
+            return self._stable_label
+        # candidate == "clear"
+        self._on_streak = 0
+        if self._stable_label == "occupied":
+            if self.off_hold_seconds <= 0:
+                self._stable_label = "clear"
+                self._clear_since = None
+                return "clear"
+            if self._clear_since is None:
+                self._clear_since = now
+            if (now - self._clear_since).total_seconds() >= self.off_hold_seconds:
+                self._stable_label = "clear"
+                self._clear_since = None
+            return self._stable_label
+        self._stable_label = "clear"
+        return "clear"
 
     def _result(self, score: float | None, label: str, evidence: tuple[str, ...]) -> dict:
         return {"probability": score, "label": label,
@@ -565,7 +716,8 @@ class RoomPresenceModel:
                 "baseline": list(self._baseline), "occupied": list(self._occupied),
                 "baseline_window": self.baseline_window, "min_baseline": self.min_baseline,
                 "quality_gate": self.quality_gate, "threshold": self.threshold,
-                "stale_after": self.stale_after, "hysteresis_polls": self.hysteresis_polls,
+                "stale_after": self.stale_after, "on_polls": self.on_polls,
+                "off_hold_seconds": self.off_hold_seconds,
                 "last_reason": self.last_reason if self.state not in ("capturing", "stale") else "restored",
                 "baseline_links": self._baseline_links,
                 "link_weights": dict(self._link_weights),
@@ -592,11 +744,22 @@ class RoomPresenceModel:
             return default if key == "threshold" and not 0 < value < 1 else value
 
         window = integer("baseline_window", DEFAULT_BASELINE_WINDOW)
+        # ``on_polls``/``off_hold_seconds`` replace ``hysteresis_polls``; fall
+        # back to the legacy field so pre-v12 persisted models still load
+        # (the version check below forces recalibration anyway).
+        on_polls = integer("on_polls",
+                           integer("hysteresis_polls", DEFAULT_ON_POLLS, 0), 0)
+        try:
+            off_hold = float(data.get("off_hold_seconds", DEFAULT_OFF_HOLD_SECONDS))
+            if not isfinite(off_hold) or off_hold < 0:
+                off_hold = DEFAULT_OFF_HOLD_SECONDS
+        except (TypeError, ValueError):
+            off_hold = DEFAULT_OFF_HOLD_SECONDS
         model = cls(str(data.get("room_id", "room")), baseline_window=window,
                     min_baseline=min(window, integer("min_baseline", DEFAULT_MIN_BASELINE)),
                     quality_gate=number("quality_gate", DEFAULT_QUALITY_GATE),
                     threshold=number("threshold", 0.55), stale_after=integer("stale_after", DEFAULT_STALE_AFTER),
-                    hysteresis_polls=integer("hysteresis_polls", DEFAULT_HYSTERESIS_POLLS, 0))
+                    on_polls=on_polls, off_hold_seconds=off_hold)
         if data.get("version") != MODEL_VERSION:
             model.last_reason = "model_version_changed_recalibrate"
             return model
@@ -700,7 +863,9 @@ def capture_status(model_state: dict) -> dict:
         if model_state.get("occupied_reference"):
             detail += f" · occupied reference {model_state.get('occupied_samples', 0)} samples"
         if quality_warning:
-            detail += f" · ⚠️ {quality_warning[:100]}..."
+            warning = (quality_warning[:100] + "..."
+                       if len(quality_warning) > 100 else quality_warning)
+            detail += f" · ⚠️ {warning}"
         if model_state.get("baseline_drift_suspect"):
             return {**result, "status": "Baseline suspect: recapture empty baseline",
                     "detail": detail,

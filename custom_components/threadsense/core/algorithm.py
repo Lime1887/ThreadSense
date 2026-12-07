@@ -24,12 +24,13 @@ Data-level rules implemented here (see docs/signal_model.md):
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
 from math import erfc, isfinite, log, sqrt
 from statistics import median
-from typing import Any, Iterable
+from typing import Any
 
 from .samples import LinkState, RoomState, SignalSample
 
@@ -624,7 +625,7 @@ def _common_mode_adjustments(raws: dict[str, float],
 
 def group_link_paths(
     states: Iterable[LinkState],
-    endpoints: dict[str, tuple[str, str] | None] | None = None,
+    endpoints: Mapping[str, tuple[str, str] | None] | None = None,
 ) -> tuple[list[LinkState], dict[str, tuple[str, ...]]]:
     """Merge directed links measuring the same physical path into one evidence.
 

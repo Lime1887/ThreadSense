@@ -34,24 +34,28 @@ def _small_model(**kw):
 
 
 def test_tiny_rise_does_not_trigger_flat_reference():
-    m = RoomPresenceModel("office", hysteresis_polls=0)
+    m = RoomPresenceModel("office", on_polls=0, off_hold_seconds=0)
     _capture(m, "empty", 0.20)
     assert m.update(0.2001, eligible=True)["label"] == "clear"
 
 
-def test_monotonic_with_occupied_reference():
-    m = _small_model(hysteresis_polls=0)
+def test_score_tracks_occupied_reference():
+    m = _small_model(on_polls=0, off_hold_seconds=0)
     _capture(m, "empty", 0.20)
     _capture(m, "occupied", 0.40)
-    results = [m.update(i / 1000, eligible=True) for i in range(1001)]
-    scores = [r["probability"] for r in results]
-    assert scores == sorted(scores)
-    labels = [results[i]["label"] for i in (200, 400, 900)]
+    # The score is a likelihood ratio: it peaks at the occupied reference,
+    # is minimal at the empty reference, and is not monotonic in the raw
+    # value (values beyond both references are ambiguous under both).
+    empty_score = m.update(0.20, eligible=True)["probability"]
+    occ_score = m.update(0.40, eligible=True)["probability"]
+    assert empty_score is not None and occ_score is not None
+    assert empty_score < occ_score
+    labels = [m.update(v, eligible=True)["label"] for v in (0.20, 0.40, 0.90)]
     assert labels == ["clear", "occupied", "occupied"]
 
 
 def test_weak_and_inverted_reference_fall_back():
-    m = _small_model(hysteresis_polls=0)
+    m = _small_model(on_polls=0, off_hold_seconds=0)
     _capture(m, "empty", 0.20)
     expected = m.update(0.28, eligible=True)["probability"]
     for value, status in ((0.21, "weak"), (0.1, "inverted")):
@@ -79,7 +83,7 @@ def test_abort_early_commit_and_replace():
 
 
 def test_hysteresis_requires_consecutive_polls():
-    m = _small_model(hysteresis_polls=3, stale_after=2)
+    m = _small_model(on_polls=3, stale_after=2)
     _capture(m, "empty", 0.2)
     assert m.update(0.2, eligible=True)["label"] == "clear"
     for _ in range(2):
@@ -131,14 +135,14 @@ def test_threshold_can_raise_decision_boundary():
     b = _small_model(threshold=0.9)
     for m in (a, b):
         _capture(m, "empty", 0.2)
-    # Without occupied reference, threshold affects the boundary
-    # Lower threshold should be more sensitive to deviations
-    result_a = a.update(0.25, eligible=True)
-    result_b = b.update(0.25, eligible=True)
-    # The probability should differ based on threshold
-    assert result_a["probability"] != result_b["probability"]
-    # With hysteresis_polls=0 in _small_model, labels should reflect candidate
-    # Higher threshold should require more deviation for "occupied"
+    # The score is now a likelihood and does not depend on the threshold;
+    # the threshold only shifts the decision boundary (and thus the label).
+    result_a = a.update(0.3, eligible=True)
+    result_b = b.update(0.3, eligible=True)
+    assert result_a["probability"] == result_b["probability"]
+    assert a.last_eval["decision_boundary"] < b.last_eval["decision_boundary"]
+    assert result_a["label"] == "occupied"
+    assert result_b["label"] == "clear"
 
 
 def test_quality_gate_and_frozen_reference():

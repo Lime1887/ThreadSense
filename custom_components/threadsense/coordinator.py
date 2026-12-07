@@ -712,7 +712,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         return {link: tuple(rooms) for link, rooms in extras.items()}
 
     def _link_weight_map(self, link_rooms: dict[str, str],
-                         link_extra_rooms: dict[str, tuple[str, ...]]) -> dict:
+                         link_extra_rooms: dict[str, tuple[str, ...]]) -> dict[tuple[str, str] | str, float]:
         """Per-(room, link) aggregation weight: scope prior × learned weight.
 
         The scope prior (intra/inter-room, target resolution) is static; the
@@ -722,12 +722,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         Secondary-room contributions use a fixed damped weight instead of
         the scope prior.
         """
-        weights: dict = {}
+        weights: dict[tuple[str, str] | str, float] = {}
         for link, room in link_rooms.items():
             model = self.room_models.get(room)
             learned = model.link_weights.get(link, 1.0) if model else 1.0
-            scope = _LINK_SCOPE_WEIGHTS.get(
-                (self._link_signals.get(link) or {}).get("link_scope"), 1.0)
+            scope_key = (self._link_signals.get(link) or {}).get("link_scope")
+            scope = (_LINK_SCOPE_WEIGHTS.get(scope_key, 1.0)
+                     if isinstance(scope_key, str) else 1.0)
             weights[(room, link)] = scope * learned
         for link, rooms in link_extra_rooms.items():
             for room in rooms:
@@ -786,7 +787,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     def _path_room_maps(self, members: dict[str, tuple[str, ...]],
                         link_rooms: dict[str, str],
                         link_extra_rooms: dict[str, tuple[str, ...]] | None,
-                        link_weights: dict | None):
+                        link_weights: dict[tuple[str, str] | str, float] | None):
         """Room assignment and weights for path-level LinkStates.
 
         A path belongs to the rooms of *both* endpoints: each member link
@@ -822,10 +823,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             member_weights = []
             for member in mids:
                 member_room = link_rooms.get(member)
-                weight = weights.get((member_room, member), weights.get(member))
+                weight = weights.get(member)
+                if member_room is not None:
+                    weight = weights.get((member_room, member), weight)
                 if weight is None:
-                    scope = _LINK_SCOPE_WEIGHTS.get(
-                        (self._link_signals.get(member) or {}).get("link_scope"), 1.0)
+                    scope_key = (self._link_signals.get(member) or {}).get("link_scope")
+                    scope = (_LINK_SCOPE_WEIGHTS.get(scope_key, 1.0)
+                             if isinstance(scope_key, str) else 1.0)
                     model = self.room_models.get(member_room or "")
                     learned = model.link_weights.get(member, 1.0) if model else 1.0
                     weight = scope * learned
@@ -835,9 +839,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         return prooms, pextra, pweights
 
     def _aggregate_rooms(self, link_rooms: dict[str, str],
-                         link_weights: dict | None = None,
+                         link_weights: dict[tuple[str, str] | str, float] | None = None,
                          link_extra_rooms: dict[str, tuple[str, ...]] | None = None,
-                         link_endpoints: dict | None = None) -> dict[str, RoomState]:
+                         link_endpoints: dict[str, tuple[str, str]] | None = None) -> dict[str, RoomState]:
         """Aggregate links and emit an explicit unknown state per configured room."""
         states = list(self.links.values())
         if link_endpoints:
@@ -961,7 +965,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 out = model.update(
                     value, eligible=sample_eligible,
                     link_evidence=(raw.link_evidence if raw else None),
-                    quality=(raw.data_quality if raw else None))
+                    quality=(raw.data_quality if raw else None),
+                    now=dt_util.utcnow())
                 if self._away_mode and room_id != UNASSIGNED_ROOM:
                     model.begin_away_learning()
                     if sample_eligible:

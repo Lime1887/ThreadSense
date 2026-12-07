@@ -26,7 +26,8 @@ def test_model_stays_unknown_until_baseline_ready():
 
 
 def test_capture_window_marks_baseline_and_scores_deviations():
-    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
+                          off_hold_seconds=0)
     m.request_capture()
     assert m.state == "capturing"
     # Enough samples that the empirical CDF resolves the deviation; the
@@ -79,7 +80,7 @@ def test_drift_track_never_learns_anomalous_values():
 
 
 def _empty_room_model(rng, sigma=0.1):
-    m = RoomPresenceModel(room_id="r")
+    m = RoomPresenceModel(room_id="r", off_hold_seconds=0)
     m.request_capture("empty")
     for _ in range(m.min_baseline):
         m.update(0.5 + rng.gauss(0, sigma), eligible=True)
@@ -149,7 +150,8 @@ def test_serialization_roundtrip():
 
 
 def test_occupied_reference_improves_two_point_classification():
-    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
+                          off_hold_seconds=0)
     m.request_capture("empty")
     for _ in range(30):
         m.update(0.02, eligible=True)
@@ -197,7 +199,8 @@ def test_small_reference_gap_still_scores_occupied():
     # Regression: the scoring distance floor must match the aggregate's real
     # spread (~0.05), not the drift floor (0.2). With the old floor a value
     # sitting exactly on the occupied reference scored ~0.53 -> clear.
-    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
+                          off_hold_seconds=0)
     m.request_capture("empty")
     for _ in range(30):
         m.update(0.40, eligible=True)
@@ -362,31 +365,41 @@ def test_last_eval_exposes_score_inputs_for_transparency():
     assert m.last_eval is None
 
 
-def test_label_hysteresis_requires_consecutive_polls_to_flip():
+def test_label_hysteresis_is_asymmetric_fast_on_slow_off():
+    from datetime import datetime, timedelta, timezone
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
-                          hysteresis_polls=3)
+                          on_polls=3, off_hold_seconds=120)
     m.request_capture()
     for _ in range(60):
         m.update(0.02, eligible=True)
     m.complete_capture()
     # The first scored poll adopts its candidate immediately.
-    assert m.update(0.9, eligible=True)["label"] == "occupied"
-    # Two clear polls are not enough to flip the label back.
-    assert m.update(0.02, eligible=True)["label"] == "occupied"
-    assert m.update(0.02, eligible=True)["label"] == "occupied"
-    assert m.update(0.02, eligible=True)["label"] == "clear"
-    # Symmetric on the way back up: single occupied polls stay clear.
-    assert m.update(0.9, eligible=True)["label"] == "clear"
-    assert m.update(0.9, eligible=True)["label"] == "clear"
-    assert m.update(0.9, eligible=True)["label"] == "occupied"
-    # The raw probability is still reported every poll, ungated.
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
+    # OFF is time-based: clear candidates must persist for off_hold_seconds.
+    assert m.update(0.02, eligible=True, now=t0)["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=60))["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=119))["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=120))["label"] == "clear"
+    # ON is poll-based: on_polls consecutive occupied candidates flip back.
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
+    # A contrary candidate restarts the off-hold clock.
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=100))["label"] == "occupied"
+    assert m.update(0.9, eligible=True, now=t0 + timedelta(seconds=110))["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=111))["label"] == "occupied"
+    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=231))["label"] == "clear"
+    # The candidate label is reported every poll, ungated by hysteresis.
+    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
     assert m.last_eval["candidate_label"] == "occupied"
 
 
 def _paired_capture_model():
     """Small model with one flat and one discriminating link, fully captured."""
     m = RoomPresenceModel(room_id="r", baseline_window=6, min_baseline=4,
-                          hysteresis_polls=0)
+                          on_polls=0, off_hold_seconds=0)
     m.request_capture("empty")
     for _ in range(4):
         m.update(0.2, eligible=True,
@@ -513,7 +526,7 @@ def test_from_dict_sanitizes_malformed_stored_values():
         "version": MODEL_VERSION, "room_id": "r",
         "baseline_window": 30, "min_baseline": 500,  # clamped to the window
         "quality_gate": float("nan"), "threshold": "bad",
-        "stale_after": -2, "hysteresis_polls": "x",
+        "stale_after": -2, "on_polls": "x", "off_hold_seconds": "bad",
         "baseline": [0.1, float("nan"), float("inf"), True, "x", 10**400, 0.2],
         "occupied": [float("-inf"), 0.9],
         "capture_remaining": "abc", "hysteresis_count": -7,
@@ -527,7 +540,8 @@ def test_from_dict_sanitizes_malformed_stored_values():
     assert m.threshold == 0.55
     # v6 falls back to the documented defaults for out-of-range scalars.
     assert m.stale_after == 10
-    assert m.hysteresis_polls == 3
+    assert m.on_polls == 2
+    assert m.off_hold_seconds == 120.0
     assert list(m._baseline) == [0.1, 0.2]
     assert list(m._occupied) == [0.9]
     # v6 only persists learned weights in [LINK_WEIGHT_MIN, 1): "b"=2.0 and
@@ -700,7 +714,7 @@ def test_score_scale_floor_keeps_mid_margins_graded():
     # A perfectly flat baseline (MAD 0) must not turn a modest margin into
     # a saturated ~1.0 score; the scale floor keeps the logit graded.
     m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55,
-                          hysteresis_polls=0)
+                          on_polls=0, off_hold_seconds=0)
     m.request_capture("empty")
     for _ in range(60):
         m.update(0.2, eligible=True)
@@ -972,3 +986,83 @@ def test_capture_status_flags_suspect_baseline():
         "last_reason": "empty_capture_complete",
     })
     assert status_clean["status"] == "Calibrated"
+
+
+def test_null_inflated_baseline_scores_zeros_as_empty():
+    # An empty room produces mostly exact 0.0 aggregates: the two-part model
+    # must treat 0.0 as the most empty-like value and expose the component
+    # likelihoods for Bayes-style fusion.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, off_hold_seconds=0)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.0, eligible=True)
+    m.complete_capture()
+    out = m.update(0.0, eligible=True)
+    assert out["label"] == "clear"
+    assert out["probability"] is not None and out["probability"] < 0.1
+    ev = m.last_eval
+    assert ev["likelihood_empty"] is not None
+    assert ev["likelihood_occupied"] is None  # no occupied capture yet
+
+
+def test_null_inflated_baseline_positive_values_score_high():
+    m = RoomPresenceModel(room_id="r", min_baseline=5, off_hold_seconds=0)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.0, eligible=True)
+    m.complete_capture()
+    out = m.update(0.8, eligible=True)
+    # Any positive evidence against an all-zero empty reference is suspicious.
+    assert out["probability"] is not None and out["probability"] > 0.8
+
+
+def test_inverted_reference_adds_additive_margin():
+    # D3: an inverted occupied reference must raise the decision boundary by
+    # a fixed robust margin, not by a multiplicative factor on the boundary.
+    m = RoomPresenceModel(room_id="r", min_baseline=5, off_hold_seconds=0)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.6, eligible=True)
+    m.complete_capture()
+    plain = m.update(0.65, eligible=True)
+    boundary_plain = m.last_eval["decision_boundary"]
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.3, eligible=True)  # lower than empty -> inverted
+    m.complete_capture()
+    out = m.update(0.65, eligible=True)
+    boundary_inverted = m.last_eval["decision_boundary"]
+    assert boundary_inverted > boundary_plain
+    assert "inverted_occupied_reference_ignored" in out["evidence"]
+
+
+def test_adapt_band_uses_anchor_spread_not_running_mad():
+    # D5: the adapt band width comes from the anchor baseline's spread. A
+    # tight running baseline must not collapse the band and freeze learning.
+    m = RoomPresenceModel.from_dict({
+        "version": MODEL_VERSION, "room_id": "r", "min_baseline": 5,
+        "baseline": [0.50] * 60,
+        "baseline_anchor": [0.50, 0.05],
+    })
+    assert m.baseline_ready
+    # |0.60 - 0.50| = 0.10: inside the anchor-based band (~0.15) and inside
+    # the drift bound, but far outside what the running MAD (~0) would allow.
+    assert m.adapt(0.60) is True
+
+
+def test_hysteresis_fields_roundtrip_and_legacy_fallback():
+    m = RoomPresenceModel(room_id="r", on_polls=1, off_hold_seconds=30)
+    m.request_capture("empty")
+    for _ in range(m.min_baseline):
+        m.update(0.1, eligible=True)
+    m.complete_capture()
+    data = m.to_dict()
+    assert data["on_polls"] == 1
+    assert data["off_hold_seconds"] == 30
+    restored = RoomPresenceModel.from_dict(data)
+    assert restored.on_polls == 1
+    assert restored.off_hold_seconds == 30
+    # Legacy payloads only carry hysteresis_polls: it maps to on_polls.
+    legacy = RoomPresenceModel.from_dict(
+        {k: v for k, v in data.items() if k != "on_polls"} | {"hysteresis_polls": 4})
+    assert legacy.on_polls == 4
