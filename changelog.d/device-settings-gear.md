@@ -1,1 +1,0 @@
-- The settings gear on the ThreadSense device page now opens the integration options flow instead of the sidebar panel view; the panel remains available via its sidebar entry.
