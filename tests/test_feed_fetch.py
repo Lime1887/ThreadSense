@@ -180,7 +180,8 @@ async def test_raw_recording_buffers_samples_only_when_enabled(tmp_path, monkeyp
     coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
                                      entry_data={"record_raw": True})
     await coordinator._async_update_data()
-    assert len(coordinator._raw_records) == 2  # one record per neighbor row
+    samples = [r for r in coordinator._raw_records if "kind" not in r]
+    assert len(samples) == 2  # one record per neighbor row
 
 
 async def test_raw_recording_off_by_default(tmp_path, monkeypatch):
@@ -195,17 +196,36 @@ async def test_raw_export_writes_jsonl_with_meta(tmp_path, monkeypatch):
     coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
                                      entry_data={"record_raw": True})
     await coordinator._async_update_data()
-    path, count = await coordinator.async_export_raw_samples()
-    assert count == len(coordinator._raw_records) > 0
-    lines = open(path, encoding="utf-8").read().splitlines()
+    result = await coordinator.async_export_raw_samples()
+    assert result["records"] == len(coordinator._raw_records) > 0
+    lines = open(result["path"], encoding="utf-8").read().splitlines()
     meta = json.loads(lines[0])["_meta"]
     assert meta["kind"] == "threadsense_raw_export"
     assert meta["model_version"]
     assert meta["options"]["record_raw"] is True
+    assert "sample" in meta["record_kinds"]
     records = [json.loads(line) for line in lines[1:]]
-    assert len(records) == count
-    assert all(r["link"].startswith("node-1:") for r in records)
-    assert all("rssi" in r and "lqi" in r and "t" in r for r in records)
+    assert len(records) == result["records"]
+    samples = [r for r in records if "kind" not in r]
+    assert len(samples) == 2
+    assert all(r["link"].startswith("node-1:") for r in samples)
+    assert all("rssi" in r and "lqi" in r and "t" in r for r in samples)
+    # Context lines mark themselves with a kind; sys carries away-mode flags.
+    kinds = {r.get("kind") for r in records if "kind" in r}
+    assert "sys" in kinds
+    sys_rec = next(r for r in records if r.get("kind") == "sys")
+    assert "away_mode" in sys_rec
+
+
+async def test_raw_export_uses_www_for_download_url(tmp_path, monkeypatch):
+    (tmp_path / "www").mkdir()
+    body = json.dumps(_feed(1)).encode()
+    coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
+                                     entry_data={"record_raw": True})
+    await coordinator._async_update_data()
+    result = await coordinator.async_export_raw_samples()
+    assert result["url"] and result["url"].startswith("/local/threadsense_raw_")
+    assert result["path"].startswith(str(tmp_path / "www"))
 
 
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):

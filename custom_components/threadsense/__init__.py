@@ -116,12 +116,12 @@ async def _async_export_raw_samples(hass: "HomeAssistant", call) -> dict:
         if not hasattr(coordinator, "async_export_raw_samples"):
             continue
         try:
-            path, records = await coordinator.async_export_raw_samples()
+            result = await coordinator.async_export_raw_samples()
         except Exception:  # noqa: BLE001 - one entry must not block others
             _LOGGER.warning("ThreadSense raw export failed for entry %s",
                             entry_id, exc_info=True)
             continue
-        files.append({"entry_id": entry_id, "path": path, "records": records})
+        files.append({"entry_id": entry_id, **result})
     return {"files": files}
 
 

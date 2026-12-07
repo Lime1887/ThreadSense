@@ -31,12 +31,21 @@ Feed URLs and room mappings live only in the config entry — never commit them.
 
 For offline analysis of the detection model, ThreadSense can buffer the raw per-link measurements it consumes.
 Enable **Raw data recording** in the integration options (or the panel's *Rohdatenaufzeichnung* checkbox, or `threadsense.set_options` with `record_raw: true`).
-While enabled, every poll appends one JSON record per measured link — timestamp, link id, resolved room, RSSI/LQI, RSSI/LQI averages, link age, error rates, route metrics and frame counters — to a bounded in-memory ring buffer (`RAW_EXPORT_MAX_RECORDS` = 100 000 records, roughly the last 1–2 hours at typical Matter polling rates).
+While enabled, every poll appends records to a bounded in-memory ring buffer (`RAW_EXPORT_MAX_RECORDS` = 100 000 records, roughly the last 1–2 hours at typical Matter polling rates):
+
+- one record per measured link — timestamp, link id, resolved room, RSSI/LQI, RSSI averages, link age, error rates, route metrics and frame counters;
+- one `ctx` record per room with the states of the HA entities assigned to its area (motion detectors, mmWave/radar sensors, lights — assign those entities to the room's HA area so they are picked up);
+- one `sys` record per poll with the effective away-mode flags.
+
 Nothing is written to disk or sent anywhere while recording.
 
-To export, call the `threadsense.export_raw_samples` service (Developer Tools → Actions, or `return_response` via the API/YAML).
-It writes `threadsense_raw_<entry_id>_<utc-timestamp>.jsonl` into the Home Assistant config directory and returns the path and record count.
-The first line is a `_meta` object (model version, effective options, link→room map, room states and model summaries); each following line is one raw sample.
+To export, call the `threadsense.export_raw_samples` service (Developer Tools → Actions; it also returns the result when called with `return_response`).
+The file is written as `threadsense_raw_<entry_id>_<utc-timestamp>.jsonl`:
+
+- into the `www` directory when it exists — then it is downloadable in the browser at `http://<ha-host>:8123/local/threadsense_raw_....jsonl` (the service response contains the exact `url`; note `/local/` is reachable without login on your LAN, so delete the file when done);
+- otherwise into the HA config directory root — fetch it via Studio Code Server, the File editor or Samba.
+
+The first line is a `_meta` object (model version, effective options, link→room map, room states, model summaries, record-kind legend); each following line is one record — raw link samples have no `kind` field, context lines carry `kind: "ctx"` or `"sys"`.
 Delete the file when the analysis is done — it contains the same RF measurements the integration already handles, just as a time series.
 
 ## Install

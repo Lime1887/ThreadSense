@@ -5,6 +5,7 @@ import asyncio
 from collections import deque
 from datetime import timedelta
 import json
+import os
 import logging
 import math
 import time
@@ -997,16 +998,51 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 record[key] = meta.get(key)
             self._raw_records.append(record)
 
-    async def async_export_raw_samples(self) -> tuple[str, int]:
-        """Write buffered raw samples as JSONL into the HA config dir.
+    def _record_context_snapshot(self) -> None:
+        """Buffer HA entity context for offline ground-truth correlation.
 
-        Returns ``(path, record_count)``. The first line is a ``_meta``
-        object with the model version, options and room mapping needed to
-        replay the data offline; every following line is one sample.
+        One ``ctx`` record per room with the states of the entities assigned
+        to its HA area (motion detectors, mmWave/radar sensors, lights, ... —
+        whatever ``_room_context`` already collects) plus one ``sys`` record
+        with the effective away-mode flags. These lines carry ``kind`` so
+        they are distinguishable from raw link samples (which have none).
+        """
+        if not self._raw_recording():
+            return
+        now = dt_util.utcnow().isoformat()
+        for room_id, info in self._room_context().items():
+            self._raw_records.append({
+                "t": now, "kind": "ctx", "room": room_id,
+                "states": {entity_id: {"s": values.get("state"),
+                                       "dc": values.get("device_class")}
+                           for entity_id, values in
+                           (info.get("entities") or {}).items()}})
+        self._raw_records.append({
+            "t": now, "kind": "sys",
+            "away_mode": self._away_mode,
+            "away_manual": self._away_manual,
+            "away_entity": self._away_entity})
+
+    async def async_export_raw_samples(self) -> dict:
+        """Write buffered raw samples as JSONL and return location info.
+
+        The file lands in the HA ``www`` directory when it exists so it is
+        downloadable at ``/local/<name>`` without extra tooling; otherwise it
+        goes to the config directory root (grab it via Studio/Samba/SSH).
+        The first line is a ``_meta`` object with the model version, options
+        and room mapping needed to replay the data offline; every following
+        line is one record — raw link samples have no ``kind`` field, while
+        ``ctx`` (per-room HA entity states: motion, mmWave, ...) and ``sys``
+        (away-mode flags) lines are evaluation context.
         """
         stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
-        path = self.hass.config.path(
-            f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl")
+        filename = f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl"
+        www_dir = self.hass.config.path("www")
+        if os.path.isdir(www_dir):
+            directory, url_path = www_dir, f"/local/{filename}"
+        else:
+            directory, url_path = self.hass.config.path(), None
+        path = os.path.join(directory, filename)
         meta = {
             "kind": "threadsense_raw_export",
             "generated_at": dt_util.utcnow().isoformat(),
@@ -1023,6 +1059,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "link_rooms": dict(self._last_link_rooms),
             "room_states": self._room_states_summary(self.data or {}),
             "room_models": self.room_model_states(),
+            "record_kinds": {
+                "sample": "raw per-link RF measurement (no kind field)",
+                "ctx": "per-room HA entity states for the poll (motion/mmWave context)",
+                "sys": "integration flags such as away mode",
+            },
             "records": len(self._raw_records),
             "buffer_capacity": RAW_EXPORT_MAX_RECORDS,
         }
@@ -1036,7 +1077,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                             default=str) + "\n")
 
         await self.hass.async_add_executor_job(_write)
-        return str(path), len(records)
+        return {"path": str(path), "url": url_path, "records": len(records)}
 
     def _mark_link_poll_results(self, seen_link_ids) -> None:
         """Flag links missing from this poll's samples as not freshly measured."""
@@ -1185,6 +1226,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # How long one coordinator cycle actually took — separates
             # "poll interval" from "work done per poll" in diagnostics.
             data["poll_seconds"] = round(time.monotonic() - poll_started, 3)
+            self._record_context_snapshot()
         return data
 
     async def _update_feed(self) -> dict:
