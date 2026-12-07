@@ -1,2 +1,0 @@
-- Extended the opt-in raw-data export: records now also include per-room HA entity context (`kind: "ctx"` — motion detectors, mmWave/radar sensors and other entities assigned to the room's area) and per-poll system flags (`kind: "sys"` — away mode), so captures can be correlated with real occupancy events during offline analysis.
-- `threadsense.export_raw_samples` now writes the JSONL into the `www` directory when present, making it downloadable at `/local/<file>` (service response includes the URL); otherwise it stays in the config directory.
