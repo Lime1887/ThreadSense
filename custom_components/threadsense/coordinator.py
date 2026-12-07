@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import timedelta
 import json
 import logging
@@ -32,6 +33,7 @@ from .collectors.neighbors import parse_feed_payload
 from .config_flow import valid_feed_url
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
                     CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_OCCUPIED_THRESHOLD,
+                    CONF_RECORD_RAW,
                     CONF_SCAN_INTERVAL, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
                     DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
 from .core.algorithm import LinkProcessor, aggregate_links
@@ -68,6 +70,10 @@ def model_store_key(entry_id: str) -> str:
     """Per-entry storage key, so config entries cannot clobber each other."""
     return f"{DOMAIN}_room_models.{entry_id}"
 MODEL_SAVE_INTERVAL = 30.0
+# Opt-in raw sample buffer for offline analysis (record_raw option). Bounded
+# so it cannot grow without limit; at ~200 links per poll this covers roughly
+# one to two hours of Matter polling.
+RAW_EXPORT_MAX_RECORDS = 100_000
 
 
 def _jsonable(value):
@@ -200,6 +206,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._away_entity_id = ""
         # Last reported label per room, for transition logging.
         self._last_room_labels: dict[str, str] = {}
+        # Bounded ring buffer of raw per-link samples, filled only while the
+        # record_raw option is on; exported via threadsense.export_raw_samples.
+        self._raw_records: deque = deque(maxlen=RAW_EXPORT_MAX_RECORDS)
 
     # -- configuration -------------------------------------------------------
 
@@ -958,6 +967,77 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                      else None)
             prev[key] = current
 
+    _RAW_SAMPLE_KEYS = (
+        "average_rssi_dbm", "last_rssi_dbm", "age_seconds",
+        "frame_error_rate", "message_error_rate",
+        "link_quality_in", "link_quality_out", "path_cost", "rloc16",
+        "rx_on_when_idle", "full_thread_device", "full_network_data",
+        "is_child", "link_frame_counter", "mle_frame_counter",
+    )
+
+    def _raw_recording(self) -> bool:
+        return bool(entry_value(self.entry, CONF_RECORD_RAW, False))
+
+    def _record_raw_samples(self, samples, link_rooms: dict) -> None:
+        """Buffer raw per-link measurements for the opt-in debug export.
+
+        Records stay in memory only (bounded deque) until
+        ``async_export_raw_samples`` writes them to a local JSONL file —
+        nothing leaves the HA host and nothing is persisted by default.
+        """
+        if not self._raw_recording():
+            return
+        now = dt_util.utcnow().isoformat()
+        for sample in samples:
+            meta = sample.metadata or {}
+            record = {"t": now, "link": sample.link_id, "src": sample.source_id,
+                      "room": link_rooms.get(sample.link_id),
+                      "rssi": sample.rssi_dbm, "lqi": sample.lqi}
+            for key in self._RAW_SAMPLE_KEYS:
+                record[key] = meta.get(key)
+            self._raw_records.append(record)
+
+    async def async_export_raw_samples(self) -> tuple[str, int]:
+        """Write buffered raw samples as JSONL into the HA config dir.
+
+        Returns ``(path, record_count)``. The first line is a ``_meta``
+        object with the model version, options and room mapping needed to
+        replay the data offline; every following line is one sample.
+        """
+        stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        path = self.hass.config.path(
+            f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl")
+        meta = {
+            "kind": "threadsense_raw_export",
+            "generated_at": dt_util.utcnow().isoformat(),
+            "entry_id": self.entry.entry_id,
+            "source": entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE),
+            "model_version": MODEL_VERSION,
+            "options": {
+                "occupied_threshold": self._occupied_threshold(),
+                "scan_interval": self._scan_interval(self.entry),
+                "auto_baseline": self._auto_baseline(),
+                "adaptive_baseline": self._adaptive_baseline(),
+                "record_raw": self._raw_recording(),
+            },
+            "link_rooms": dict(self._last_link_rooms),
+            "room_states": self._room_states_summary(self.data or {}),
+            "room_models": self.room_model_states(),
+            "records": len(self._raw_records),
+            "buffer_capacity": RAW_EXPORT_MAX_RECORDS,
+        }
+        records = list(self._raw_records)
+
+        def _write() -> None:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
+                for record in records:
+                    handle.write(json.dumps(record, separators=(",", ":"),
+                                            default=str) + "\n")
+
+        await self.hass.async_add_executor_job(_write)
+        return str(path), len(records)
+
     def _mark_link_poll_results(self, seen_link_ids) -> None:
         """Flag links missing from this poll's samples as not freshly measured."""
         seen = {str(link_id) for link_id in seen_link_ids}
@@ -1176,6 +1256,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._mark_link_poll_results(s.link_id for s in samples)
         link_rooms = self._effective_link_rooms()
         self._last_link_rooms = dict(link_rooms)
+        self._record_raw_samples(samples, link_rooms)
         link_extra = self._secondary_room_assignments(link_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms,
                                           self._link_weight_map(link_rooms, link_extra),
@@ -1647,6 +1728,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         observer_rooms = self._observer_room_map(nodes)
         link_rooms = self._effective_link_rooms(nodes, observer_rooms)
         self._last_link_rooms = dict(link_rooms)
+        self._record_raw_samples(result.samples, link_rooms)
         self._annotate_link_targets(link_rooms,
                                     self.matter_reader.link_ext_addresses,
                                     observer_rooms)

@@ -12,6 +12,7 @@ It never writes to other integrations, exposes ports, or transfers data off-box.
 | `.storage/core.config_entries` | One config entry per ThreadSense setup | Standard HA mechanism; remove via UI, do not edit by hand |
 | `.storage/threadsense_room_models.<entry_id>` | Per-room presence-model baselines for one config entry (versioned, small) | Delete to reset that entry's learned baselines; removed automatically when the entry is deleted |
 | `.storage/threadsense_room_models` | Legacy shared store from earlier releases | Read once to seed a new per-entry store, then unused; safe to delete after upgrading |
+| `<config>/threadsense_raw_<entry>_<timestamp>.jsonl` | Optional raw-sample debug export (only when `record_raw` is enabled and `threadsense.export_raw_samples` is called) | Delete the file when done; it contains per-link RF measurements |
 | Entity registry / states | Sensors and binary sensors under the ThreadSense device | Removed automatically when the entry is deleted |
 | Diagnostics | Redacted payload with per-link signal metrics (`signal_values_included: true`, `link_signals`) and room context entity states | RF values are the measured diagnostics only; no secrets are included |
 
@@ -25,6 +26,18 @@ In `thread_neighbor_feed` mode the integration polls a user-configured HTTP(S) U
 Each node needs an observer id (`ObserverId`/`id`/`name`) and `NeighborTable` (or `neighbors`) rows with real measurement fields such as `LastRssi`/`AverageRssi`, `LQI`, `Age`, `ExtAddress`.
 Rows without measured values are skipped; a feed with no measurements reports `insufficient_thread_diagnostics`, a failing endpoint `source_unavailable`.
 Feed URLs and room mappings live only in the config entry — never commit them.
+
+## Raw data export (debug, opt-in)
+
+For offline analysis of the detection model, ThreadSense can buffer the raw per-link measurements it consumes.
+Enable **Raw data recording** in the integration options (or the panel's *Rohdatenaufzeichnung* checkbox, or `threadsense.set_options` with `record_raw: true`).
+While enabled, every poll appends one JSON record per measured link — timestamp, link id, resolved room, RSSI/LQI, RSSI/LQI averages, link age, error rates, route metrics and frame counters — to a bounded in-memory ring buffer (`RAW_EXPORT_MAX_RECORDS` = 100 000 records, roughly the last 1–2 hours at typical Matter polling rates).
+Nothing is written to disk or sent anywhere while recording.
+
+To export, call the `threadsense.export_raw_samples` service (Developer Tools → Actions, or `return_response` via the API/YAML).
+It writes `threadsense_raw_<entry_id>_<utc-timestamp>.jsonl` into the Home Assistant config directory and returns the path and record count.
+The first line is a `_meta` object (model version, effective options, link→room map, room states and model summaries); each following line is one raw sample.
+Delete the file when the analysis is done — it contains the same RF measurements the integration already handles, just as a time series.
 
 ## Install
 

@@ -14,6 +14,7 @@ from homeassistant.helpers import selector
 from .areas import matter_device_area_ids
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
                     CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
+                    CONF_RECORD_RAW,
                     CONF_OCCUPIED_THRESHOLD, CONF_ROOM_AREAS, CONF_SCAN_INTERVAL,
                     CONF_SOURCE, DEFAULT_SCAN_INTERVAL, DOMAIN,
                     MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
@@ -172,6 +173,13 @@ _AWAY_ENTITY_HINT = (
     "only adds the declaration; it never turns away mode off by itself "
     "while the manual switch is on. Unknown or unavailable states change "
     "nothing. Leave empty to control away mode only via the switch."
+)
+
+_RECORD_RAW_HINT = (
+    "Debug only: buffer the raw per-link RF measurements in memory "
+    "(bounded, roughly the last 1-2 hours) so they can be exported locally "
+    "via the threadsense.export_raw_samples service for offline analysis. "
+    "Nothing is sent anywhere; turn off when done."
 )
 
 # Domains whose 'off'/'not_home'/'away' states the coordinator treats as an
@@ -353,6 +361,8 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
             _opt(CONF_AUTO_BASELINE, default=bool(self._value(CONF_AUTO_BASELINE, False))): bool,
             _opt(CONF_ADAPTIVE_BASELINE,
                  default=bool(self._value(CONF_ADAPTIVE_BASELINE, False))): bool,
+            _opt(CONF_RECORD_RAW,
+                 default=bool(self._value(CONF_RECORD_RAW, False))): bool,
             _opt(CONF_AWAY_ENTITY,
                  default=self._value(CONF_AWAY_ENTITY) or None):
                 selector.EntitySelector(
@@ -374,4 +384,5 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                                         "occupied_threshold_hint": _OCCUPIED_THRESHOLD_HINT,
                                         "auto_baseline_hint": _AUTO_BASELINE_HINT,
                                         "adaptive_baseline_hint": _ADAPTIVE_BASELINE_HINT,
-                                        "away_entity_hint": _AWAY_ENTITY_HINT})
+                                        "away_entity_hint": _AWAY_ENTITY_HINT,
+                                        "record_raw_hint": _RECORD_RAW_HINT})

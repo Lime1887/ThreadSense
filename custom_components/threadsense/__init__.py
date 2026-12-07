@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
                     CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
-                    CONF_OCCUPIED_THRESHOLD, CONF_SCAN_INTERVAL, DOMAIN)
+                    CONF_OCCUPIED_THRESHOLD, CONF_RECORD_RAW, CONF_SCAN_INTERVAL,
+                    DOMAIN)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -37,6 +38,8 @@ def _async_register_services(hass: "HomeAssistant") -> None:
     try:
         import voluptuous as vol
 
+        from homeassistant.core import SupportsResponse
+
         schema = vol.Schema({
             vol.Optional(CONF_OCCUPIED_THRESHOLD): vol.All(
                 vol.Coerce(float), vol.Range(min=0.3, max=0.9)),
@@ -47,10 +50,15 @@ def _async_register_services(hass: "HomeAssistant") -> None:
             vol.Optional(CONF_AWAY_ENTITY): vol.All(str, vol.Length(max=255)),
             vol.Optional(CONF_DIAGNOSTICS_URL): vol.All(str, vol.Length(max=2048)),
             vol.Optional(CONF_FEED_TOKEN): vol.All(str, vol.Length(max=512)),
+            vol.Optional(CONF_RECORD_RAW): bool,
             vol.Optional(CONF_LINK_ROOMS): vol.All(str, vol.Length(max=8000)),
         })
         hass.services.async_register(DOMAIN, "set_options", _async_set_options,
                                      schema=schema)
+        hass.services.async_register(
+            DOMAIN, "export_raw_samples", _async_export_raw_samples,
+            schema=vol.Schema({}),
+            supports_response=SupportsResponse.OPTIONAL)
     except Exception:  # noqa: BLE001 - settings stay editable via options flow
         _LOGGER.warning("ThreadSense set_options service registration failed",
                         exc_info=True)
@@ -95,6 +103,26 @@ async def _async_set_options(hass: "HomeAssistant", call) -> None:
     # Keys only: values like the feed URL stay out of the log.
     _LOGGER.info("ThreadSense options updated for %d entries: %s",
                  len(entries), sorted(updates))
+
+
+async def _async_export_raw_samples(hass: "HomeAssistant", call) -> dict:
+    """Write each entry's buffered raw samples to a local JSONL file.
+
+    Opt-in debug export (``record_raw`` option): the file lands in the HA
+    config directory and stays on the HA host — it is never uploaded.
+    """
+    files = []
+    for entry_id, coordinator in list(hass.data.get(DOMAIN, {}).items()):
+        if not hasattr(coordinator, "async_export_raw_samples"):
+            continue
+        try:
+            path, records = await coordinator.async_export_raw_samples()
+        except Exception:  # noqa: BLE001 - one entry must not block others
+            _LOGGER.warning("ThreadSense raw export failed for entry %s",
+                            entry_id, exc_info=True)
+            continue
+        files.append({"entry_id": entry_id, "path": path, "records": records})
+    return {"files": files}
 
 
 async def _async_register_panel(hass: "HomeAssistant") -> None:

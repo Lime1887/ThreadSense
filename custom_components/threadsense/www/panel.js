@@ -600,6 +600,7 @@ function settingsCard(quality, draft, status, saving) {
   const interval = val("scan_interval", "5");
   const autoBaseline = Boolean(val("auto_baseline", false));
   const adaptiveBaseline = Boolean(val("adaptive_baseline", false));
+  const recordRaw = Boolean(val("record_raw", false));
   const awayEntity = val("away_entity", "");
   const feedUrl = val("diagnostics_url", "");
   const feedTokenSet = Boolean(attrs.feed_token_set);
@@ -635,6 +636,8 @@ function settingsCard(quality, draft, status, saving) {
             <span>Auto-Baseline: Leer kalibrieren, wenn learning</span></label>
           <label class="field check"><input type="checkbox" data-setting="adaptive_baseline" ${adaptiveBaseline ? "checked" : ""}>
             <span>Adaptive Baseline: Leer-Referenz driftet langsam mit (nur In-Band-Samples)</span></label>
+          <label class="field check"><input type="checkbox" data-setting="record_raw" ${recordRaw ? "checked" : ""}>
+            <span>Rohdatenaufzeichnung <span class="meta-inline">(Debug: threadsense.export_raw_samples)</span></span></label>
         </div>
       </div>
 
@@ -777,6 +780,7 @@ class ThreadsensePanel extends HTMLElement {
       scan_interval: interval,
       auto_baseline: Boolean(this._settingValue("auto_baseline", false)),
       adaptive_baseline: Boolean(this._settingValue("adaptive_baseline", false)),
+      record_raw: Boolean(this._settingValue("record_raw", false)),
       away_entity: String(this._settingValue("away_entity", "")).trim(),
       link_rooms: String(this._settingValue("link_rooms", "")),
     };

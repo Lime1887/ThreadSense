@@ -5,7 +5,7 @@ from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
 
-TO_REDACT = {"host", "token", "password", "credentials",
+TO_REDACT = {"host", "token", "feed_token", "password", "credentials",
              "url", "feed_url", "diagnostics_url"}
 
 

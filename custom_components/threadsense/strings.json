@@ -37,7 +37,7 @@
     "step": {
       "init": {
         "title": "ThreadSense options",
-        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint} {record_raw_hint}",
         "data": {
           "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
@@ -47,6 +47,7 @@
           "occupied_threshold": "Occupied threshold (0.3-0.9)",
           "auto_baseline": "Auto baseline capture (commissioning shortcut)",
           "adaptive_baseline": "Adaptive baseline (continuous drift tracking)",
+          "record_raw": "Raw data recording (debug export)",
           "away_entity": "Away entity (optional)"
         },
         "data_description": {
@@ -58,7 +59,8 @@
           "occupied_threshold": "Score threshold for 'occupied' (0.3-0.9). Lower = more sensitive.",
           "auto_baseline": "Automatically capture empty baselines once enough evidence exists. Only while rooms are empty.",
           "adaptive_baseline": "Keep refining each room's empty baseline from in-band samples while calibrated, so slow environmental drift does not accumulate. Out-of-band signals (likely occupancy) are never absorbed.",
-          "away_entity": "Entity that declares 'home empty' (e.g. a person reporting not_home, an occupancy sensor that is off). While it reports off/not_home/away, away mode switches on automatically. Leave empty for manual-only control."
+          "away_entity": "Entity that declares 'home empty' (e.g. a person reporting not_home, an occupancy sensor that is off). While it reports off/not_home/away, away mode switches on automatically. Leave empty for manual-only control.",
+          "record_raw": "Buffers raw per-link RF measurements in memory (bounded ring buffer) for the threadsense.export_raw_samples debug export. Local only, nothing is transmitted; disable when the capture is done."
         }
       }
     }

@@ -175,6 +175,39 @@ async def test_feed_token_option_overrides_stale_data(tmp_path, monkeypatch):
     assert calls.headers == [{"Authorization": "Bearer new"}]
 
 
+async def test_raw_recording_buffers_samples_only_when_enabled(tmp_path, monkeypatch):
+    body = json.dumps(_feed(2)).encode()
+    coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
+                                     entry_data={"record_raw": True})
+    await coordinator._async_update_data()
+    assert len(coordinator._raw_records) == 2  # one record per neighbor row
+
+
+async def test_raw_recording_off_by_default(tmp_path, monkeypatch):
+    body = json.dumps(_feed(2)).encode()
+    coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body)
+    await coordinator._async_update_data()
+    assert len(coordinator._raw_records) == 0
+
+
+async def test_raw_export_writes_jsonl_with_meta(tmp_path, monkeypatch):
+    body = json.dumps(_feed(2)).encode()
+    coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
+                                     entry_data={"record_raw": True})
+    await coordinator._async_update_data()
+    path, count = await coordinator.async_export_raw_samples()
+    assert count == len(coordinator._raw_records) > 0
+    lines = open(path, encoding="utf-8").read().splitlines()
+    meta = json.loads(lines[0])["_meta"]
+    assert meta["kind"] == "threadsense_raw_export"
+    assert meta["model_version"]
+    assert meta["options"]["record_raw"] is True
+    records = [json.loads(line) for line in lines[1:]]
+    assert len(records) == count
+    assert all(r["link"].startswith("node-1:") for r in records)
+    assert all("rssi" in r and "lqi" in r and "t" in r for r in records)
+
+
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):
     # Every poll invents brand-new neighbor ids.
     bodies = [json.dumps(_feed(20, prefix=f"p{poll}-")).encode() for poll in range(30)]
