@@ -590,6 +590,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       # this room; the baseline keeps growing until the
                       # user switches away mode off.
                       "away_learning": bool(getattr(m, "away_learning", False)),
+                      # Away/adaptive learning hit the drift bound: the empty
+                      # baseline is suspect and needs an explicit recapture.
+                      "baseline_drift_suspect": m.baseline_drift_suspect,
                       # Proposed next weight set from the paired captures.
                       # v6 never applies it implicitly; adopting it is an
                       # explicit recalibration decision, so it stays visible

@@ -158,7 +158,7 @@ Every room behaves like its own configurable presence sensor:
   The `unassigned` bucket never auto-captures: it mixes links that may belong to different rooms, so its baseline would be meaningless.
 - Occupied calibration is optional but recommended: declare the room occupied and move around in it for the session duration.
   It never replaces the empty baseline and is stored separately (`occupied_reference` in diagnostics).
-- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v8`).
+- Model state is visible in entity attributes (`model_state`: `learning` / `capturing` / `ready` / `stale`) and diagnostics (`room_models`, `model_version` = `room-presence-v9`).
 - Room aggregation weights links by measured scope (same-room links count fully, inter-room links half, unresolved-target links a quarter) and scores a room by the mean evidence of its five strongest links — a noisy-OR over dozens of mesh links saturated near 1.0 even when quiet, so motion could never lift the score.
   The top-links mean is then damped unless at least a quarter of the room's weighted link evidence is also elevated (`weak_link_corroboration` in evidence when it is not): a single noisy link can no longer dominate a room score, while a body shadow that perturbs many links at once still passes through undamped.
   An inter-room link's RF path crosses both endpoint rooms, so it also weakly evidences its resolved target room at a quarter weight — this is the only signal available to rooms whose observers see no same-room links at all (e.g. a hallway).

@@ -33,6 +33,8 @@ Coordinates, room dimensions, exact ceiling height and antenna orientation are n
 6. **Guarded adaptation:** update only at a bounded rate when the source is fresh, coverage is sufficient, topology is stable and the state is unambiguous. Record why every update was accepted or rejected.
    The implemented paths are the **away-mode switch** (an explicit user or automation-driven declaration that the home is empty) and the **adaptive baseline** option (label-free, in-band-only absorption while calibrated): both fold eligible samples into the empty baseline bounded by the baseline window, gated by the same freshness/quality checks as captures.
    Away learning uses a wider robust band plus a sustained-shift streak so real level changes while declared-empty are still tracked; adaptive learning uses a tighter band with no streak promotion, so sustained occupancy can never silently re-center the reference.
+   Both paths are drift-bounded: learned samples may move the empty baseline only a limited distance from the last trusted empty reference (the explicit empty capture, or the baseline stats when it first became ready).
+   A sustained larger shift means the "empty" declaration was probably wrong — e.g. people were still home — so learning stops, the room is flagged `baseline_drift_suspect`, and the empty baseline must be recaptured with the room verified empty.
 7. **Rollback and reset:** keep a versioned previous model and topology hash. Offer reset/recommissioning after route, firmware, channel, device or layout changes.
 
 ## Preventing self-confirming learning

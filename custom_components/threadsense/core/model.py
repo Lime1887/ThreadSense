@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from math import exp, log
+from math import exp, isfinite, log
 from statistics import median
 from typing import Iterable
 
-MODEL_VERSION = "room-presence-v8"
+MODEL_VERSION = "room-presence-v9"
 DEFAULT_BASELINE_WINDOW = 120
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
@@ -46,6 +46,15 @@ ADAPT_BAND_SIGMAS = 2.0
 # so a baseline learned on N links means little when 2N links report. The
 # ratio band below only flags the change in evidence; it never gates scoring.
 LINK_COVERAGE_RATIO = (0.5, 2.0)
+# Baseline drift bound: declared-empty (away) and adaptive learning may move
+# the empty baseline only a bounded distance from the last trusted anchor —
+# the median/MAD of the baseline at the last explicit empty capture (or, for
+# baselines grown purely by away learning, the stats when the baseline first
+# became ready). A sustained larger shift means the "empty" declaration was
+# wrong (e.g. people still home); learning stops and the room is flagged for
+# recalibration instead of silently absorbing occupancy into the reference.
+MAX_BASELINE_DRIFT_ABS = 0.10
+BASELINE_DRIFT_SIGMAS = 8.0
 
 
 def _unit(value: object) -> float | None:
@@ -125,6 +134,8 @@ class RoomPresenceModel:
     _away_learning: bool = field(default=False, init=False)
     _away_outlier_streak: int = field(default=0, init=False)
     _baseline_links: int = field(default=0, init=False)
+    _baseline_anchor: tuple[float, float] | None = field(default=None, init=False, repr=False)
+    _baseline_drift_suspect: bool = field(default=False, init=False)
     _capture_quality_warning: str | None = field(default=None, init=False, repr=False)
     last_eval: dict | None = field(default=None, init=False, repr=False)
 
@@ -164,6 +175,10 @@ class RoomPresenceModel:
         if kind == "empty":
             self._baseline, self._link_empty = reference, links
             self._baseline_links = len(links)
+            # A fresh explicit empty capture is the trusted anchor for the
+            # drift bound; it also clears a previous suspect flag.
+            self._baseline_anchor = _stats(reference)
+            self._baseline_drift_suspect = False
             # Empty capture clears any previous warning
             self._capture_quality_warning = None
         else:
@@ -212,6 +227,8 @@ class RoomPresenceModel:
         self._reset_label()
         self._ineligible_streak = 0
         self._away_outlier_streak = 0
+        self._baseline_anchor = None
+        self._baseline_drift_suspect = False
         self._capture_quality_warning = None
         self.state = "learning"
         self.last_reason = "reset"
@@ -276,6 +293,19 @@ class RoomPresenceModel:
     def away_learning(self) -> bool:
         return self._away_learning
 
+    @property
+    def baseline_drift_suspect(self) -> bool:
+        """True when learned samples pushed the baseline past its drift bound."""
+        return self._baseline_drift_suspect
+
+    def _drift_exceeded(self, sample: float) -> bool:
+        """True when ``sample`` sits beyond the allowed drift from the anchor."""
+        if self._baseline_anchor is None:
+            return False
+        anchor_med, anchor_mad = self._baseline_anchor
+        limit = max(MAX_BASELINE_DRIFT_ABS, BASELINE_DRIFT_SIGMAS * MAD_SCALE * anchor_mad)
+        return abs(sample - anchor_med) > limit
+
     def learn_empty(self, value: float | None, *,
                     link_evidence: Iterable[tuple[str, float]] | None = None) -> bool:
         """Fold one declared-empty sample into the empty baseline.
@@ -301,9 +331,21 @@ class RoomPresenceModel:
                     return False
             else:
                 self._away_outlier_streak = 0
+        if self._drift_exceeded(sample):
+            # A sustained run reached beyond the drift bound from the last
+            # trusted empty reference: the "empty" declaration was probably
+            # wrong (e.g. people still home). Flag the room for recalibration
+            # instead of silently absorbing occupancy into the reference.
+            self._baseline_drift_suspect = True
+            self.last_reason = "baseline_drift_suspect"
+            return False
         self._baseline.append(sample)
         self._link_samples_into(self._link_empty, link_evidence)
         self._baseline_links = len(self._link_empty)
+        if self._baseline_anchor is None and self.baseline_ready:
+            # Baseline grown purely by away learning gets its first-ready
+            # anchor so subsequent drift is still bounded.
+            self._baseline_anchor = _stats(self._baseline)
         return True
 
     def adapt(self, value: float | None, *,
@@ -327,9 +369,15 @@ class RoomPresenceModel:
         band = max(MIN_EFFECT, ADAPT_BAND_SIGMAS * MAD_SCALE * mad)
         if abs(sample - center) > band:
             return False
+        if self._drift_exceeded(sample):
+            self._baseline_drift_suspect = True
+            self.last_reason = "baseline_drift_suspect"
+            return False
         self._baseline.append(sample)
         self._link_samples_into(self._link_empty, link_evidence)
         self._baseline_links = len(self._link_empty)
+        if self._baseline_anchor is None and self.baseline_ready:
+            self._baseline_anchor = _stats(self._baseline)
         return True
 
     def _link_samples_into(self, store: dict[str, deque[float]],
@@ -437,6 +485,8 @@ class RoomPresenceModel:
                 and not LINK_COVERAGE_RATIO[0] <= link_count / self._baseline_links
                 <= LINK_COVERAGE_RATIO[1]):
             evidence.append("link_coverage_changed")
+        if self._baseline_drift_suspect:
+            evidence.append("baseline_drift_suspect")
         # Only use occupied reference for boundary if it's usable, not inverted or weak
         if reference == "usable" and occupied_center is not None:
             boundary = max(boundary, (center + occupied_center) / 2)
@@ -488,6 +538,7 @@ class RoomPresenceModel:
             "occupied_reference_status": reference, "decision_boundary": round(boundary, 4),
             "score_logit": round(z, 3), "candidate_label": candidate if boundary <= 1 else "unknown",
             "baseline_links": self._baseline_links or None, "evidence_links": link_count,
+            "baseline_drift_suspect": self._baseline_drift_suspect,
         }
         return self._result(round(score, 4) if label != "unknown" else None, label, tuple(evidence))
 
@@ -520,7 +571,10 @@ class RoomPresenceModel:
                 "link_weights": dict(self._link_weights),
                 "link_empty": {k: list(v) for k, v in self._link_empty.items()},
                 "link_occupied": {k: list(v) for k, v in self._link_occupied.items()},
-                "capture_quality_warning": self._capture_quality_warning}
+                "capture_quality_warning": self._capture_quality_warning,
+                "baseline_anchor": ([self._baseline_anchor[0], self._baseline_anchor[1]]
+                                    if self._baseline_anchor is not None else None),
+                "baseline_drift_suspect": self._baseline_drift_suspect}
 
     @classmethod
     def from_dict(cls, data: dict) -> RoomPresenceModel:
@@ -588,6 +642,16 @@ class RoomPresenceModel:
         # Restore capture quality warning if present
         warning = data.get("capture_quality_warning")
         model._capture_quality_warning = str(warning)[:500] if warning else None
+        # Restore the drift anchor defensively: only finite floats in the
+        # plausible ranges (baseline values are unit-scale, MAD <= 0.5).
+        anchor = data.get("baseline_anchor")
+        if isinstance(anchor, (list, tuple)) and len(anchor) == 2:
+            med, mad = anchor
+            if (all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in anchor)
+                    and isfinite(med) and isfinite(mad)
+                    and 0 <= med <= 1 and 0 <= mad <= 0.5):
+                model._baseline_anchor = (float(med), float(mad))
+        model._baseline_drift_suspect = data.get("baseline_drift_suspect") is True
         return model
 
 
@@ -637,6 +701,12 @@ def capture_status(model_state: dict) -> dict:
             detail += f" · occupied reference {model_state.get('occupied_samples', 0)} samples"
         if quality_warning:
             detail += f" · ⚠️ {quality_warning[:100]}..."
+        if model_state.get("baseline_drift_suspect"):
+            return {**result, "status": "Baseline suspect: recapture empty baseline",
+                    "detail": detail,
+                    "instruction": ("Away or adaptive learning detected sustained drift beyond the "
+                                    "trusted empty baseline — the room was probably not empty. "
+                                    "Recapture the empty baseline with the room verified empty.")}
         return {**result, "status": "Calibrated" if not quality_warning else "Calibrated (with warning)",
                 "detail": detail, "instruction": quality_warning or ""}
     if state == "stale":

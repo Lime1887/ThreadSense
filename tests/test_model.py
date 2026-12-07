@@ -595,19 +595,21 @@ def test_away_learning_band_rejects_outliers_but_follows_sustained_shift():
     m.complete_capture()
     m.begin_away_learning()
 
-    # Small in-band drift is absorbed immediately.
+    # Small in-band drift is absorbed immediately. The sustained-shift
+    # level stays inside the drift bound from the 0.4 anchor (0.48 is
+    # 0.08 away); a farther jump would flag the baseline as suspect.
     assert m.learn_empty(0.41) is True
     # Occupied-like jumps are rejected until a sustained new level appears.
     for _ in range(AWAY_SHIFT_STREAK - 1):
-        assert m.learn_empty(0.9) is False
-    assert m.learn_empty(0.9) is True
+        assert m.learn_empty(0.48) is False
+    assert m.learn_empty(0.48) is True
     # While the new level persists it keeps being learned.
-    assert m.learn_empty(0.9) is True
+    assert m.learn_empty(0.48) is True
     # An in-band sample resets the streak: outliers are rejected again.
     assert m.learn_empty(0.4) is True
     for _ in range(AWAY_SHIFT_STREAK - 1):
-        assert m.learn_empty(0.9) is False
-    assert m.learn_empty(0.9) is True
+        assert m.learn_empty(0.48) is False
+    assert m.learn_empty(0.48) is True
 
 
 def test_away_learning_accumulates_empty_link_evidence():
@@ -815,3 +817,158 @@ def test_capture_status_includes_quality_warning():
     })
     assert status_clean["status"] == "Calibrated"
     assert status_clean["instruction"] == ""
+
+
+def test_away_learning_drift_bound_flags_suspect_baseline():
+    from custom_components.threadsense.core.model import AWAY_SHIFT_STREAK
+
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    assert m._baseline_anchor == (0.4, 0.0)
+    m.begin_away_learning()
+
+    # In-band samples still fold in.
+    assert m.learn_empty(0.41) is True
+
+    # A sustained run far beyond the drift bound cannot re-center the
+    # baseline: the streak-promoted sample hits the bound, the room is
+    # flagged, and further out-of-band samples are refused.
+    for _ in range(AWAY_SHIFT_STREAK - 1):
+        assert m.learn_empty(0.9) is False
+    assert m.learn_empty(0.9) is False
+    assert m.baseline_drift_suspect is True
+    assert m.last_reason == "baseline_drift_suspect"
+
+    before = list(m._baseline)
+    assert m.learn_empty(0.9) is False
+    assert list(m._baseline) == before
+    # The baseline median never approached the poisoned level.
+    from statistics import median
+    assert median(m._baseline) < 0.5
+
+    # The flag surfaces in scoring evidence and diagnostics.
+    out = m.update(0.4, eligible=True)
+    assert "baseline_drift_suspect" in out["evidence"]
+    assert m.last_eval["baseline_drift_suspect"] is True
+
+
+def test_empty_recapture_resets_drift_anchor_and_suspect_flag():
+    from custom_components.threadsense.core.model import AWAY_SHIFT_STREAK
+
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.begin_away_learning()
+    for _ in range(AWAY_SHIFT_STREAK):
+        m.learn_empty(0.9)
+    assert m.baseline_drift_suspect is True
+
+    # An explicit empty capture is the trusted re-anchor: it clears the
+    # suspect flag and learning resumes.
+    m.request_capture("empty")
+    for _ in range(m.min_baseline):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    assert m.baseline_drift_suspect is False
+    assert m._baseline_anchor == (0.4, 0.0)
+    assert m.last_reason == "empty_capture_complete"
+
+    m.begin_away_learning()
+    assert m.learn_empty(0.41) is True
+
+
+def test_adapt_respects_drift_bound():
+    # Baseline centered at 0.5 (MAD 0.02) anchored at 0.4: the adapt band
+    # (2 sigma of MAD) still admits samples like 0.55, but those sit beyond
+    # the 0.10 drift bound from the anchor and must be refused.
+    m = RoomPresenceModel.from_dict({
+        "version": MODEL_VERSION, "room_id": "r", "min_baseline": 5,
+        "baseline": [0.48] * 60 + [0.52] * 60,
+        "baseline_anchor": [0.4, 0.0],
+    })
+    assert m.baseline_ready
+    assert m._baseline_anchor == (0.4, 0.0)
+
+    # In-band and inside the drift bound: accepted.
+    assert m.adapt(0.45) is True
+    # In the adapt band but beyond the drift bound: refused + flagged.
+    assert m.adapt(0.55) is False
+    assert m.baseline_drift_suspect is True
+    assert m.last_reason == "baseline_drift_suspect"
+    # Once flagged, samples beyond the bound keep being refused.
+    before = len(m._baseline)
+    assert m.adapt(0.9) is False
+    assert len(m._baseline) == before
+
+
+def test_drift_anchor_and_suspect_flag_survive_serialization():
+    from custom_components.threadsense.core.model import AWAY_SHIFT_STREAK
+
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.begin_away_learning()
+    for _ in range(AWAY_SHIFT_STREAK):
+        m.learn_empty(0.9)
+    assert m.baseline_drift_suspect is True
+
+    data = m.to_dict()
+    assert data["baseline_anchor"] == [0.4, 0.0]
+    assert data["baseline_drift_suspect"] is True
+
+    m2 = RoomPresenceModel.from_dict(data)
+    assert m2._baseline_anchor == (0.4, 0.0)
+    assert m2.baseline_drift_suspect is True
+
+    # Malformed persisted values are ignored rather than trusted.
+    m3 = RoomPresenceModel.from_dict({**data, "baseline_anchor": ["x", 9.9],
+                                      "baseline_drift_suspect": "yes"})
+    assert m3._baseline_anchor is None
+    assert m3.baseline_drift_suspect is False
+
+
+def test_away_learned_baseline_gets_first_ready_anchor():
+    from custom_components.threadsense.core.model import AWAY_SHIFT_STREAK
+
+    # No explicit capture: the anchor is taken from the baseline stats at
+    # the moment it first becomes ready, and drift stays bounded after.
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.begin_away_learning()
+    for _ in range(5):
+        assert m.learn_empty(0.1) is True
+    assert m.baseline_ready
+    assert m._baseline_anchor == (0.1, 0.0)
+
+    for _ in range(AWAY_SHIFT_STREAK):
+        assert m.learn_empty(0.9) is False
+    assert m.baseline_drift_suspect is True
+    assert m.last_reason == "baseline_drift_suspect"
+
+
+def test_capture_status_flags_suspect_baseline():
+    from custom_components.threadsense.core.model import capture_status
+
+    status = capture_status({
+        "state": "ready",
+        "baseline_samples": 30,
+        "baseline_drift_suspect": True,
+        "last_reason": "baseline_drift_suspect",
+    })
+    assert status["status"] == "Baseline suspect: recapture empty baseline"
+    assert "verified empty" in status["instruction"]
+
+    # A healthy ready room keeps the normal Calibrated status.
+    status_clean = capture_status({
+        "state": "ready",
+        "baseline_samples": 30,
+        "baseline_drift_suspect": False,
+        "last_reason": "empty_capture_complete",
+    })
+    assert status_clean["status"] == "Calibrated"
