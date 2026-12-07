@@ -103,26 +103,38 @@ def test_step_on_links_among_many_quiet_links_is_detected():
 
 
 def test_signal_unit_switch_restarts_link_statistics():
-    # A link that reports RSSI (dBm) on some polls and only LQI (0-255) on
-    # others must not blend the two scales in one baseline: the second scale
-    # would fabricate huge deviations. The unit switch resets the link's
-    # statistics and flags the transition.
+    # A link that reports last-frame RSSI on some polls and only the averaged
+    # value on others must not blend the two series in one baseline: the
+    # channel switch resets the link's statistics and flags the transition.
+    # LQI is never a measurement channel, so an LQI-only poll is simply
+    # no_rssi and leaves the learned state untouched.
+    base = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    def observed(i, **meta):
+        return SignalSample("test", "link-a", base + timedelta(seconds=i),
+                            rssi_dbm=-60.0, metadata=meta)
+
     processor = LinkProcessor()
     for i in range(10):
-        processor.add(sample(-60 + (i % 2), i))
-    switched = processor.add(SignalSample(
-        "test", "link-a",
-        datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=10),
-        lqi=200.0))
+        processor.add(observed(i, last_rssi_dbm=-60.0 + (i % 2),
+                               average_rssi_dbm=-61.0))
+    switched = processor.add(observed(10, last_rssi_dbm=None, average_rssi_dbm=-61.0))
     assert "signal_unit_changed" in switched.flags
     assert "baseline_learning" in switched.flags
     # The reported baseline is the pre-sample center: after the reset it is
-    # empty, proving the LQI scale never blended into the RSSI statistics.
+    # empty, proving the average scale never blended into last-frame stats.
     assert switched.baseline is None
-    # And switching back to RSSI resets again rather than reusing LQI stats.
-    back = processor.add(sample(-60, 11))
+    # Switching back to last-frame RSSI resets again rather than reusing
+    # average-channel statistics.
+    back = processor.add(observed(11, last_rssi_dbm=-60.0))
     assert "signal_unit_changed" in back.flags
     assert back.baseline is None
+    # LQI alone carries no measurement: flagged, featureless, state kept.
+    lqi_only = processor.add(SignalSample(
+        "test", "link-a", base + timedelta(seconds=12), lqi=200.0))
+    assert "no_rssi" in lqi_only.flags
+    assert lqi_only.feature is None
+    assert "signal_unit_changed" not in lqi_only.flags
 
 
 def test_occupancy_without_features_is_unknown_not_clear():
@@ -203,22 +215,35 @@ def test_per_room_link_weight_keys_override_link_wide_weights():
     assert office_ev == pytest.approx(kitchen_ev * 0.1)
 
 
-def test_rssi_divergence_feature_needs_no_baseline():
-    # |LastRssi - AverageRssi| is self-normalizing: it can carry evidence
-    # while the link baseline is still collecting.
+def test_rssi_divergence_feature_needs_ready_baseline():
+    # |LastRssi - AverageRssi| is normalized per link against its own
+    # history, so it is a calibrated feature like the others: nothing is
+    # emitted while the baseline is still learning.
+    base = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    def observed(i, last, avg):
+        return SignalSample("test", "link-a", base + timedelta(seconds=i),
+                            rssi_dbm=last,
+                            metadata={"last_rssi_dbm": last, "average_rssi_dbm": avg})
+
     processor = LinkProcessor()
-    state = processor.add(SignalSample(
-        "test", "link-a",
-        datetime(2025, 1, 1, tzinfo=timezone.utc),
-        rssi_dbm=-62.0,
-        metadata={"last_rssi_dbm": -62.0, "average_rssi_dbm": -63.0}))
-    assert "baseline_learning" in state.flags
-    assert state.feature is not None
-    assert state.feature == pytest.approx(0.1)  # 1 dB of 10 dB scale
+    first = processor.add(observed(0, -62.0, -63.0))
+    assert "baseline_learning" in first.flags
+    assert first.feature is None
+    quiet_feature = None
+    for i in range(1, 15):
+        state = processor.add(observed(i, -62.0, -63.0))
+        quiet_feature = state.feature
+    # A last-vs-average gap far outside the link's own history stands out
+    # against the calibrated empty distribution.
+    spike = processor.add(observed(15, -58.0, -63.0))
+    assert spike.feature is not None and quiet_feature is not None
+    assert "feature_divergence" in spike.flags
+    assert spike.feature > max(0.1, quiet_feature * 10)
 
     # Without the metadata pair there is no divergence channel at all.
-    quiet = processor.add(sample(-62.0, 1))
-    assert quiet.feature is None or quiet.feature < 0.1
+    quiet = processor.add(sample(-62.0, 16))
+    assert quiet.feature is None or quiet.feature <= quiet_feature + 0.05
 
 
 def test_error_rates_damp_link_quality_and_flag_degraded_links():
@@ -308,28 +333,39 @@ def test_persistence_feature_detects_sustained_small_offset():
 
 
 def test_topology_change_discards_link_baseline():
-    # path_cost/rloc16/is_child identify the measured route; when they
-    # change, the old baseline describes a different radio path.
-    meta = {"path_cost": 1.0, "rloc16": 100.0, "is_child": False}
+    # rloc16/is_child identify the measured route; when they change, the old
+    # baseline describes a different radio path. path_cost is deliberately
+    # not a topology key: it lives in RouteTable and fluctuates with the
+    # presence signal itself.
+    meta = {"rloc16": 100.0, "is_child": False, "path_cost": 1.0}
+
+    base = datetime(2025, 1, 1, tzinfo=timezone.utc)
 
     def routed(i, **overrides):
-        return SignalSample("test", "link-a",
-                            datetime(2025, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=i),
+        return SignalSample("test", "link-a", base + timedelta(seconds=i),
                             rssi_dbm=-60.0, metadata={**meta, **overrides})
 
     processor = LinkProcessor()
     for i in range(10):
         processor.add(routed(i))
-    changed = processor.add(routed(10, path_cost=2.0))
+    # A path_cost change alone must NOT reset: it is not link topology.
+    cost_only = processor.add(routed(10, path_cost=2.0))
+    assert "topology_changed" not in cost_only.flags
+    # An rloc16 change is a different route: baseline discarded, relearn.
+    changed = processor.add(routed(11, rloc16=200.0))
     assert "topology_changed" in changed.flags
     assert changed.feature is None
     assert changed.baseline is None
-    # The link re-learns under the new route instead of scoring the jump.
-    for i in range(11, 20):
-        processor.add(routed(i, path_cost=2.0))
-    relearned = processor.add(routed(20, path_cost=2.0))
+    for i in range(12, 21):
+        processor.add(routed(i, rloc16=200.0))
+    relearned = processor.add(routed(21, rloc16=200.0))
     assert relearned.baseline is not None
     assert "topology_changed" not in relearned.flags
+    # RSSI-only movement under a stable route never resets the baseline.
+    rssi_move = processor.add(SignalSample(
+        "test", "link-a", base + timedelta(seconds=22),
+        rssi_dbm=-55.0, metadata={**meta, "rloc16": 200.0}))
+    assert "topology_changed" not in rssi_move.flags
 
 
 def test_common_mode_rejection_removes_network_wide_elevation():

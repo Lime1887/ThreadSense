@@ -7,6 +7,8 @@ captures, parser deduplication and link-stat hygiene.
 """
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from custom_components.threadsense.core.algorithm import (
     LinkProcessor,
     infer_shadow_occupancy,
@@ -168,10 +170,18 @@ def test_parser_dedup_and_zero_evidence():
     assert parsed[0].rssi_dbm == -50
     summary = diagnostic_capability_summary([{"NeighborTable": rows}])
     assert summary["measured_direct_links"] == 1
-    link = LinkProcessor().add(parsed[0])
-    room = infer_shadow_occupancy("office", [link, link])
+    # A link only produces a feature once its baseline has learned; quiet
+    # jitter then aggregates to ~zero evidence, never to a false positive.
+    proc = LinkProcessor()
+    state = None
+    for i in range(10):
+        state = proc.add(parse_neighbor_table(
+            "source", rows, timestamp=NOW + timedelta(seconds=i))[0])
+    assert state is not None and state.feature is not None
+    room = infer_shadow_occupancy("office", [state, state])
     assert room.link_count == 1
-    assert room.link_evidence == ((link.link_id, 0.0),)
+    assert room.link_evidence[0][0] == state.link_id
+    assert room.link_evidence[0][1] == pytest.approx(0.0, abs=0.05)
 
 
 def test_stale_duplicate_and_weak_samples_do_not_enter_link_stats():
@@ -185,8 +195,14 @@ def test_stale_duplicate_and_weak_samples_do_not_enter_link_stats():
 
     assert proc.add(observation(0, -20, Age=130)).feature is None
     assert proc.tracked_links == 0
-    assert proc.add(observation(1, -60)).feature == 0
-    assert proc.add(observation(1, -10)).feature is None
-    assert proc.add(observation(2, -10, FrameErrorRate=80)).feature is None
-    healthy = proc.add(observation(3, -60))
-    assert (healthy.sample_count, healthy.baseline, healthy.feature) == (2, -60, 0)
+    # The first fresh sample only seeds the baseline; features start once
+    # the link has enough admitted values (no evidence while learning).
+    assert proc.add(observation(1, -60)).feature is None
+    warm = proc.add(observation(2, -60))
+    assert warm.feature == pytest.approx(0.0, abs=0.05)
+    # A same-timestamp re-poll is a duplicate and never enters the stats.
+    assert proc.add(observation(2, -10)).feature is None
+    assert proc.add(observation(3, -10, FrameErrorRate=80)).feature is None
+    healthy = proc.add(observation(4, -60))
+    assert (healthy.sample_count, healthy.baseline) == (3, -60)
+    assert healthy.feature == pytest.approx(0.0, abs=0.05)

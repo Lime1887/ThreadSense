@@ -170,15 +170,29 @@ class _FakeMatterClient:
         self.tables = {}
         self.extra_attributes = {}
         self.endpoints = {}
+        # ``tick`` simulates a live mesh: every get_nodes call advances each
+        # row's linkFrameCounter, so polls observe newly received frames.
+        # Without it the counter stays constant and LinkProcessor reports
+        # ``no_new_frame`` — correct for a genuinely quiet link.
+        self.tick = False
+        self._fc = {}
 
     def get_nodes(self):
-        return [SimpleNamespace(node_id=node_id, available=True,
-                                endpoints=self.endpoints.get(node_id, {}),
-                                node_data=SimpleNamespace(attributes={
-                                    **({NEIGHBOR_TABLE_PATH: table}
-                                       if table is not None else {}),
-                                    **self.extra_attributes}))
-                for node_id, table in self.tables.items()]
+        nodes = []
+        for node_id, table in self.tables.items():
+            if self.tick and isinstance(table, list):
+                for pos, row in enumerate(table):
+                    if isinstance(row, dict) and "3" in row:
+                        key = (node_id, pos, row.get("0"))
+                        self._fc[key] = self._fc.get(key, 100) + 1
+                        row["3"] = self._fc[key]
+            nodes.append(SimpleNamespace(node_id=node_id, available=True,
+                                         endpoints=self.endpoints.get(node_id, {}),
+                                         node_data=SimpleNamespace(attributes={
+                                             **({NEIGHBOR_TABLE_PATH: table}
+                                                if table is not None else {}),
+                                             **self.extra_attributes})))
+        return nodes
 
 
 def _matter_coordinator(hass, client, **data):
@@ -211,15 +225,17 @@ async def test_matter_source_without_neighbor_tables_is_insufficient(tmp_path):
 async def test_matter_source_maps_observer_to_room_and_counts_unchanged_polls(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
+    # A live mesh keeps advancing linkFrameCounter, so every poll carries
+    # newly received frames; a truly unchanged table would report
+    # ``no_new_frame`` and produce no feature (covered by reader tests).
+    client.tick = True
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client, auto_baseline=True)
 
-    # The first poll only seeds link history; from the second on, every
-    # successful poll — unchanged rows included — is a measurement, so an
-    # explicitly requested capture keeps collecting while the room is quiet
-    # instead of stalling on "no new report". (The RSSI-divergence feature
-    # can already fire on the first poll, so capture may start there.)
-    await coordinator._async_update_data()
+    # Link features need a learned baseline first; once eligible, the
+    # auto-baseline path opens an empty capture for the room.
     data = await coordinator._async_update_data()
+    for _ in range(7):
+        data = await coordinator._async_update_data()
     assert data["status"] == "measured"
     link = next(iter(data["links"]))
     assert data["link_rooms"][link] == "kitchen"
@@ -227,8 +243,9 @@ async def test_matter_source_maps_observer_to_room_and_counts_unchanged_polls(tm
     assert model.state == "capturing"
     assert model._capture_remaining == model.min_baseline - len(model._capture_buffer)
 
-    # Polls with an unchanged cache still feed the capture and keep the link.
-    for _ in range(5):
+    # Polls with fresh frames keep feeding the capture.
+    held = await coordinator._async_update_data()
+    for _ in range(4):
         held = await coordinator._async_update_data()
     assert held["status"] == "measured"
     assert link in held["links"]
@@ -274,18 +291,21 @@ async def test_matter_source_observer_without_selected_area_is_unassigned(tmp_pa
 
 
 async def test_area_change_recomputes_rooms_without_new_neighbor_rows(tmp_path):
-    # The cached neighbor table is unchanged, so no new sample arrives — but
-    # a device moving HA area must still re-aggregate the links immediately.
+    # The cached neighbor table keeps reporting the same rows — only the
+    # frame counters advance (tick) — so no new *row* arrives, but a device
+    # moving HA area must still re-aggregate the links immediately.
     client = _FakeMatterClient()
+    client.tick = True
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client,
                                     link_rooms="", room_areas=["kitchen", "office"])
     observers = [_observer("matter-5", "kitchen")]
     coordinator._matter_observers = lambda *a, **k: observers
 
     client.tables = {5: [_row(last=-62, link_fc=100)]}
-    await coordinator._async_update_data()
-    client.tables = {5: [_row(last=-63, link_fc=140)]}
+    # Enough fresh polls for the link baseline to learn before asserting.
     data = await coordinator._async_update_data()
+    for _ in range(7):
+        data = await coordinator._async_update_data()
     link = next(iter(data["links"]))
     assert data["link_rooms"][link] == "kitchen"
     assert data["rooms"]["kitchen"].link_count == 1
@@ -635,6 +655,8 @@ async def test_inter_room_link_weakly_evidences_target_room(tmp_path):
     # gives rooms without any intra-room links (e.g. a hallway) signal.
     client = _FakeMatterClient()
     client.tables = {5: [_row()], 9: [_row(ext=0xAABBCCDDEEFF0011)]}
+    # Fresh frames every poll so both links finish baseline learning.
+    client.tick = True
 
     async def node_diagnostics(node_id):
         macs = {5: "0000000000000002", 9: "1122334455667788"}
@@ -647,7 +669,10 @@ async def test_inter_room_link_weakly_evidences_target_room(tmp_path):
     coordinator._matter_observers = lambda *a, **k: [
         _observer("matter-5", "kitchen"), _observer("matter-9", "office")]
 
-    data = await coordinator._async_update_data()
+    data = None
+    for _ in range(8):
+        data = await coordinator._async_update_data()
+    assert data is not None
 
     link = next(iter(data["links"]))
     assert link.startswith("matter-5:")
@@ -897,22 +922,22 @@ async def test_capture_session_waits_for_min_duration_and_link_updates(tmp_path)
     session = coordinator._capture_sessions["kitchen"]
     assert session["kind"] == "empty"
 
-    # Enough buffered samples but the session is still young: no commit.
-    for _ in range(3):
+    # A quiet mesh cannot feed a capture: re-polls of an unchanged table
+    # report no_new_frame, so no eligible samples reach the buffer no
+    # matter how often we poll.
+    for _ in range(8):
+        await coordinator._async_update_data()
+    assert len(model._capture_buffer) == 0
+
+    # Once the neighbor reports new frames, polls become eligible samples.
+    client.tick = True
+    for _ in range(12):
         await coordinator._async_update_data()
     assert len(model._capture_buffer) >= 3
     assert model.state == "capturing"
 
-    # Past the minimum duration, but no room link reported a fresh value yet.
+    # Past the minimum duration, with link coverage met, the capture commits.
     session["started"] = time.monotonic() - CAPTURE_MIN_SECONDS - 1
-    await coordinator._async_update_data()
-    assert model.state == "capturing"
-    state = coordinator.room_model_states()["kitchen"]
-    assert state["capture_links_total"] == 1
-    assert state["capture_links_covered"] == 0
-
-    # The device finally reports a changed neighbor row -> coverage met.
-    client.tables = {5: [_row(last=-70)]}
     await coordinator._async_update_data()
     assert model.state == "ready"
     assert len(model._baseline) >= 3
@@ -922,17 +947,23 @@ async def test_capture_session_waits_for_min_duration_and_link_updates(tmp_path)
 async def test_capture_session_commits_partial_after_max_duration(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
+    client.tick = True
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
     await coordinator._async_update_data()
     model = coordinator._model_for("kitchen")
     model.min_baseline = 3
     coordinator.request_baseline_capture("kitchen", "empty")
-    for _ in range(3):
+    session = coordinator._capture_sessions["kitchen"]
+    for _ in range(12):
         await coordinator._async_update_data()
+    assert len(model._capture_buffer) >= 3
 
-    # Max duration reached with zero link coverage: commit anyway, flagged.
-    coordinator._capture_sessions["kitchen"]["started"] = (
-        time.monotonic() - CAPTURE_MAX_SECONDS - 1)
+    # Only 1 of 3 room links reported fresh values during the session:
+    # below the 80% coverage requirement, so the max-duration commit is
+    # flagged as partial.
+    session["link_updates"] = {**session["link_updates"],
+                               "matter-5:deadbeef00": 0, "matter-5:cafebabe00": 0}
+    session["started"] = time.monotonic() - CAPTURE_MAX_SECONDS - 1
     await coordinator._async_update_data()
     assert model.state == "ready"
     assert "partial_coverage" in model.last_reason
@@ -941,6 +972,7 @@ async def test_capture_session_commits_partial_after_max_duration(tmp_path):
 async def test_capture_request_and_abort_never_wipe_existing_reference(tmp_path):
     client = _FakeMatterClient()
     client.tables = {5: [_row()]}
+    client.tick = True
     coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
     await coordinator._async_update_data()
     model = coordinator._model_for("kitchen")
@@ -951,9 +983,9 @@ async def test_capture_request_and_abort_never_wipe_existing_reference(tmp_path)
     coordinator.request_baseline_capture("kitchen", "occupied")
     # Requesting a session must not clear the calibrated baseline.
     assert list(model._baseline) == [0.1] * 3
-    for _ in range(3):
+    for _ in range(12):
         await coordinator._async_update_data()
-    assert len(model._capture_buffer) == 3
+    assert len(model._capture_buffer) >= 3
 
     coordinator.abort_room_capture("kitchen")
     assert model.state == "ready"

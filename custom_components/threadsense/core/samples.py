@@ -65,6 +65,9 @@ class LinkState:
     feature: float | None
     updated_at: datetime | None
     flags: tuple[str, ...] = ()
+    # All calibrated per-link features as (name, value) pairs, so the
+    # provenance of the combined ``feature`` stays inspectable.
+    features: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,9 +82,9 @@ class RoomState:
     evidence: tuple[str, ...] = ()
     # Strongest contributing links as (link_id, weight) pairs, so a score
     # can be traced back to concrete observer->neighbor measurements.
-    top_links: tuple = ()
+    top_links: tuple[tuple[str, float], ...] = ()
     # Per-link raw evidence (feature * quality, after common-mode rejection
     # when applied, before room/link weights) as (link_id, value) pairs.
     # Captures use it to learn which links actually discriminate empty from
     # occupied; it is bounded and link ids stay opaque.
-    link_evidence: tuple = ()
+    link_evidence: tuple[tuple[str, float], ...] = ()
