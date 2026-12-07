@@ -145,8 +145,9 @@ async def _async_register_panel(hass: "HomeAssistant") -> None:
             sidebar_title="ThreadSense",
             sidebar_icon="mdi:access-point-network",
             embed_iframe=False,
-            require_admin=False,
-            config_panel_domain=DOMAIN)
+            require_admin=False)
+        # No config_panel_domain: the device page's settings gear must open
+        # the integration options flow, not this panel view.
     except Exception:  # noqa: BLE001 - the panel is a convenience, not the product
         _LOGGER.warning("ThreadSense sidebar panel registration failed",
                         exc_info=True)
