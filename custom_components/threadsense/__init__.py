@@ -7,6 +7,7 @@ deferred into the setup functions.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,8 @@ from .const import (
     CONF_RECORD_RAW,
     CONF_SCAN_INTERVAL,
     DOMAIN,
+    EXPORT_DIR_NAME,
+    EXPORT_URL_BASE,
 )
 
 if TYPE_CHECKING:
@@ -163,6 +166,19 @@ async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
 
 async def _async_register_panel(hass: HomeAssistant) -> None:
     """Register the sidebar calibration panel; failure must not break setup."""
+    try:
+        # Dedicated export directory served at EXPORT_URL_BASE so the panel's
+        # download button works even when no ``www`` directory exists. Like
+        # ``/local/`` these paths are reachable on the LAN — exports are
+        # debug data and rotated, but still worth deleting when done.
+        export_dir = hass.config.path(EXPORT_DIR_NAME)
+        os.makedirs(export_dir, exist_ok=True)
+        from homeassistant.components.http import StaticPathConfig
+        await hass.http.async_register_static_paths(
+            [StaticPathConfig(EXPORT_URL_BASE, export_dir, cache_headers=False)])
+    except Exception:
+        _LOGGER.warning("ThreadSense export path registration failed",
+                        exc_info=True)
     try:
         www = Path(__file__).resolve().parent / "www"
         panel_js = www / "panel.js"

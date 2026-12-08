@@ -12,6 +12,12 @@ CONF_AUTO_BASELINE = "auto_baseline"
 CONF_ADAPTIVE_BASELINE = "adaptive_baseline"
 CONF_AWAY_ENTITY = "away_entity"
 CONF_CALIBRATION_SOURCES = "calibration_sources"
+# Raw-export downloads: JSONL files are written to ``<config>/<EXPORT_DIR_NAME>``
+# and served read-only at ``EXPORT_URL_BASE`` through the same static-path
+# mechanism as the sidebar panel, so the panel's download button works without
+# requiring a ``www`` directory.
+EXPORT_DIR_NAME = "threadsense_exports"
+EXPORT_URL_BASE = "/threadsense_exports"
 DEFAULT_SCAN_INTERVAL = 5
 MIN_SCAN_INTERVAL = 2
 MAX_SCAN_INTERVAL = 3600

@@ -87,7 +87,7 @@ set_options:
         multiline: true
 export_raw_samples:
   name: Export raw samples
-  description: Write the buffered raw diagnostics samples to a JSONL file in the Home Assistant config directory (and www/ if present) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
+  description: Write the buffered raw diagnostics samples to a JSONL file in the dedicated threadsense_exports directory (served at /threadsense_exports/ for download, e.g. via the sidebar panel button) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
   fields: {}
 mark_room_occupied:
   name: Mark room occupied

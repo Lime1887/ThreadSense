@@ -218,15 +218,14 @@ async def test_raw_export_writes_jsonl_with_meta(tmp_path, monkeypatch):
     assert "away_mode" in sys_rec
 
 
-async def test_raw_export_uses_www_for_download_url(tmp_path, monkeypatch):
-    (tmp_path / "www").mkdir()
+async def test_raw_export_uses_dedicated_download_url(tmp_path, monkeypatch):
     body = json.dumps(_feed(1)).encode()
     coordinator, _ = _feed_coordinator(tmp_path, monkeypatch, body,
                                      entry_data={"record_raw": True})
     await coordinator._async_update_data()
     result = await coordinator.async_export_raw_samples()
-    assert result["url"] and result["url"].startswith("/local/threadsense_raw_")
-    assert result["path"].startswith(str(tmp_path / "www"))
+    assert result["url"] and result["url"].startswith("/threadsense_exports/threadsense_raw_")
+    assert result["path"].startswith(str(tmp_path / "threadsense_exports"))
 
 
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):

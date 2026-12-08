@@ -12,7 +12,7 @@ It never writes to other integrations, exposes ports, or transfers data off-box.
 | `.storage/core.config_entries` | One config entry per ThreadSense setup | Standard HA mechanism; remove via UI, do not edit by hand |
 | `.storage/threadsense_room_models.<entry_id>` | Per-room presence-model baselines for one config entry (versioned, small) | Delete to reset that entry's learned baselines; removed automatically when the entry is deleted |
 | `.storage/threadsense_room_models` | Legacy shared store from earlier releases | Read once to seed a new per-entry store, then unused; safe to delete after upgrading |
-| `<config>/threadsense_raw_<entry>_<timestamp>.jsonl` | Optional raw-sample debug export (only when `record_raw` is enabled and `threadsense.export_raw_samples` is called) | Delete the file when done; it contains per-link RF measurements |
+| `<config>/threadsense_exports/threadsense_raw_<entry>_<timestamp>.jsonl` | Optional raw-sample debug export (only when `record_raw` is enabled and `threadsense.export_raw_samples` is called); served read-only at `/threadsense_exports/` | Delete the file when done; it contains per-link RF measurements and is reachable on the LAN without login |
 | Entity registry / states | Sensors and binary sensors under the ThreadSense device | Removed automatically when the entry is deleted |
 | Diagnostics | Redacted payload with per-link signal metrics (`signal_values_included: true`, `link_signals`) and room context entity states | RF values are the measured diagnostics only; no secrets are included |
 
@@ -39,11 +39,9 @@ While enabled, every poll appends records to a bounded in-memory ring buffer (`R
 
 Nothing is written to disk or sent anywhere while recording.
 
-To export, call the `threadsense.export_raw_samples` service (Developer Tools → Actions; it also returns the result when called with `return_response`).
-The file is written as `threadsense_raw_<entry_id>_<utc-timestamp>.jsonl`:
-
-- into the `www` directory when it exists — then it is downloadable in the browser at `http://<ha-host>:8123/local/threadsense_raw_....jsonl` (the service response contains the exact `url`; note `/local/` is reachable without login on your LAN, so delete the file when done);
-- otherwise into the HA config directory root — fetch it via Studio Code Server, the File editor or Samba.
+To export, call the `threadsense.export_raw_samples` service (Developer Tools → Actions; it also returns the result when called with `return_response`) or use the **Rohdaten herunterladen** button in the sidebar panel's settings card, which calls the service and downloads the file directly.
+The file is written as `threadsense_raw_<entry_id>_<utc-timestamp>.jsonl` into `<config>/threadsense_exports/` — a dedicated directory the integration serves read-only at `/threadsense_exports/<file>` (the service response contains the exact `url`).
+Like `/local/`, that path is reachable on the LAN without login, so delete exports when the analysis is done; the same directory can also be fetched via Studio Code Server, the File editor or Samba.
 
 The first line is a `_meta` object (model version, effective options, link→room map, room states, model summaries, record-kind legend); each following line is one record — raw link samples have no `kind` field, context lines carry `kind: "ctx"` or `"sys"`.
 Delete the file when the analysis is done — it contains the same RF measurements the integration already handles, just as a time series.

@@ -1,0 +1,1 @@
+- Raw data export: JSONL exports now always land in a dedicated `<config>/threadsense_exports/` directory served at `/threadsense_exports/`, and the sidebar panel settings card gained a **Rohdaten herunterladen** button that calls `threadsense.export_raw_samples` and downloads the file directly — no `www` directory or manual URL needed.

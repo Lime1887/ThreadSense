@@ -232,6 +232,15 @@ const STATUS_ORDER = {
   calibrated: 5,
 };
 
+const STATUS_INFO = {
+  capturing: "Eine Kalibrierungs-Aufzeichnung läuft gerade — der Raumstatus wird live mitgelernt.",
+  calibrated: "Der Leer-Referenzzustand ist gespeichert; optional liegt auch eine Belegt-Referenz vor.",
+  needs_empty: "Eine Belegt-Referenz existiert, aber die Leer-Referenz fehlt — zuerst „Leeren Raum kalibrieren“.",
+  needs_calibration: "Für diesen Raum wurde noch keine Kalibrierung aufgezeichnet.",
+  recalibrate: "Das Modell wurde zurückgesetzt (z. B. nach Integrations-Update oder angewendeten Link-Gewichten) — Aufzeichnungen wiederholen.",
+  stale: "Zu wenig frische Thread-Diagnosedaten — die Raumgeräte sind vermutlich nicht erreichbar.",
+};
+
 function statusBadge(status) {
   const map = {
     capturing: ["Kalibrierung läuft", "warn", "live"],
@@ -242,8 +251,15 @@ function statusBadge(status) {
     stale: ["Veraltet", "error", ""],
   };
   const [text, tone, extra] = map[status.key] || ["Unbekannt", "", ""];
-  return `<span class="badge ${tone} ${extra}">${esc(text)}</span>`;
+  const info = STATUS_INFO[status.key] || "";
+  return `<span class="badge ${tone} ${extra}" title="${esc(info)}">${esc(text)}</span>`;
 }
+
+const PRESENCE_INFO = {
+  occupied: "Wahrscheinlich ist mindestens eine Person im Bereich. Erkannt wird nie wer, wie viele oder was — nur area-level Anwesenheit.",
+  clear: "Wahrscheinlich ist der Bereich frei — basierend auf der Kalibrierung und aktuellen Link-Messungen.",
+  unknown: "Keine verlässliche Aussage möglich: fehlende oder unzureichende Daten. Ein ehrlicher Zustand, keine Vermutung.",
+};
 
 function presenceBadge(label) {
   const map = {
@@ -252,7 +268,8 @@ function presenceBadge(label) {
     unknown: ["Unbekannt", "unknown"],
   };
   const [text, cls] = map[label] || map.unknown;
-  return `<span class="badge presence ${cls}">${esc(text)}</span>`;
+  const info = PRESENCE_INFO[label] || PRESENCE_INFO.unknown;
+  return `<span class="badge presence ${cls}" title="${esc(info)}">${esc(text)}</span>`;
 }
 
 function statusGuide(room, status) {
@@ -383,8 +400,11 @@ function reliabilityScore(room) {
   };
 }
 
+const REL_INFO =
+  "Zuverlässigkeits-Score (0–100) aus Baseline-Vollständigkeit, Belegt-Referenz, Referenz-Trennung und Modellzustand — je mehr Kalibrierungsdaten, desto höher.";
+
 function reliabilityBadge(reliability) {
-  return `<span class="badge rel-${esc(reliability.level)}" title="Zuverlässigkeits-Score">${esc(reliability.label)}</span>`;
+  return `<span class="badge rel-${esc(reliability.level)}" title="${esc(REL_INFO)}">${esc(reliability.label)}</span>`;
 }
 
 function reliabilityBar(reliability) {
@@ -542,11 +562,11 @@ function scoreChart(pts, threshold, opts = {}) {
     <g>${lines}</g>
   </svg>
   <div class="chart-legend">
-    <span class="legend-item"><i class="dot seg-clear"></i>frei</span>
-    <span class="legend-item"><i class="dot seg-occupied"></i>belegt</span>
-    <span class="legend-item"><i class="dot seg-unknown"></i>unbekannt</span>
-    ${isNum(threshold) ? `<span class="legend-item threshold">Schwellwert ${Math.round(threshold)}%</span>` : ""}
-    <span class="legend-item muted num">${Math.round(lo)}–${Math.round(hi)}</span>
+    <span class="legend-item" title="Abschnitte, in denen der Raum als frei bewertet wurde"><i class="dot seg-clear"></i>frei</span>
+    <span class="legend-item" title="Abschnitte, in denen der Raum als belegt bewertet wurde"><i class="dot seg-occupied"></i>belegt</span>
+    <span class="legend-item" title="Abschnitte ohne verlässliche Aussage"><i class="dot seg-unknown"></i>unbekannt</span>
+    ${isNum(threshold) ? `<span class="legend-item threshold" title="Konfigurierte Belegungs-Schwelle (occupied_threshold)">Schwellwert ${Math.round(threshold)}%</span>` : ""}
+    <span class="legend-item muted num" title="Minimum und Maximum des angezeigten Score-Bereichs">${Math.round(lo)}–${Math.round(hi)}</span>
   </div>`;
 }
 
@@ -565,7 +585,8 @@ function occupancyTimeline(pts) {
   const bars = runs.map((r) =>
     `<div class="tl-seg tl-${r.l}" style="flex:${r.n}" title="${esc(LABEL_SHORT[r.l] || r.l)} · ${fmtT(r.t0)}–${fmtT(r.t1)}"></div>`
   ).join("");
-  return `<div class="timeline" aria-label="Belegungsverlauf">${bars}</div>
+  return `<div class="timeline" aria-label="Belegungsverlauf"
+      title="Belegungsstatus über die letzten ~30 Minuten — jede Farbe ein zusammenhängender Zeitabschnitt">${bars}</div>
     <div class="timeline-axis"><span>vor ${Math.max(1, Math.round((Date.now() - pts[0].t) / 60000))} Min.</span><span>jetzt</span></div>`;
 }
 
@@ -616,7 +637,9 @@ function decisionMeter(room, opts = {}) {
       <span class="legend-item"><i class="swatch band"></i>Baseline ± Streuung</span>
       <span class="legend-item"><i class="swatch boundary"></i>Grenze</span>
       <span class="legend-item"><i class="swatch value"></i>Messwert</span></div>
-    <svg class="decision-meter" viewBox="0 0 ${W} ${H}">${inner}</svg>
+    <svg class="decision-meter" viewBox="0 0 ${W} ${H}" role="img"
+      aria-label="Entscheidungsraum: Messwert im Verhältnis zu Baseline und Grenze"
+      title="Der Messwert (Punkt) im Verhältnis zur Baseline-Streuung (Band), dem Baseline-Median (Linie) und der Entscheidungsgrenze (rot).">${inner}</svg>
   </div>`;
 }
 
@@ -750,7 +773,7 @@ function captureProgress(room) {
 
 function metricTile(label, value, sub = "") {
   if (value === null || value === undefined || value === "") return "";
-  return `<div class="metric">
+  return `<div class="metric" title="${esc(label)}${sub ? ` — ${esc(sub)}` : ""}">
     <span class="metric-label">${esc(label)}</span>
     <span class="metric-value num">${esc(value)}</span>
     ${sub ? `<span class="metric-sub">${esc(sub)}</span>` : ""}
@@ -769,7 +792,8 @@ function scoreGauge(scoreValue, labelText) {
     : "var(--ts-gauge-ok, #43a047)";
   const arc = `M 8 56 A ${r} ${r} 0 0 1 92 56`;
   return `<div class="gauge-wrap">
-    <svg class="gauge" viewBox="0 0 100 62" role="img" aria-label="Score ${Math.round(pct)} Prozent">
+    <svg class="gauge" viewBox="0 0 100 62" role="img" aria-label="Score ${Math.round(pct)} Prozent"
+      title="Heuristischer Belegungs-Score: 0 = wahrscheinlich frei, 100 = wahrscheinlich belegt. Keine kalibrierte Wahrscheinlichkeit.">
       <path class="gauge-track" d="${arc}"/>
       <path class="gauge-fill" d="${arc}"
         stroke="${color}" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>
@@ -877,7 +901,8 @@ function roomBasics(room, roomId) {
 function roomHeaderHtml(b) {
   return `<header class="room-head">
     <div class="room-title">
-      <span class="presence-dot" style="background:${LABEL_VARS[b.presence] || LABEL_VARS.unknown}"></span>
+      <span class="presence-dot" style="background:${LABEL_VARS[b.presence] || LABEL_VARS.unknown}"
+        title="${esc(PRESENCE_INFO[b.presence] || PRESENCE_INFO.unknown)}"></span>
       <div>
         <h2>${esc(b.label)}</h2>
         ${b.subBits.length ? `<div class="room-sub">${b.subBits.join(" · ")}</div>` : ""}
@@ -890,6 +915,14 @@ function roomHeaderHtml(b) {
     </div>
   </header>`;
 }
+
+const ACTION_INFO = {
+  empty: "Startet eine Aufzeichnung mit leerem Raum (~10 Min.). Der Leer-Referenzzustand wird als Baseline gespeichert — der Raum muss währenddessen leer bleiben.",
+  occupied: "Optionale Aufzeichnung mit anwesender, sich bewegender Person. Ermöglicht die Trennung leer/belegt und ist Voraussetzung für Link-Gewicht-Vorschläge.",
+  abort: "Bricht die laufende Aufzeichnung sofort ab. Eine bereits vorhandene Kalibrierung bleibt erhalten.",
+  weights: "Übernimmt den Link-Gewicht-Vorschlag aus den paarigen Leer-/Belegt-Aufzeichnungen: Links, die den Raumzustand tatsächlich unterscheiden, behalten Gewicht; tote oder gleichermaßen rauschende Links werden gedämpft. ACHTUNG: Setzt das Modell zurück (link_weights_updated_recalibrate) — beide Aufzeichnungen müssen danach wiederholt werden.",
+  reset: "Setzt alle gelernten Kalibrierungen und Referenzen des Raums zurück. Muss mit „Ja“ bestätigt werden.",
+};
 
 function roomButtonsHtml(buttons, status) {
   return buttons.map((b) => {
@@ -905,9 +938,12 @@ function roomButtonsHtml(buttons, status) {
       weights: "Link-Gewichte anwenden",
       reset: "Modell zurücksetzen",
     }[kind] || kind;
+    const baseTitle = ACTION_INFO[kind] || "";
     const title = kind === "weights" && !battrs.link_weights_pending
-      ? "Erst beide Kalibrierungen (leer + belegt) abschließen"
-      : "";
+      ? "Erst beide Kalibrierungen (leer + belegt) abschließen — erst dann liegt ein Gewichtungs-Vorschlag vor."
+      : kind === "abort" && status.key !== "capturing"
+        ? "Nur während einer laufenden Aufzeichnung aktiv."
+        : baseTitle;
     const icon = { empty: "◌", occupied: "●", abort: "■", weights: "⚖", reset: "↺" }[kind] || "";
     return `<button class="action ${kind}" data-action="press" data-entity="${esc(b.entity_id)}"
       ${disabled ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(text)}</button>`;
@@ -967,8 +1003,9 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
         ${decisionMeter(room)}
         <div class="chart-wrap">
           <div class="chart-title-row">
-            <span class="chart-title">Score-Verlauf</span>
-            <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+            <span class="chart-title" title="Heuristischer Score der letzten ~30 Minuten — Segmentfarbe = Belegungsstatus, gestrichelt = Schwellwert">Score-Verlauf</span>
+            <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}"
+              title="Score-Verlauf vergrößert öffnen (Esc schließt)">⤢</button>
           </div>
           ${scoreChart(pts, threshold)}
         </div>
@@ -998,7 +1035,8 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     </details>
 
     <div class="actions">
-      <button class="action ghost open" data-action="open-room" data-room="${esc(roomId)}"><span class="action-icon">›</span>Raum-Details</button>
+      <button class="action ghost open" data-action="open-room" data-room="${esc(roomId)}"
+        title="Vollständige Raumansicht öffnen: großes Diagramm, Netzwerk-Graph, Kalibrierungsdetails"><span class="action-icon">›</span>Raum-Details</button>
       ${buttonHtml}
     </div>
   </section>`;
@@ -1091,8 +1129,9 @@ function roomDetail(room, roomId, pts, qualityThreshold) {
     <div class="detail-grid">
       <section class="card span-all">
         <div class="chart-title-row">
-          <h2>Score-Verlauf</h2>
-          <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+          <h2 title="Heuristischer Score der letzten ~30 Minuten — Segmentfarbe = Belegungsstatus, Zeitachse unten">Score-Verlauf</h2>
+          <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}"
+            title="Score-Verlauf vergrößert öffnen (Esc schließt)">⤢</button>
         </div>
         ${scoreChart(pts, threshold, { w: 1100, h: 300, timeAxis: true })}
         ${occupancyTimeline(pts)}
@@ -1101,7 +1140,8 @@ function roomDetail(room, roomId, pts, qualityThreshold) {
       <section class="card">
         <div class="chart-title-row">
           <h2>Entscheidungsraum</h2>
-          <button class="enlarge-btn" data-action="enlarge" data-modal="decision" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+          <button class="enlarge-btn" data-action="enlarge" data-modal="decision" data-room="${esc(roomId)}"
+            title="Entscheidungsraum vergrößert öffnen (Esc schließt)">⤢</button>
         </div>
         ${decisionMeter(room, { w: 640, h: 120 })}
         ${metrics ? `<div class="metrics detail-metrics">${metrics}</div>` : ""}
@@ -1152,7 +1192,7 @@ function qualityCard(quality, qualityPts) {
   return `<section class="card">
     <h2>Datengrundlage</h2>
     <div class="quality-head">
-      <span class="quality-value num">${esc(pct)}</span>
+      <span class="quality-value num" title="Anteil verwertbarer Thread-Diagnose-Messungen (0–100 %)">${esc(pct)}</span>
       <div class="quality-meta">
         <span>Quelle: <strong>${esc(attrs.source || "–")}</strong></span>
         ${attrs.status ? `<span>Status: ${esc(attrs.status)}${attrs.diagnostic ? ` — ${esc(attrs.diagnostic)}` : ""}</span>` : ""}
@@ -1185,19 +1225,21 @@ function awayCard(hass, away) {
   return `<section class="card away">
     <div class="away-head">
       <h2>Away-Modus</h2>
-      <label class="switch">
-        <input type="checkbox" data-action="away-toggle" ${on ? "checked" : ""}>
+      <label class="switch" title="Deklarierter Leer-Modus: Solange aktiv, lernen alle Räume ihren Leer-Zustand aus frischen Daten weiter. Nur bei wirklich leerem Zuhause einschalten.">
+        <input type="checkbox" data-action="away-toggle" ${on ? "checked" : ""}
+          aria-label="Away-Modus umschalten">
         <span class="slider"></span>
       </label>
     </div>
     <p>Schaltet das System in den deklarierten Leer-Modus: Alle Räume lernen ihren Leer-Zustand weiter, solange der Modus an ist.</p>
     <p class="guide">Nur einschalten, wenn wirklich <strong>kein</strong> überwachter Bereich belegt ist (z. B. alle Personen außer Haus). Beim Ausschalten normal weiterlaufen lassen.</p>
     ${rooms ? `<p class="meta">Räume im Leer-Lernmodus: ${rooms}</p>` : ""}
-    <button class="action ghost" data-action="away">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
+    <button class="action ghost" data-action="away"
+      title="Away-Modus ${on ? "ausschalten" : "einschalten"} — deklariert alle Bereiche als leer, damit die Baselines weiterlernern">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
   </section>`;
 }
 
-function settingsCard(quality, draft, status, saving) {
+function settingsCard(quality, draft, status, saving, exporting) {
   const attrs = quality?.attributes || {};
   const val = (key, fallback = "") =>
     (draft[key] !== undefined ? draft[key] : (attrs[key] ?? fallback));
@@ -1243,6 +1285,10 @@ function settingsCard(quality, draft, status, saving) {
             <span>Adaptive Baseline: Leer-Referenz driftet langsam mit (nur In-Band-Samples)</span></label>
           <label class="field check"><input type="checkbox" data-setting="record_raw" ${recordRaw ? "checked" : ""}>
             <span>Rohdatenaufzeichnung <span class="meta-inline">(Debug: threadsense.export_raw_samples)</span></span></label>
+          <div class="field"><span>Rohdaten-Export</span>
+            <button class="action" data-action="export-raw" ${exporting ? "disabled" : ""}
+              title="Schreibt den Rohdatenpuffer als JSONL und lädt die Datei herunter">${exporting ? "Export läuft …" : "Rohdaten herunterladen"}</button>
+            <p class="meta">Enthält die gepufferten Link-Messungen (max. 100.000 Datensätze, nur im Arbeitsspeicher). Die JSONL bleibt auf dem HA-Host unter /threadsense_exports/ — nach der Auswertung löschen.</p></div>
         </div>
       </div>
 
@@ -1273,7 +1319,8 @@ function settingsCard(quality, draft, status, saving) {
       </div>
     </div>
 
-    <div class="actions"><button class="action primary" data-action="save-settings" ${saving ? "disabled" : ""}>${saving ? "Speichern …" : "Speichern"}</button></div>
+    <div class="actions"><button class="action primary" data-action="save-settings" ${saving ? "disabled" : ""}
+      title="Schreibt die Optionen in den Konfigurationseintrag und lädt die Integration neu — Entitäten sind kurz nicht verfügbar">${saving ? "Speichern …" : "Speichern"}</button></div>
     ${statusHtml}
   </section>`;
 }
@@ -1410,6 +1457,8 @@ class ThreadsensePanel extends HTMLElement {
       this._toggleAway(away.entity_id, away.state !== "on");
     } else if (action === "save-settings") {
       this._saveSettings();
+    } else if (action === "export-raw") {
+      this._exportRaw();
     }
   }
 
@@ -1469,6 +1518,50 @@ class ThreadsensePanel extends HTMLElement {
       this._setSettingsStatus(false, "Speichern fehlgeschlagen — Details in der Browser-Konsole.");
     } finally {
       this._savingSettings = false;
+      this._render();
+    }
+  }
+
+  async _exportRaw() {
+    if (this._exporting || !this._hass) return;
+    this._exporting = true;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "call_service",
+        domain: "threadsense",
+        service: "export_raw_samples",
+        service_data: {},
+        return_response: true,
+      });
+      const files = res?.response?.files || res?.files || [];
+      let downloaded = 0;
+      for (const file of files) {
+        if (!file.url) continue;
+        const resp = await fetch(file.url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = file.url.split("/").pop() || "threadsense_raw.jsonl";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 1000);
+        downloaded += 1;
+      }
+      const records = files.reduce((n, f) => n + (f.records || 0), 0);
+      this._setSettingsStatus(downloaded > 0,
+        downloaded > 0
+          ? `Export erfolgreich — ${records} Datensätze in ${downloaded} Datei(en) heruntergeladen.`
+          : `Export geschrieben, aber ohne Download-URL (${records} Datensätze) — Datei liegt auf dem HA-Host.`);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn("ThreadSense panel: raw export failed", err);
+      this._setSettingsStatus(false, "Export fehlgeschlagen — Details in der Browser-Konsole.");
+    } finally {
+      this._exporting = false;
       this._render();
     }
   }
@@ -1594,11 +1687,11 @@ class ThreadsensePanel extends HTMLElement {
           <p class="sub">Bereichsbezogene Belegungs-Erkennung auf Basis bestehender Thread-Diagnosen — anonym, area-level, ohne Identität.</p>
         </div>
         <div class="hero-stats">
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
-          ${qualityPct ? `<span class="stat-chip muted">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
-          ${updatedAgo ? `<span class="stat-chip muted">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
+          <span class="stat-chip" title="Räume mit Status „wahrscheinlich belegt“"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
+          <span class="stat-chip" title="Räume mit Status „wahrscheinlich frei“"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
+          <span class="stat-chip" title="Räume ohne verlässliche Aussage (fehlende oder unzureichende Daten)"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
+          ${qualityPct ? `<span class="stat-chip muted" title="Aktuelle Qualität der Thread-Diagnosedaten (Anteil verwertbarer Messungen)">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
+          ${updatedAgo ? `<span class="stat-chip muted" title="Zeitpunkt der letzten Datenaktualisierung">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
         </div>
       </header>
       <div class="grid">
@@ -1610,7 +1703,7 @@ class ThreadsensePanel extends HTMLElement {
           ${qualityCard(quality, this._qualityPts)}
           ${infoCard()}
         </div>
-        ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings)}
+        ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings, this._exporting)}
       </div>`;
 
     this.shadowRoot.innerHTML = `

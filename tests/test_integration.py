@@ -1064,7 +1064,8 @@ async def test_raw_export_rotates_old_files(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     coordinator = _coordinator(hass, _entry(entry_id="rot1"))
     other = _coordinator(hass, _entry(entry_id="rot2"))
-    config_dir = str(tmp_path)
+    config_dir = os.path.join(str(tmp_path), "threadsense_exports")
+    os.makedirs(config_dir, exist_ok=True)
 
     def _touch(name, mtime):
         path = os.path.join(config_dir, name)

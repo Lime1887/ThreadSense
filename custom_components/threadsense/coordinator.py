@@ -53,6 +53,8 @@ from .const import (
     CONF_SOURCE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    EXPORT_DIR_NAME,
+    EXPORT_URL_BASE,
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
@@ -1564,22 +1566,22 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     async def async_export_raw_samples(self) -> dict:
         """Write buffered raw samples as JSONL and return location info.
 
-        The file lands in the HA ``www`` directory when it exists so it is
-        downloadable at ``/local/<name>`` without extra tooling; otherwise it
-        goes to the config directory root (grab it via Studio/Samba/SSH).
-        The first line is a ``_meta`` object with the model version, options
-        and room mapping needed to replay the data offline; every following
-        line is one record — raw link samples have no ``kind`` field, while
-        ``ctx`` (per-room HA entity states: motion, mmWave, ...) and ``sys``
+        The file always lands in ``<config>/threadsense_exports/`` — a
+        dedicated directory served at ``EXPORT_URL_BASE`` — so the sidebar
+        panel's download button works with or without a ``www`` directory.
+        Like ``/local/`` the URL is reachable on the LAN without login;
+        delete exports when the analysis is done. The first line is a
+        ``_meta`` object with the model version, options and room mapping
+        needed to replay the data offline; every following line is one
+        record — raw link samples have no ``kind`` field, while ``ctx``
+        (per-room HA entity states: motion, mmWave, ...) and ``sys``
         (away-mode flags) lines are evaluation context.
         """
         stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
         filename = f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl"
-        www_dir = self.hass.config.path("www")
-        if os.path.isdir(www_dir):
-            directory, url_path = www_dir, f"/local/{filename}"
-        else:
-            directory, url_path = self.hass.config.path(), None
+        directory = self.hass.config.path(EXPORT_DIR_NAME)
+        os.makedirs(directory, exist_ok=True)
+        url_path = f"{EXPORT_URL_BASE}/{filename}"
         path = os.path.join(directory, filename)
         meta = {
             "kind": "threadsense_raw_export",
