@@ -92,3 +92,57 @@ This transparency helps users understand why a room shows a particular state and
 **Settings organization**
 
 Settings are grouped into logical sections: Detection (threshold, interval), Baseline learning (auto/adaptive), Context (away entity, feed URL), and Room mapping.
+
+## Self-calibration with delayed commit
+
+ThreadSense can learn room baselines without manual captures when the user configures calibration sources in the options flow ("Calibration sources").
+The design never treats missing motion as proof of emptiness: `empty` labels come only from proven whole-house absence or manual labels, and `unknown` is never learned.
+
+### Principles
+
+- Absence of motion is never evidence for empty.
+- Labels are asymmetric: `occupied` needs positive evidence, `empty` needs positive evidence of whole-house absence or a manual label.
+- `unknown` is the default and is never learned.
+- A window is learned only after future evidence confirms its label (quarantine with delayed commit).
+- The labeler never learns from ThreadSense's own outputs, including fused area-occupancy entities.
+
+### Sources
+
+The labeler (`core/calibration_labels.py`) is house-wide because absence validity depends on sensors across the whole home.
+Configured sources are home-presence entities (`person.*`, `device_tracker.*`), an optional alarm panel, per-room activity sensors, per-room quiet-occupancy sources (TV, bed, seat, PC), per-room door sensors, a pets-present flag and pet-access rooms.
+`validate_label_source` rejects `threadsense` entities (`self_reference`) and `area_occupancy` fused entities (`fused_source`) in the options flow.
+
+### Label rules (first match wins)
+
+| # | Condition | Result |
+|---|---|---|
+| 1 | Active manual label (`at` < expiry) | (label, `manual`) |
+| 2 | Inside `transition_guard` after a relevant state change | `unknown`, `transition_guard` |
+| 3 | House absent and source blocked (`at` < block end) | `unknown`, `source_blocked` |
+| 4 | House absent and contradicted | `unknown`, `away_contradicted` |
+| 5 | House absent for less than `away_min_duration` | `unknown`, `away_pending` |
+| 6 | House absent, pets present, room in `pet_access_rooms` | `unknown`, `pet_access` |
+| 7 | House absent | `empty`, `house_away` |
+| 8 | Room activity sensor `on` | `occupied_active`, `room_active` |
+| 9 | Room quiet-occupancy source active | `occupied_quiet`, `room_quiet_source` |
+| 10 | Room armed (closed doors + prior motion, wasp-in-a-box) | `occupied_quiet`, `closed_room_motion` |
+| 11 | Otherwise, including unknown rooms | `unknown`, `no_evidence` |
+
+A contradicted absence (any motion while away) invalidates pending empty windows and blocks that source for `source_block` (24 h); a confirmed return validates them.
+The wasp-in-a-box rule arms a room only when motion occurs while all its doors are closed, and a door opening followed by any house motion confirms quiet occupancy.
+
+### Quarantine buffer
+
+Each room has a `QuarantineBuffer` (`core/calibration_buffer.py`) that accumulates labelled samples.
+`unknown` closes the open window without being stored; windows are homogeneous in label and reason; samples older than `max_gap` close a window.
+Windows become committable only after `quarantine_delay` (30 min) and must pass confirmation (future `confirm` event within `confirm_tolerance`), trimming, minimum length and, for empty windows, contamination checks against the existing empty baseline and occupied references.
+Rejected windows are counted per reason in diagnostics (`rejected`).
+Committed windows feed the existing `learn_empty` / `learn_occupied` paths sample by sample; buffers are transient and restart with Home Assistant.
+
+### Known limits
+
+- While anyone is home, no room is learned as automatically empty; quiet occupants in rooms without quiet sources or door sensors stay `unknown` by design.
+- A forgotten phone or unexpected guest can contradict absence and blocks the source for 24 h.
+- Pets are handled only via the explicit `pets_present` / `pet_access_rooms` settings; unmodelled pet motion in other rooms can contaminate windows until rejected by quarantine checks.
+- Rooms without quiet-occupancy sources or door sensors cannot distinguish quiet presence from empty and rely on manual captures.
+- The calibration status light reports `maturing`, `ready`, or `quiet_indistinguishable` (quiet-vs-empty AUC below 0.6 with at least 30 quiet samples) in `capture_status`.

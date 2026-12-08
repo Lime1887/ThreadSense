@@ -1,0 +1,1 @@
+- Self-calibration: optional HA calibration sources (home presence, alarm, per-room motion/quiet/door sensors) let ThreadSense learn empty and occupied room baselines through a delayed-commit quarantine, with manual `threadsense.mark_room_empty` / `mark_room_occupied` labels and per-room calibration diagnostics.
