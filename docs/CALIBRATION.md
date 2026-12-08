@@ -104,7 +104,7 @@ There are exactly three paths that produce an `empty` label; everything else sta
 
 1. **Away mode** (the away switch or the `away_entity` option): a manual declaration.
    The moment it is active, eligible samples feed `learn_empty` directly — this is the fastest path but trusts the declaration completely.
-   The entity variant activates after a 30 s debounce; for `person`/`device_tracker` any valid state other than `home` counts as absence (zone names like `Arbeit` included), for `switch`/`input_boolean` helpers `off` counts.
+   The entity variant activates after a 30 s debounce; for `person`/`device_tracker` any valid state other than `home` counts as absence (zone names like `Arbeit` included), for `switch`/`input_boolean` helpers `on` declares absence (an `away_mode` toggle is on while away; its resting `off` never starts learning).
    A `binary_sensor` can never declare absence: `off` only means "no detection", which is the normal state while people are home.
 2. **Manual labels**: the capture buttons and the `threadsense.mark_room_empty` / `mark_room_occupied` services.
 3. **Self-calibration** (the labeler below): `empty` only while the *whole house* is provably absent.

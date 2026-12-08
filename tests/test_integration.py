@@ -841,19 +841,30 @@ async def test_away_entity_zone_names_count_as_absence(tmp_path):
     assert coordinator2.away_mode is True
 
 
-async def test_away_entity_switch_off_declares_after_debounce(tmp_path):
+async def test_away_entity_switch_on_declares_after_debounce(tmp_path):
+    """switch/input_boolean helpers declare absence with 'on'.
+
+    The helper is an active declaration (an 'away_mode' toggle is on while
+    away); its resting 'off' state must never start away learning.
+    """
     hass = HomeAssistant(str(tmp_path))
     entry = _entry(options={"away_entity": "switch.nobody_home"})
     coordinator = _coordinator(hass, entry)
     hass.states.async_set("switch.nobody_home", "off")
 
     coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+    hass.states.async_set("switch.nobody_home", "on")
+    coordinator._sync_away_entity()
     assert coordinator.away_mode is False
     _away_entity_confirmed(coordinator)
     coordinator._sync_away_entity()
     assert coordinator.away_mode is True
 
-    hass.states.async_set("switch.nobody_home", "on")
+    hass.states.async_set("switch.nobody_home", "off")
     coordinator._sync_away_entity()
     assert coordinator.away_mode is False
 

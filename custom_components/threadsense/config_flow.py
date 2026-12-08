@@ -181,7 +181,7 @@ _ADAPTIVE_BASELINE_HINT = (
 _AWAY_ENTITY_HINT = (
     "Optional entity that declares 'home empty' for away mode — e.g. a "
     "person or device_tracker entity reporting not_home/away, or a dedicated "
-    "switch/input_boolean helper that is off while nobody is home. The "
+    "switch/input_boolean helper that is on while nobody is home. The "
     "absence must persist for about 30 seconds before away mode switches on, "
     "so brief tracker flaps cannot trigger it. It only adds the declaration; "
     "it never turns away mode off by itself while the manual switch is on. "

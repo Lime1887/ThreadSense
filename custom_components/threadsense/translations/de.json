@@ -77,7 +77,7 @@
           "occupied_threshold": "Score-Schwelle für ‚belegt‘ (0,3-0,9). Niedriger = empfindlicher.",
           "auto_baseline": "Erfasst automatisch Leer-Baselines, sobald genügend Evidenz vorliegt. Nur solange Räume leer sind.",
           "adaptive_baseline": "Verfeinert die Leer-Baseline jedes Raums kontinuierlich aus In-Band-Samples im kalibrierten Zustand, damit langsame Umweltdrift sich nicht ansammelt. Außerhalb des Bands liegende Signale (wahrscheinliche Anwesenheit) werden nie absorbiert.",
-          "away_entity": "Entität, die ‚Haus leer' meldet. Für person/device_tracker zählt jeder gültige Zustand außer ‚home' als Abwesenheit (not_home, Zonennamen wie ‚Arbeit'); für switch/input_boolean-Helfer zählt ‚aus'. Binärsensoren werden nicht akzeptiert — ‚aus' bedeutet nur keine Erkennung. Die Abwesenheit muss ~30 s anhalten, bevor der Abwesenheitsmodus aktiviert wird. Leer lassen für nur manuelle Steuerung.",
+          "away_entity": "Entität, die ‚Haus leer' meldet. Für person/device_tracker zählt jeder gültige Zustand außer ‚home' als Abwesenheit (not_home, Zonennamen wie ‚Arbeit'); für switch/input_boolean-Helfer meldet ‚ein' die Abwesenheit. Binärsensoren werden nicht akzeptiert — ‚aus' bedeutet nur keine Erkennung. Die Abwesenheit muss ~30 s anhalten, bevor der Abwesenheitsmodus aktiviert wird. Leer lassen für nur manuelle Steuerung.",
           "record_raw": "Puffert rohe Per-Link-HF-Messungen im Arbeitsspeicher (begrenzter Ringpuffer) für den threadsense.export_raw_samples-Debug-Export. Nur lokal, nichts wird übertragen; nach Abschluss der Aufnahme deaktivieren."
         }
       }

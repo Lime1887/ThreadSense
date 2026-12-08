@@ -543,6 +543,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "committed": committed,
             "rejected": buffer.rejected if buffer else {},
             "pending_windows": buffer.pending_windows if buffer else 0,
+            "stored_samples": buffer.stored_samples if buffer else 0,
             "bootstrap_satisfied": empty_bootstrap_satisfied(
                 self._committed_windows.get(room_id, ())),
             "empty_samples": stats["empty_samples"],
@@ -737,14 +738,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     # away entity. person/device_tracker are handled separately below: any
     # valid state other than "home" (zone names like "Arbeit", "not_home")
     # is an absence, matching the calibration labeler. For user-defined
-    # switch/input_boolean helpers "off" declares emptiness. binary_sensor
-    # is deliberately absent: its "off" state means "no detection" (motion
-    # stopped, door closed), which is the normal state while people are
-    # home — it is not evidence of an empty home and must never declare
-    # away mode. Unknown and unavailable states never qualify either.
+    # switch/input_boolean helpers "on" declares emptiness — the helper is
+    # an active declaration ("away_mode" on = away), so its resting "off"
+    # state must never start learning. binary_sensor is deliberately
+    # absent: its "off" state means "no detection" (motion stopped, door
+    # closed), which is the normal state while people are home — it is not
+    # evidence of an empty home and must never declare away mode. Unknown
+    # and unavailable states never qualify either.
     _AWAY_ENTITY_ABSENCE_STATES = {
-        "switch": frozenset({"off"}),
-        "input_boolean": frozenset({"off"}),
+        "switch": frozenset({"on"}),
+        "input_boolean": frozenset({"on"}),
     }
     _AWAY_PRESENCE_DOMAINS = frozenset({"person", "device_tracker"})
 
@@ -1290,6 +1293,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     model.request_capture()
                     self._capture_sessions[room_id] = self._start_capture_session(
                         room_id, "empty")
+                    # An auto capture owns the room's learning window just
+                    # like a manual one: pending self-calibration samples
+                    # are discarded, not committed later.
+                    self._buffers.pop(room_id, None)
                     self._models_dirty = True
                 out = model.update(
                     value, eligible=sample_eligible,
