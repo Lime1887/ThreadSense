@@ -10,10 +10,18 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
-                    CONF_OCCUPIED_THRESHOLD, CONF_RECORD_RAW, CONF_SCAN_INTERVAL,
-                    DOMAIN)
+from .const import (
+    CONF_ADAPTIVE_BASELINE,
+    CONF_AUTO_BASELINE,
+    CONF_AWAY_ENTITY,
+    CONF_DIAGNOSTICS_URL,
+    CONF_FEED_TOKEN,
+    CONF_LINK_ROOMS,
+    CONF_OCCUPIED_THRESHOLD,
+    CONF_RECORD_RAW,
+    CONF_SCAN_INTERVAL,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -26,18 +34,17 @@ PANEL_URL_BASE = "/threadsense_static"
 PANEL_PATH = "threadsense"
 
 
-async def async_setup(hass: "HomeAssistant", config: dict) -> bool:
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     hass.data.setdefault(DOMAIN, {})
     await _async_register_panel(hass)
     _async_register_services(hass)
     return True
 
 
-def _async_register_services(hass: "HomeAssistant") -> None:
+def _async_register_services(hass: HomeAssistant) -> None:
     """Register ``threadsense.set_options`` for the sidebar settings card."""
     try:
         import voluptuous as vol
-
         from homeassistant.core import SupportsResponse
 
         schema = vol.Schema({
@@ -53,18 +60,33 @@ def _async_register_services(hass: "HomeAssistant") -> None:
             vol.Optional(CONF_RECORD_RAW): bool,
             vol.Optional(CONF_LINK_ROOMS): vol.All(str, vol.Length(max=8000)),
         })
+        # Manual self-calibration labels: a room stays marked for
+        # ``duration`` minutes and the label wins over automatic evidence.
+        mark_schema = vol.Schema({
+            vol.Required("room_id"): vol.All(str, vol.Length(min=1, max=255)),
+            vol.Required("duration"): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=720)),
+        })
+        hass.services.async_register(
+            DOMAIN, "mark_room_empty",
+            lambda call: _async_mark_room(hass, call, "empty"),
+            schema=mark_schema)
+        hass.services.async_register(
+            DOMAIN, "mark_room_occupied",
+            lambda call: _async_mark_room(hass, call, "occupied_active"),
+            schema=mark_schema)
         hass.services.async_register(DOMAIN, "set_options", _async_set_options,
                                      schema=schema)
         hass.services.async_register(
             DOMAIN, "export_raw_samples", _async_export_raw_samples,
             schema=vol.Schema({}),
             supports_response=SupportsResponse.OPTIONAL)
-    except Exception:  # noqa: BLE001 - settings stay editable via options flow
+    except Exception:
         _LOGGER.warning("ThreadSense set_options service registration failed",
                         exc_info=True)
 
 
-async def _async_set_options(hass: "HomeAssistant", call) -> None:
+async def _async_set_options(hass: HomeAssistant, call) -> None:
     """Merge the given option keys into every loaded entry's options.
 
     ``async_update_entry`` fires the update listener, which reloads the
@@ -97,7 +119,7 @@ async def _async_set_options(hass: "HomeAssistant", call) -> None:
         try:
             await hass.config_entries.async_update_entry(
                 entry, options={**entry.options, **updates})
-        except Exception:  # noqa: BLE001 - one entry must not block others
+        except Exception:
             _LOGGER.warning("ThreadSense set_options failed for entry %s",
                             entry.entry_id, exc_info=True)
     # Keys only: values like the feed URL stay out of the log.
@@ -105,7 +127,21 @@ async def _async_set_options(hass: "HomeAssistant", call) -> None:
                  len(entries), sorted(updates))
 
 
-async def _async_export_raw_samples(hass: "HomeAssistant", call) -> dict:
+async def _async_mark_room(hass: HomeAssistant, call, label: str) -> None:
+    """Apply a manual calibration label to one room for ``duration`` minutes."""
+    from datetime import timedelta
+
+    room_id = str(call.data["room_id"]).strip()
+    duration = timedelta(minutes=int(call.data["duration"]))
+    for coordinator in hass.data.get(DOMAIN, {}).values():
+        try:
+            coordinator.mark_room_label(room_id, label, duration)
+        except Exception:
+            _LOGGER.warning("ThreadSense mark_room failed for entry",
+                            exc_info=True)
+
+
+async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
     """Write each entry's buffered raw samples to a local JSONL file.
 
     Opt-in debug export (``record_raw`` option): the file lands in the HA
@@ -117,7 +153,7 @@ async def _async_export_raw_samples(hass: "HomeAssistant", call) -> dict:
             continue
         try:
             result = await coordinator.async_export_raw_samples()
-        except Exception:  # noqa: BLE001 - one entry must not block others
+        except Exception:
             _LOGGER.warning("ThreadSense raw export failed for entry %s",
                             entry_id, exc_info=True)
             continue
@@ -125,7 +161,7 @@ async def _async_export_raw_samples(hass: "HomeAssistant", call) -> dict:
     return {"files": files}
 
 
-async def _async_register_panel(hass: "HomeAssistant") -> None:
+async def _async_register_panel(hass: HomeAssistant) -> None:
     """Register the sidebar calibration panel; failure must not break setup."""
     try:
         www = Path(__file__).resolve().parent / "www"
@@ -148,28 +184,29 @@ async def _async_register_panel(hass: "HomeAssistant") -> None:
             require_admin=False)
         # No config_panel_domain: the device page's settings gear must open
         # the integration options flow, not this panel view.
-    except Exception:  # noqa: BLE001 - the panel is a convenience, not the product
+    except Exception:
         _LOGGER.warning("ThreadSense sidebar panel registration failed",
                         exc_info=True)
 
 
-async def async_setup_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from .coordinator import ThreadSenseCoordinator
 
     entry.async_on_unload(entry.add_update_listener(_async_options_update_listener))
     coordinator = ThreadSenseCoordinator(hass, entry)
+    entry.async_on_unload(coordinator.shutdown_calibration)
     await coordinator.async_config_entry_first_refresh()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
-async def _async_options_update_listener(hass: "HomeAssistant", entry: "ConfigEntry") -> None:
+async def _async_options_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     # Room maps change the entity set, so a reload is required.
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def async_remove_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> None:
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Delete the entry's persisted room models when the entry is removed."""
     from homeassistant.helpers.storage import Store
 
@@ -178,7 +215,7 @@ async def async_remove_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> Non
     await Store(hass, MODEL_STORE_VERSION, model_store_key(entry.entry_id)).async_remove()
 
 
-async def async_unload_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         coordinator = hass.data[DOMAIN].pop(entry.entry_id, None)
@@ -187,6 +224,6 @@ async def async_unload_entry(hass: "HomeAssistant", entry: "ConfigEntry") -> boo
                 # Persist any pending calibration state; storage failures must
                 # never block an unload.
                 await coordinator.async_flush_models()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.debug("model flush on unload failed", exc_info=True)
     return unload_ok

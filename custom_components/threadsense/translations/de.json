@@ -1,0 +1,109 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "ThreadSense",
+        "description": "Experimentelle HF-Schatten-Erfassung: anonyme Anwesenheit auf Bereichsebene (nie Personenidentität). {source_matter} {source_feed}",
+        "data": {
+          "name": "Name",
+          "source": "Datenquelle"
+        }
+      },
+      "details": {
+        "title": "Räume und Quelle",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint}",
+        "data": {
+          "room_areas": "Räume (Home-Assistant-Bereiche)",
+          "diagnostics_url": "Diagnostics-Feed-URL",
+          "feed_token": "Feed-Zugriffstoken (optional)",
+          "link_rooms": "Manuelle Link-Zuordnung (optional)"
+        }
+      }
+    },
+    "error": {
+      "missing_feed_url": "Für die Neighbor-Feed-Quelle ist eine Diagnostics-Feed-URL erforderlich.",
+      "invalid_feed_url": "Die Diagnostics-Feed-URL muss mit http:// oder https:// beginnen.",
+      "matter_not_loaded": "Die Matter-Quelle benötigt die Home-Assistant-Matter-Integration als eingerichtet und geladen."
+    },
+    "abort": {
+      "already_configured": "ThreadSense ist bereits eingerichtet.",
+      "invalid_discovery_info": "Der entdeckte ThreadSense-Feed hat eine unbrauchbare Adresse beworben."
+    }
+  },
+  "options": {
+    "error": {
+      "invalid_feed_url": "Die Diagnostics-Feed-URL muss mit http:// oder https:// beginnen.",
+      "self_reference": "Eine Kalibrierquelle darf keine ThreadSense-Entität sein — der Labeler darf nie aus seiner eigenen Ausgabe lernen.",
+      "fused_source": "Fusionierte Area-Occupancy-Entitäten sind als Kalibrierquellen nicht erlaubt; sie können bereits ThreadSense-Ausgaben enthalten."
+    },
+    "step": {
+      "calibration": {
+        "title": "Kalibrierquellen",
+        "description": "{calibration_hint}",
+        "data": {
+          "home_presence": "Anwesenheit im Haus (person / device_tracker)",
+          "alarm": "Alarmanlage (optional)",
+          "pets_present": "Haustiere sind zu Hause anwesend",
+          "pet_access_rooms": "Räume mit Haustier-Zugang (optional)"
+        },
+        "data_description": {
+          "home_presence": "Entitäten, die melden, ob jemand zu Hause ist (person.*, device_tracker.*). Hausweite Abwesenheit — und damit ‚leer‘-Labels — wird nur abgeleitet, solange alle Personen abwesend sind. Leer lassen für nur manuelle Captures.",
+          "alarm": "Alarmanlagen-Entität; armed_away zählt ebenfalls als hausweite Abwesenheit. Andere Zustände belegen niemals Abwesenheit.",
+          "pets_present": "Aktivieren, wenn Haustiere im Haus unterwegs sind: Ihre Bewegung darf in den unten gelisteten Räumen nicht als Belegt-Evidenz gelernt werden.",
+          "pet_access_rooms": "Räume, die Haustiere betreten können; während einer Abwesenheit wird ihre Evidenz dort ignoriert."
+        }
+      },
+      "init": {
+        "title": "ThreadSense-Optionen",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint} {record_raw_hint}",
+        "data": {
+          "room_areas": "Räume (Home-Assistant-Bereiche)",
+          "diagnostics_url": "Diagnostics-Feed-URL",
+          "feed_token": "Feed-Zugriffstoken (optional)",
+          "link_rooms": "Manuelle Link-Zuordnung (optional)",
+          "scan_interval": "Scan-Intervall (Sekunden)",
+          "occupied_threshold": "Belegt-Schwelle (0,3-0,9)",
+          "auto_baseline": "Auto-Baseline-Capture (Inbetriebnahme-Kürzel)",
+          "adaptive_baseline": "Adaptive Baseline (kontinuierliches Drift-Tracking)",
+          "record_raw": "Rohdatenaufzeichnung (Debug-Export)",
+          "away_entity": "Abwesenheits-Entität (optional)"
+        },
+        "data_description": {
+          "room_areas": "Home-Assistant-Bereiche, die zu Sensorik-Räumen werden. Bei der Matter-Quelle speisen die einer Area zugewiesenen Thread-Geräte die Berechnung dieser Area.",
+          "diagnostics_url": "Nur für die Neighbor-Feed-Quelle: HTTP(S)-JSON-Endpunkt mit echten Neighbor-Diagnostics.",
+          "feed_token": "Nur für die Neighbor-Feed-Quelle: gemeinsames Geheimnis, das als Authorization-Bearer-Header gesendet wird, wenn der Exporter eines verlangt (otbr_neighbor_feed.py --token). In der Config Entry gespeichert; für offene Feeds leer lassen.",
+          "link_rooms": "Optionaler Override, eine Zeile pro Link: ‚matter-5 = kitchen‘ oder eine volle Link-ID links, Raum-ID rechts.",
+          "scan_interval": "Abfrageintervall in Sekunden (2-3600). Matter-Tabellenaktualisierungen sind zusätzlich auf einmal pro Minute pro Knoten begrenzt.",
+          "occupied_threshold": "Score-Schwelle für ‚belegt‘ (0,3-0,9). Niedriger = empfindlicher.",
+          "auto_baseline": "Erfasst automatisch Leer-Baselines, sobald genügend Evidenz vorliegt. Nur solange Räume leer sind.",
+          "adaptive_baseline": "Verfeinert die Leer-Baseline jedes Raums kontinuierlich aus In-Band-Samples im kalibrierten Zustand, damit langsame Umweltdrift sich nicht ansammelt. Außerhalb des Bands liegende Signale (wahrscheinliche Anwesenheit) werden nie absorbiert.",
+          "away_entity": "Entität, die ‚Haus leer‘ meldet (z. B. eine person/device_tracker mit not_home oder ein schaltbarer/input_boolean-Helfer, der aus ist). Die Abwesenheit muss ~30 s anhalten, bevor der Abwesenheitsmodus aktiviert wird. Binärsensoren werden nicht akzeptiert — ‚aus‘ bedeutet nur keine Erkennung. Leer lassen für nur manuelle Steuerung.",
+          "record_raw": "Puffert rohe Per-Link-HF-Messungen im Arbeitsspeicher (begrenzter Ringpuffer) für den threadsense.export_raw_samples-Debug-Export. Nur lokal, nichts wird übertragen; nach Abschluss der Aufnahme deaktivieren."
+        }
+      }
+    }
+  },
+  "services": {
+    "mark_room_empty": {
+      "name": "Raum als leer markieren",
+      "description": "Markiert einen Raum manuell für begrenzte Zeit als leer. Das Label hat höchste Priorität und speist die verzögerte Kalibrierung wie jede andere Evidenz.",
+      "fields": {
+        "room_id": {"name": "Raum", "description": "Raum-ID wie in den ThreadSense-Entitäten (z. B. kitchen)."},
+        "duration": {"name": "Dauer (Minuten)", "description": "Wie lange das Label gilt, 1-720 Minuten."}
+      }
+    },
+    "mark_room_occupied": {
+      "name": "Raum als belegt markieren",
+      "description": "Markiert einen Raum manuell für begrenzte Zeit als belegt (aktive Evidenz). Das Label hat höchste Priorität und speist die verzögerte Kalibrierung wie jede andere Evidenz.",
+      "fields": {
+        "room_id": {"name": "Raum", "description": "Raum-ID wie in den ThreadSense-Entitäten (z. B. kitchen)."},
+        "duration": {"name": "Dauer (Minuten)", "description": "Wie lange das Label gilt, 1-720 Minuten."}
+      }
+    }
+  },
+  "calibration_light": {
+    "maturing": "Kalibrierung reift",
+    "ready": "Bereit",
+    "quiet_indistinguishable": "Ruhephasen nicht von leer unterscheidbar"
+  }
+}

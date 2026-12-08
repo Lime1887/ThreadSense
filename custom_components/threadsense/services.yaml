@@ -1,0 +1,40 @@
+mark_room_empty:
+  name: Mark room empty
+  description: Manually label a room as empty for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.
+  fields:
+    room_id:
+      name: Room
+      description: Room id as shown in ThreadSense entities (e.g. kitchen).
+      required: true
+      selector:
+        text:
+    duration:
+      name: Duration (minutes)
+      description: How long the label applies, 1-720 minutes.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 720
+          mode: box
+          unit_of_measurement: min
+mark_room_occupied:
+  name: Mark room occupied
+  description: Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.
+  fields:
+    room_id:
+      name: Room
+      description: Room id as shown in ThreadSense entities (e.g. kitchen).
+      required: true
+      selector:
+        text:
+    duration:
+      name: Duration (minutes)
+      description: How long the label applies, 1-720 minutes.
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 720
+          mode: box
+          unit_of_measurement: min

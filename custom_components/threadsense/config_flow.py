@@ -3,22 +3,36 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from typing import Any
 
 import voluptuous as vol
-from yarl import URL
 from homeassistant import config_entries
 from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.helpers import selector
+from yarl import URL
 
 from .areas import matter_device_area_ids
-from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
-                    CONF_RECORD_RAW,
-                    CONF_OCCUPIED_THRESHOLD, CONF_ROOM_AREAS, CONF_SCAN_INTERVAL,
-                    CONF_SOURCE, DEFAULT_SCAN_INTERVAL, DOMAIN,
-                    MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
-from .core.rooms import entry_value
+from .const import (
+    CONF_ADAPTIVE_BASELINE,
+    CONF_AUTO_BASELINE,
+    CONF_AWAY_ENTITY,
+    CONF_CALIBRATION_SOURCES,
+    CONF_DIAGNOSTICS_URL,
+    CONF_FEED_TOKEN,
+    CONF_LINK_ROOMS,
+    CONF_OCCUPIED_THRESHOLD,
+    CONF_RECORD_RAW,
+    CONF_ROOM_AREAS,
+    CONF_SCAN_INTERVAL,
+    CONF_SOURCE,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    MAX_SCAN_INTERVAL,
+    MIN_SCAN_INTERVAL,
+)
+from .core.calibration_labels import validate_label_source
+from .core.rooms import entity_rooms, entry_value, normalize_room_id
 
 MATTER_SOURCE = "matter_thread_diagnostics"
 FEED_SOURCE = "thread_neighbor_feed"
@@ -187,7 +201,28 @@ _RECORD_RAW_HINT = (
 # declaration for the away entity option. binary_sensor is intentionally
 # excluded: 'off' only means the sensor detects nothing, which is normal
 # while people are home.
+_CALIBRATION_HINT = (
+    "Optional self-calibration sources. Home presence entities (person / "
+    "device_tracker) and an alarm panel let ThreadSense prove whole-house "
+    "absence; per-room motion, quiet-occupancy (TV, bed, seat, PC) and door "
+    "sensors provide positive room evidence. Entities that could reflect "
+    "ThreadSense's own output (threadsense or fused area-occupancy platforms) "
+    "are rejected. Everything stays area-level and anonymous; unknown stays "
+    "unknown. Leave empty to use manual captures and away mode only."
+)
+
 _AWAY_ENTITY_DOMAINS = ["person", "device_tracker", "switch", "input_boolean"]
+
+# Calibration-source entity pickers: only domains whose states can carry
+# real evidence are offered. fused/threadsense platforms are rejected by
+# validate_label_source regardless of domain.
+_CAL_HOME_PRESENCE_DOMAINS = ["person", "device_tracker"]
+_CAL_ACTIVITY_DOMAINS = ["binary_sensor", "sensor"]
+_CAL_QUIET_DOMAINS = ["binary_sensor", "sensor", "media_player"]
+_CAL_DOOR_DOMAINS = ["binary_sensor"]
+_CAL_ALARM_DOMAINS = ["alarm_control_panel"]
+# "unassigned" aggregates cross-room links; it never gets calibration sources.
+_UNASSIGNED_ROOM = "unassigned"
 
 
 def _opt(key, default):
@@ -319,6 +354,8 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
     """Single options step: rooms, polling and detection tuning."""
 
+    _pending_options: dict[str, Any] | None = None
+
     def _value(self, key, default=None):
         return entry_value(self.config_entry, key, default)
 
@@ -348,7 +385,8 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                 user_input = {k: v for k, v in user_input.items()
                               if k != CONF_AWAY_ENTITY}
             if not errors:
-                return self.async_create_entry(title="", data=user_input)
+                self._pending_options = user_input
+                return await self.async_step_calibration()
         source = self._value(CONF_SOURCE, MATTER_SOURCE)
         is_feed = source == FEED_SOURCE
         areas = self._value(CONF_ROOM_AREAS, []) or []
@@ -388,3 +426,114 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                                         "adaptive_baseline_hint": _ADAPTIVE_BASELINE_HINT,
                                         "away_entity_hint": _AWAY_ENTITY_HINT,
                                         "record_raw_hint": _RECORD_RAW_HINT})
+
+    # -- calibration sources step ---------------------------------------------
+
+    def _calibration_rooms(self) -> list[str]:
+        try:
+            rooms = entity_rooms(self.config_entry)
+        except Exception:  # noqa: BLE001 - options must still render
+            rooms = []
+        return [r for r in rooms if r != _UNASSIGNED_ROOM]
+
+    def _previous_sources(self) -> dict[str, Any]:
+        raw = self._value(CONF_CALIBRATION_SOURCES, {})
+        return raw if isinstance(raw, dict) else {}
+
+    @staticmethod
+    def _entity_platform(hass, entity_id: str) -> str | None:
+        try:
+            from homeassistant.helpers import entity_registry as er
+            entry = er.async_get(hass).async_get(entity_id)
+        except Exception:  # noqa: BLE001 - unknown entities just pass through
+            return None
+        return getattr(entry, "platform", None) if entry is not None else None
+
+    def _validate_source_entities(self, sources: dict[str, Any]) -> dict[str, str]:
+        """Map each picked entity to its form field; reject self-references."""
+        errors: dict[str, str] = {}
+        checks: list[tuple[str, object]] = []
+        for entity_id in sources.get("home_presence") or ():
+            checks.append(("home_presence", entity_id))
+        if sources.get("alarm"):
+            checks.append(("alarm", sources["alarm"]))
+        for room, key in (("room_activity", "activity"),
+                          ("room_quiet_occupied", "quiet"),
+                          ("room_doors", "doors")):
+            for room_id, entities in (sources.get(room) or {}).items():
+                for entity_id in entities:
+                    checks.append((f"{key}:{room_id}", entity_id))
+        for field, entity_id in checks:
+            if not isinstance(entity_id, str) or not entity_id.strip():
+                continue
+            reason = validate_label_source(
+                entity_id, platform=self._entity_platform(self.hass, entity_id))
+            if reason and field not in errors:
+                errors[field] = reason
+        return errors
+
+    async def async_step_calibration(self, user_input=None):
+        """Pick the HA entities that feed the self-calibration labeler."""
+        errors = {}
+        pending = getattr(self, "_pending_options", None)
+        if pending is None:
+            return await self.async_step_init()
+        previous = self._previous_sources()
+        rooms = self._calibration_rooms()
+
+        schema_dict: dict[Any, Any] = {
+            vol.Optional("home_presence",
+                         default=list(previous.get("home_presence") or [])):
+                selector.EntitySelector(selector.EntitySelectorConfig(
+                    domain=_CAL_HOME_PRESENCE_DOMAINS, multiple=True)),
+            vol.Optional("alarm", default=previous.get("alarm")):
+                selector.EntitySelector(selector.EntitySelectorConfig(
+                    domain=_CAL_ALARM_DOMAINS)),
+            vol.Optional("pets_present",
+                         default=bool(previous.get("pets_present", False))): bool,
+            vol.Optional("pet_access_rooms",
+                         default=list(previous.get("pet_access_rooms") or [])):
+                selector.AreaSelector(selector.AreaSelectorConfig(multiple=True)),
+        }
+        for room in rooms:
+            for field, source_key, domains in (
+                    ("activity", "room_activity", _CAL_ACTIVITY_DOMAINS),
+                    ("quiet", "room_quiet_occupied", _CAL_QUIET_DOMAINS),
+                    ("doors", "room_doors", _CAL_DOOR_DOMAINS)):
+                stored = (previous.get(source_key) or {}).get(room) or []
+                schema_dict[vol.Optional(f"{field}:{room}", default=list(stored))] = \
+                    selector.EntitySelector(selector.EntitySelectorConfig(
+                        domain=domains, multiple=True))
+
+        if user_input is not None:
+            sources: dict[str, Any] = {
+                "home_presence": [e for e in user_input.get("home_presence") or []
+                                  if isinstance(e, str) and e.strip()],
+                "alarm": user_input.get("alarm") or None,
+                "pets_present": bool(user_input.get("pets_present", False)),
+                "pet_access_rooms": [
+                    normalize_room_id(str(area))
+                    for area in user_input.get("pet_access_rooms") or []],
+                "room_activity": {},
+                "room_quiet_occupied": {},
+                "room_doors": {},
+            }
+            for room in rooms:
+                for field, source_key in (("activity", "room_activity"),
+                                          ("quiet", "room_quiet_occupied"),
+                                          ("doors", "room_doors")):
+                    entities = [e for e in user_input.get(f"{field}:{room}") or []
+                                if isinstance(e, str) and e.strip()]
+                    if entities:
+                        sources[source_key][room] = entities
+            errors = self._validate_source_entities(sources)
+            if not errors:
+                data = dict(pending)
+                data[CONF_CALIBRATION_SOURCES] = sources
+                return self.async_create_entry(title="", data=data)
+
+        return self.async_show_form(step_id="calibration",
+                                    data_schema=vol.Schema(schema_dict),
+                                    errors=errors,
+                                    description_placeholders={
+                                        "calibration_hint": _CALIBRATION_HINT})

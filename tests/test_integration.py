@@ -175,7 +175,7 @@ async def test_options_flow_cleared_values_are_stored_as_options():
         },
     )
     flow = _options_flow(entry)
-    created = await flow.async_step_init({
+    shown = await flow.async_step_init({
         "diagnostics_url": "",
         "link_rooms": "",
         "room_areas": [],
@@ -183,6 +183,9 @@ async def test_options_flow_cleared_values_are_stored_as_options():
         "occupied_threshold": 0.55,
         "auto_baseline": False,
     })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "calibration"
+    created = await flow.async_step_calibration({})
 
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["data"]["link_rooms"] == ""
@@ -209,11 +212,14 @@ async def test_options_flow_rejects_non_http_feed_url():
     assert shown["type"] is FlowResultType.FORM
     assert shown["errors"]["base"] == "invalid_feed_url"
 
-    created = await flow.async_step_init({
+    shown = await flow.async_step_init({
         "diagnostics_url": "  http://feed.local/feed.json  ",
         "link_rooms": "", "room_areas": [], "scan_interval": 5,
         "occupied_threshold": 0.55, "auto_baseline": False,
     })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "calibration"
+    created = await flow.async_step_calibration({})
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["data"]["diagnostics_url"] == "http://feed.local/feed.json"
 
@@ -362,22 +368,28 @@ async def test_options_flow_stores_and_clears_feed_token():
     entry = _entry(data={"source": "thread_neighbor_feed",
                          "diagnostics_url": "http://feed.local/feed.json"})
     flow = _options_flow(entry)
-    created = await flow.async_step_init({
+    shown = await flow.async_step_init({
         "diagnostics_url": "http://feed.local/feed.json",
         "feed_token": "  tok  ",
         "link_rooms": "", "room_areas": [], "scan_interval": 5,
         "occupied_threshold": 0.55, "auto_baseline": False,
     })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "calibration"
+    created = await flow.async_step_calibration({})
     assert created["type"] is FlowResultType.CREATE_ENTRY
     assert created["data"]["feed_token"] == "tok"
 
     # Clearing stores an empty string so it shadows any setup-time value.
-    created = await flow.async_step_init({
+    shown = await flow.async_step_init({
         "diagnostics_url": "http://feed.local/feed.json",
         "feed_token": "",
         "link_rooms": "", "room_areas": [], "scan_interval": 5,
         "occupied_threshold": 0.55, "auto_baseline": False,
     })
+    assert shown["type"] is FlowResultType.FORM
+    assert shown["step_id"] == "calibration"
+    created = await flow.async_step_calibration({})
     assert created["data"]["feed_token"] == ""
 
 

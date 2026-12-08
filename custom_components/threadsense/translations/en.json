@@ -11,10 +11,11 @@
       },
       "details": {
         "title": "Rooms and source",
-        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint}",
         "data": {
           "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
+          "feed_token": "Feed access token (optional)",
           "link_rooms": "Manual link mapping (optional)"
         }
       }
@@ -31,33 +32,78 @@
   },
   "options": {
     "error": {
-      "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://."
+      "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://.",
+      "self_reference": "A calibration source cannot be a ThreadSense entity — the labeler must never learn from its own output.",
+      "fused_source": "Fused area-occupancy entities are not allowed as calibration sources; they may already contain ThreadSense output."
     },
     "step": {
+      "calibration": {
+        "title": "Calibration sources",
+        "description": "{calibration_hint}",
+        "data": {
+          "home_presence": "Home presence (person / device_tracker)",
+          "alarm": "Alarm panel (optional)",
+          "pets_present": "Pets are present at home",
+          "pet_access_rooms": "Pet access rooms (optional)"
+        },
+        "data_description": {
+          "home_presence": "Entities that report whether someone is home (person.*, device_tracker.*). Whole-house absence — and therefore 'empty' labels — is only derived while every person is away. Leave empty for manual captures only.",
+          "alarm": "Alarm panel entity; armed_away also counts as whole-house absence. Other states never prove absence.",
+          "pets_present": "Enable when pets roam the home: their motion must not be learned as occupancy evidence in rooms listed below.",
+          "pet_access_rooms": "Rooms pets can enter; during an absence their evidence is ignored there."
+        }
+      },
       "init": {
         "title": "ThreadSense options",
-        "description": "{room_areas_hint} {feed_url_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint}",
+        "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint} {record_raw_hint}",
         "data": {
           "room_areas": "Rooms (Home Assistant areas)",
           "diagnostics_url": "Diagnostics feed URL",
+          "feed_token": "Feed access token (optional)",
           "link_rooms": "Manual link mapping (optional)",
           "scan_interval": "Scan interval (seconds)",
           "occupied_threshold": "Occupied threshold (0.3-0.9)",
           "auto_baseline": "Auto baseline capture (commissioning shortcut)",
           "adaptive_baseline": "Adaptive baseline (continuous drift tracking)",
+          "record_raw": "Raw data recording (debug export)",
           "away_entity": "Away entity (optional)"
         },
         "data_description": {
           "room_areas": "Home Assistant areas that become sensing rooms. For the Matter source, the Thread devices assigned to an area feed that area's calculation.",
           "diagnostics_url": "Only for the neighbor-feed source: HTTP(S) JSON endpoint with real neighbor diagnostics.",
+          "feed_token": "Only for the neighbor-feed source: shared secret sent as an Authorization Bearer header when the exporter requires one (otbr_neighbor_feed.py --token). Stored in the config entry; leave empty for open feeds.",
           "link_rooms": "Optional override, one per line: 'matter-5 = kitchen' or a full link id on the left, room id on the right.",
           "scan_interval": "Poll interval in seconds (2-3600). Matter table refreshes are additionally capped at once per minute per node.",
           "occupied_threshold": "Score threshold for 'occupied' (0.3-0.9). Lower = more sensitive.",
           "auto_baseline": "Automatically capture empty baselines once enough evidence exists. Only while rooms are empty.",
           "adaptive_baseline": "Keep refining each room's empty baseline from in-band samples while calibrated, so slow environmental drift does not accumulate. Out-of-band signals (likely occupancy) are never absorbed.",
-          "away_entity": "Entity that declares 'home empty' (e.g. a person/device_tracker reporting not_home, or a switch/input_boolean helper that is off). The absence must persist ~30 s before away mode switches on. Binary sensors are not accepted — 'off' only means no detection. Leave empty for manual-only control."
+          "away_entity": "Entity that declares 'home empty' (e.g. a person/device_tracker reporting not_home, or a switch/input_boolean helper that is off). The absence must persist ~30 s before away mode switches on. Binary sensors are not accepted — 'off' only means no detection. Leave empty for manual-only control.",
+          "record_raw": "Buffers raw per-link RF measurements in memory (bounded ring buffer) for the threadsense.export_raw_samples debug export. Local only, nothing is transmitted; disable when the capture is done."
         }
       }
     }
+  },
+  "services": {
+    "mark_room_empty": {
+      "name": "Mark room empty",
+      "description": "Manually label a room as empty for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.",
+      "fields": {
+        "room_id": {"name": "Room", "description": "Room id as shown in ThreadSense entities (e.g. kitchen)."},
+        "duration": {"name": "Duration (minutes)", "description": "How long the label applies, 1-720 minutes."}
+      }
+    },
+    "mark_room_occupied": {
+      "name": "Mark room occupied",
+      "description": "Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.",
+      "fields": {
+        "room_id": {"name": "Room", "description": "Room id as shown in ThreadSense entities (e.g. kitchen)."},
+        "duration": {"name": "Duration (minutes)", "description": "How long the label applies, 1-720 minutes."}
+      }
+    }
+  },
+  "calibration_light": {
+    "maturing": "Calibration maturing",
+    "ready": "Calibration ready",
+    "quiet_indistinguishable": "Quiet phases indistinguishable from empty"
   }
 }

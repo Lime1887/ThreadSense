@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from datetime import timedelta
 import json
-import os
 import logging
 import math
+import os
 import time
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -20,28 +22,64 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .areas import matching_area_id, room_label
-from .collectors.matter import (CLUSTER_ATTRIBUTE_IDS, CLUSTER_SCALAR_FIELDS,
-                                GENERAL_DIAGNOSTICS_ATTRIBUTES,
-                                GENERAL_DIAGNOSTICS_CLUSTER, MATTER_SOURCE_ID,
-                                NEIGHBOR_TABLE_ATTRIBUTE, NEIGHBOR_TABLE_PATH,
-                                REFRESH_PATHS, ROUTE_TABLE_ATTRIBUTE, ROUTE_TABLE_PATH,
-                                THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
-                                WIFI_DIAGNOSTICS_ATTRIBUTES,
-                                WIFI_NETWORK_DIAGNOSTICS_CLUSTER,
-                                MatterNeighborReader, MatterNodeSnapshot,
-                                cluster_attribute_path, observer_id)
+from .collectors.matter import (
+    CLUSTER_ATTRIBUTE_IDS,
+    CLUSTER_SCALAR_FIELDS,
+    GENERAL_DIAGNOSTICS_ATTRIBUTES,
+    GENERAL_DIAGNOSTICS_CLUSTER,
+    MATTER_SOURCE_ID,
+    NEIGHBOR_TABLE_ATTRIBUTE,
+    REFRESH_PATHS,
+    ROUTE_TABLE_ATTRIBUTE,
+    THREAD_NETWORK_DIAGNOSTICS_CLUSTER,
+    WIFI_DIAGNOSTICS_ATTRIBUTES,
+    WIFI_NETWORK_DIAGNOSTICS_CLUSTER,
+    MatterNeighborReader,
+    MatterNodeSnapshot,
+    observer_id,
+)
 from .collectors.neighbors import parse_feed_payload
 from .config_flow import valid_feed_url
-from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_OCCUPIED_THRESHOLD,
-                    CONF_RECORD_RAW,
-                    CONF_SCAN_INTERVAL, CONF_SOURCE, DEFAULT_SCAN_INTERVAL,
-                    DOMAIN, MAX_SCAN_INTERVAL, MIN_SCAN_INTERVAL)
+from .const import (
+    CONF_ADAPTIVE_BASELINE,
+    CONF_AUTO_BASELINE,
+    CONF_AWAY_ENTITY,
+    CONF_CALIBRATION_SOURCES,
+    CONF_DIAGNOSTICS_URL,
+    CONF_FEED_TOKEN,
+    CONF_OCCUPIED_THRESHOLD,
+    CONF_RECORD_RAW,
+    CONF_SCAN_INTERVAL,
+    CONF_SOURCE,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    MAX_SCAN_INTERVAL,
+    MIN_SCAN_INTERVAL,
+)
 from .core.algorithm import LinkProcessor, aggregate_links, group_link_paths
-from .core.model import MODEL_VERSION, RoomPresenceModel, capture_status
-from .core.rooms import (configured_room_ids, entity_rooms, entry_value,
-                         normalize_room_id, resolve_link_room,
-                         room_link_assignments)
+from .core.calibration_buffer import (
+    CommittedWindow,
+    QuarantineBuffer,
+    empty_bootstrap_satisfied,
+    isolated_rooms,
+)
+from .core.calibration_labels import (
+    EMPTY,
+    OCCUPIED_ACTIVE,
+    OCCUPIED_QUIET,
+    CalibrationLabeler,
+    CalibrationSources,
+    LabelDecision,
+)
+from .core.model import MODEL_VERSION, RoomPresenceModel, _rank, capture_status
+from .core.rooms import (
+    configured_room_ids,
+    entity_rooms,
+    entry_value,
+    normalize_room_id,
+    resolve_link_room,
+    room_link_assignments,
+)
 from .core.samples import RoomState
 from .core.thread_diagnostics import normalize_ext_address
 
@@ -222,6 +260,23 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # Bounded ring buffer of raw per-link samples, filled only while the
         # record_raw option is on; exported via threadsense.export_raw_samples.
         self._raw_records: deque = deque(maxlen=RAW_EXPORT_MAX_RECORDS)
+        # Self-calibration: one house-wide labeler fed by configured HA
+        # entities, one quarantine buffer per room. Buffers are transient —
+        # after a restart the quarantine simply starts over.
+        self._cal_sources = self._calibration_sources()
+        self._labeler = CalibrationLabeler(self._cal_sources)
+        self._buffers: dict[str, QuarantineBuffer] = {}
+        self._labeler_seeded = False
+        self._labeler_unsubs: list[Callable[[], None]] = []
+        self._last_room_value: dict[str, float | None] = {}
+        self._last_label_decision: dict[str, LabelDecision] = {}
+        # Per-room committed-window bookkeeping for diagnostics: window and
+        # sample counts per label, last commit time, rejected reasons (from
+        # the buffer), and committed window objects for the empty bootstrap.
+        self._calibration_counters: dict[str, dict[str, Any]] = {}
+        self._committed_windows: dict[str, deque[CommittedWindow]] = {}
+        self._calibration_manual: dict[str, bool] = {}
+        self._calibration_auto: dict[str, bool] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -279,6 +334,224 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     def _adaptive_baseline(self) -> bool:
         return bool(entry_value(self.entry, CONF_ADAPTIVE_BASELINE, False))
 
+    # -- self-calibration ------------------------------------------------------
+
+    def _calibration_sources(self) -> CalibrationSources:
+        """Build the labeler's entity map from the calibration_sources option."""
+        raw = entry_value(self.entry, CONF_CALIBRATION_SOURCES, {})
+        if not isinstance(raw, dict):
+            return CalibrationSources()
+
+        def room_map(key: str) -> dict[str, tuple[str, ...]]:
+            out: dict[str, tuple[str, ...]] = {}
+            source = raw.get(key)
+            if isinstance(source, dict):
+                for room, entities in source.items():
+                    if isinstance(entities, (list, tuple)):
+                        cleaned = tuple(e.strip() for e in entities
+                                        if isinstance(e, str) and e.strip())
+                        if cleaned:
+                            out[normalize_room_id(str(room))] = cleaned
+            return out
+
+        presence = raw.get("home_presence")
+        alarm = raw.get("alarm")
+        pet_rooms = raw.get("pet_access_rooms")
+        return CalibrationSources(
+            home_presence=tuple(e.strip() for e in presence
+                                if isinstance(e, str) and e.strip())
+            if isinstance(presence, (list, tuple)) else (),
+            alarm=(alarm.strip() if isinstance(alarm, str) and alarm.strip()
+                   else None),
+            room_activity=room_map("room_activity"),
+            room_quiet_occupied=room_map("room_quiet_occupied"),
+            room_doors=room_map("room_doors"),
+            pets_present=bool(raw.get("pets_present", False)),
+            pet_access_rooms=frozenset(
+                normalize_room_id(str(room)) for room in pet_rooms)
+            if isinstance(pet_rooms, (list, tuple)) else frozenset())
+
+    def _calibration_entity_ids(self) -> list[str]:
+        src = self._cal_sources
+        ids = list(src.home_presence)
+        if src.alarm:
+            ids.append(src.alarm)
+        for mapping in (src.room_activity, src.room_quiet_occupied, src.room_doors):
+            for entities in mapping.values():
+                ids.extend(entities)
+        return list(dict.fromkeys(ids))
+
+    async def _ensure_calibration_labeler(self) -> None:
+        """Seed current states once, then follow every source entity."""
+        if self._labeler_seeded:
+            return
+        self._labeler_seeded = True
+        from homeassistant.helpers.event import async_track_state_change_event
+        for entity_id in self._calibration_entity_ids():
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                continue
+            at = state.last_changed or dt_util.utcnow()
+            self._labeler.observe(entity_id, state.state, at)
+            self._labeler_unsubs.append(async_track_state_change_event(
+                self.hass, entity_id, self._on_calibration_state_change))
+
+    def _on_calibration_state_change(self, event) -> None:
+        """Feed one state_changed event into the labeler."""
+        try:
+            data = event.data
+            entity_id = data.get("entity_id")
+            new_state = data.get("new_state")
+            at = getattr(new_state, "last_changed", None) or dt_util.utcnow()
+            self._labeler.observe(
+                entity_id, new_state.state if new_state else STATE_UNKNOWN, at)
+        except Exception:
+            _LOGGER.debug("calibration observe failed", exc_info=True)
+
+    def shutdown_calibration(self) -> None:
+        """Unsubscribe source listeners on entry unload."""
+        for unsub in self._labeler_unsubs:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("calibration unsubscribe failed", exc_info=True)
+        self._labeler_unsubs.clear()
+
+    def mark_room_label(self, room_id: str, label: str,
+                        duration: timedelta) -> None:
+        """Manual room label behind the mark_room_* services."""
+        self._labeler.mark_room(room_id, label, at=dt_util.utcnow(),
+                                duration=duration)
+
+    def _buffer_for(self, room_id: str) -> QuarantineBuffer:
+        buffer = self._buffers.get(room_id)
+        if buffer is None:
+            buffer = QuarantineBuffer(room_id)
+            self._buffers[room_id] = buffer
+        return buffer
+
+    def _calibration_sample(self, room_id: str, raw: RoomState | None,
+                            value) -> None:
+        """Label this poll's room evidence and append it to the quarantine."""
+        now = dt_util.utcnow()
+        decision = self._labeler.label(room_id, now)
+        self._last_label_decision[room_id] = decision
+        self._last_room_value[room_id] = value
+        evidence = raw.link_evidence if raw is not None else None
+        self._buffer_for(room_id).add(now, decision, value,
+                                      link_evidence=evidence or ())
+
+    def _calibration_commit(self, now: datetime) -> None:
+        """Distribute labeler events, isolate rooms, commit ready windows."""
+        for event in self._labeler.drain_events():
+            if event.room is None:
+                targets = list(self._buffers)
+            else:
+                targets = [event.room] if event.room in self._buffers else []
+            for rid in targets:
+                buffer = self._buffers[rid]
+                if event.kind == "invalidate":
+                    buffer.invalidate(event.label, event.reason or "invalidated")
+                elif event.kind == "confirm":
+                    buffer.confirm(event.label, event.at)
+        # During a declared absence, a single room whose evidence rises alone
+        # (pet, missed person) gets its pending empty windows invalidated.
+        if self._labeler.house_away:
+            ranks: dict[str, float] = {}
+            for rid, model in self.room_models.items():
+                if rid == UNASSIGNED_ROOM or not model.baseline_ready:
+                    continue
+                value = self._last_room_value.get(rid)
+                if value is None:
+                    continue
+                ranks[rid] = _rank(list(model._baseline), float(value))
+            for rid in isolated_rooms(ranks):
+                buffer = self._buffers.get(rid)
+                if buffer is not None:
+                    buffer.invalidate(EMPTY, "isolated_room")
+        for rid, buffer in list(self._buffers.items()):
+            model = self.room_models.get(rid)
+            if model is None or model.state == "capturing":
+                continue
+            boundary = None
+            if model.last_eval:
+                boundary = model.last_eval.get("decision_boundary")
+            try:
+                windows = buffer.pop_ready(
+                    now,
+                    empty_baseline=(list(model._baseline)
+                                    if model._baseline else None),
+                    occupied_boundary=boundary,
+                    occupied_reference=(list(model._occupied)
+                                        if model._occupied else None))
+            except Exception:
+                _LOGGER.exception("calibration pop_ready failed for %s", rid)
+                continue
+            for window in windows:
+                self._commit_window(rid, model, window)
+
+    def _commit_window(self, room_id: str, model: RoomPresenceModel,
+                       window: CommittedWindow) -> None:
+        counters = self._calibration_counters.setdefault(room_id, {})
+        entry = counters.setdefault(
+            window.label, {"windows": 0, "samples": 0, "last_commit": None})
+        entry["windows"] += 1
+        entry["samples"] += len(window.values)
+        entry["last_commit"] = window.end.isoformat()
+        self._committed_windows.setdefault(
+            room_id, deque(maxlen=500)).append(window)
+        self._calibration_auto[room_id] = True
+        if window.label == EMPTY:
+            for value, links in zip(window.values, window.link_evidence):
+                model.learn_empty(value, link_evidence=links,
+                                  source="auto_calibration")
+        else:
+            kind = "quiet" if window.label == OCCUPIED_QUIET else "active"
+            for value, links in zip(window.values, window.link_evidence):
+                model.learn_occupied(value, kind=kind, link_evidence=links)
+        model.note_committed_window(window.label)
+        self._models_dirty = True
+        _LOGGER.info("room %s committed %s calibration window (%d samples, %s)",
+                     room_id, window.label, len(window.values), window.reason)
+
+    def _calibration_room_info(self, room_id: str,
+                               model: RoomPresenceModel) -> dict[str, Any]:
+        """Diagnostics view of one room's self-calibration state."""
+        stats = model.calibration_stats()
+        counters = self._calibration_counters.get(room_id, {})
+        committed = {}
+        for label in (EMPTY, OCCUPIED_ACTIVE, OCCUPIED_QUIET):
+            item = counters.get(label) or {}
+            committed[label] = {
+                "windows": item.get("windows", 0),
+                "samples": item.get("samples", 0),
+                "last_commit": item.get("last_commit")}
+        buffer = self._buffers.get(room_id)
+        decision = self._last_label_decision.get(room_id)
+        auto_windows = (stats["committed_empty_windows"]
+                        + stats["committed_occupied_windows"])
+        if self._calibration_manual.get(room_id) and auto_windows:
+            mode = "mixed"
+        elif auto_windows:
+            mode = "auto"
+        else:
+            mode = "manual"
+        return {
+            "mode": mode,
+            "label": decision.label if decision else None,
+            "reason": decision.reason if decision else None,
+            "committed": committed,
+            "rejected": buffer.rejected if buffer else {},
+            "pending_windows": buffer.pending_windows if buffer else 0,
+            "bootstrap_satisfied": empty_bootstrap_satisfied(
+                self._committed_windows.get(room_id, ())),
+            "empty_samples": stats["empty_samples"],
+            "occupied_active_samples": stats["occupied_active_samples"],
+            "occupied_quiet_samples": stats["occupied_quiet_samples"],
+            "auc_active_vs_empty": stats["auc_active_vs_empty"],
+            "auc_quiet_vs_empty": stats["auc_quiet_vs_empty"],
+        }
+
     def _configured_room_ids(self) -> list[str]:
         return configured_room_ids(self.entry)
 
@@ -329,7 +602,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     _LOGGER.info("adopted legacy shared room model store for entry %s",
                                  self.entry.entry_id)
                     self._models_dirty = True
-        except Exception:  # noqa: BLE001 - corrupt store must not break sensing
+        except Exception:
             _LOGGER.warning("room model store unreadable; starting fresh", exc_info=True)
             return
         for room_id, model_data in (data or {}).get("models", {}).items():
@@ -391,7 +664,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         try:
             await self._model_store.async_save(payload)
             self._models_dirty = False
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOGGER.debug("room model store save failed", exc_info=True)
 
     async def _maybe_save_models(self) -> None:
@@ -410,7 +683,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         coro = self.async_flush_models()
         try:
             self.hass.async_create_task(coro)
-        except Exception:  # noqa: BLE001 - no running loop; poll-time save covers it
+        except Exception:
             coro.close()
             _LOGGER.debug("could not schedule room model save", exc_info=True)
 
@@ -526,6 +799,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         model = self._model_for(room_id)
         model.request_capture(kind)
         self._capture_sessions[room_id] = self._start_capture_session(room_id, kind)
+        # A manual capture owns the room's learning window: pending
+        # self-calibration samples are discarded, not committed later.
+        self._buffers.pop(room_id, None)
+        self._calibration_manual[room_id] = True
         self._models_dirty = True
         self._schedule_model_save()
 
@@ -640,6 +917,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       "pending_link_weights": m.pending_link_weights,
                       # Capture quality warning if the last capture had issues
                       "capture_quality_warning": getattr(m, "_capture_quality_warning", None),
+                      # Self-calibration view: mode, live label, committed and
+                      # rejected windows, reference separation per kind.
+                      "calibration": self._calibration_room_info(rid, m),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
         return states
 
@@ -965,7 +1245,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 self.hass, f"The {detail} for {label}.",
                 title=f"ThreadSense calibration ({label}): {outcome}",
                 notification_id=f"threadsense_capture_{room_id}")
-        except Exception:  # noqa: BLE001 - notification must never break polling
+        except Exception:
             _LOGGER.debug("capture notification failed for %s", room_id,
                           exc_info=True)
 
@@ -1022,6 +1302,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     model.adapt(
                         value,
                         link_evidence=(raw.link_evidence if raw else None))
+                # Self-calibration: label this poll's evidence and queue it
+                # for delayed commit. Captures own their window exclusively.
+                if room_id != UNASSIGNED_ROOM and model.state != "capturing":
+                    try:
+                        self._calibration_sample(room_id, raw, value)
+                    except Exception:
+                        _LOGGER.debug("calibration sample failed for %s",
+                                      room_id, exc_info=True)
                 previous_label = self._last_room_labels.get(room_id)
                 if previous_label is not None and previous_label != out["label"]:
                     _LOGGER.info(
@@ -1031,7 +1319,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 self._last_room_labels[room_id] = out["label"]
                 if model.state == "capturing":
                     self._maybe_complete_capture(room_id, model)
-            except Exception:  # noqa: BLE001 - one bad room must not sink the poll
+            except Exception:
                 _LOGGER.exception("room model update failed for %s", room_id)
                 out = {"probability": None, "label": "unknown",
                        "confidence": "unavailable", "model_state": "error",
@@ -1056,6 +1344,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 evidence=evidence,
                 top_links=raw.top_links if raw else (),
             )
+        try:
+            self._calibration_commit(dt_util.utcnow())
+        except Exception:
+            _LOGGER.exception("calibration commit failed")
         return result
 
     def _note_poll_link_ids(self, link_ids) -> None:
@@ -1241,9 +1533,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         def _write() -> None:
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
-                for record in records:
-                    handle.write(json.dumps(record, separators=(",", ":"),
-                                            default=str) + "\n")
+                handle.writelines(json.dumps(record, separators=(",", ":"),
+                                            default=str) + "\n" for record in records)
 
         await self.hass.async_add_executor_job(_write)
         return {"path": str(path), "url": url_path, "records": len(records)}
@@ -1363,7 +1654,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """
         try:
             return await self._async_update_data_inner()
-        except Exception as err:  # noqa: BLE001 - last-resort guard
+        except Exception as err:
             _LOGGER.exception("poll cycle failed")
             return self._unavailable(
                 f"Internal update error ({type(err).__name__}: {err})",
@@ -1376,6 +1667,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # re-read each cycle.
         self.link_rooms = self._configured_link_rooms()
         self._sync_away_entity()
+        await self._ensure_calibration_labeler()
         source = entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE)
         if source == FEED_SOURCE:
             data = await self._update_feed()
@@ -1494,7 +1786,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # the Matter integration itself makes).
             from homeassistant.components.matter.helpers import get_matter
             return get_matter(self.hass).matter_client
-        except Exception:  # noqa: BLE001 - fall through to the data scan
+        except Exception:
             _LOGGER.debug("get_matter() unavailable; scanning hass.data", exc_info=True)
         try:
             for entry_data in (self.hass.data.get(MATTER_DOMAIN) or {}).values():
@@ -1502,7 +1794,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 client = getattr(adapter, "matter_client", None)
                 if client is not None:
                     return client
-        except Exception:  # noqa: BLE001
+        except Exception:
             _LOGGER.debug("Matter adapter scan failed", exc_info=True)
         return None
 
@@ -1635,7 +1927,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return None
         try:
             return list(client.get_nodes())
-        except Exception:  # noqa: BLE001 - a failing Matter client has no diagnostics
+        except Exception:
             _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
             return []
 
@@ -1649,7 +1941,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     route_table=self._route_table(node),
                     network=self._network_attributes(node),
                     extra_diagnostics=self._extra_diagnostics(node)))
-            except Exception:  # noqa: BLE001 - skip one malformed node, keep the rest
+            except Exception:
                 _LOGGER.debug("skipping malformed Matter node", exc_info=True)
         return snapshots
 
@@ -1804,7 +2096,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 await asyncio.wait_for(
                     refresh(node_id, list(REFRESH_PATHS)),
                     timeout=min(MATTER_REFRESH_TIMEOUT, remaining))
-            except Exception:  # noqa: BLE001 - one read must not stall the rest
+            except Exception:
                 stats["table_refresh_failures"] += len(REFRESH_PATHS)
                 _LOGGER.debug("diagnostics refresh failed for node %s", node_id,
                               exc_info=True)
@@ -1994,7 +2286,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if nodes is None:
             try:
                 nodes = client.get_nodes()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.debug("Matter client get_nodes() failed", exc_info=True)
                 return []
         observers = []

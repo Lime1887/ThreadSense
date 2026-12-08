@@ -32,9 +32,27 @@
   },
   "options": {
     "error": {
-      "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://."
+      "invalid_feed_url": "The diagnostics feed URL must start with http:// or https://.",
+      "self_reference": "A calibration source cannot be a ThreadSense entity — the labeler must never learn from its own output.",
+      "fused_source": "Fused area-occupancy entities are not allowed as calibration sources; they may already contain ThreadSense output."
     },
     "step": {
+      "calibration": {
+        "title": "Calibration sources",
+        "description": "{calibration_hint}",
+        "data": {
+          "home_presence": "Home presence (person / device_tracker)",
+          "alarm": "Alarm panel (optional)",
+          "pets_present": "Pets are present at home",
+          "pet_access_rooms": "Pet access rooms (optional)"
+        },
+        "data_description": {
+          "home_presence": "Entities that report whether someone is home (person.*, device_tracker.*). Whole-house absence — and therefore 'empty' labels — is only derived while every person is away. Leave empty for manual captures only.",
+          "alarm": "Alarm panel entity; armed_away also counts as whole-house absence. Other states never prove absence.",
+          "pets_present": "Enable when pets roam the home: their motion must not be learned as occupancy evidence in rooms listed below.",
+          "pet_access_rooms": "Rooms pets can enter; during an absence their evidence is ignored there."
+        }
+      },
       "init": {
         "title": "ThreadSense options",
         "description": "{room_areas_hint} {feed_url_hint} {feed_token_hint} {link_rooms_hint} {scan_interval_hint} {occupied_threshold_hint} {auto_baseline_hint} {adaptive_baseline_hint} {away_entity_hint} {record_raw_hint}",
@@ -64,5 +82,28 @@
         }
       }
     }
+  },
+  "services": {
+    "mark_room_empty": {
+      "name": "Mark room empty",
+      "description": "Manually label a room as empty for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.",
+      "fields": {
+        "room_id": {"name": "Room", "description": "Room id as shown in ThreadSense entities (e.g. kitchen)."},
+        "duration": {"name": "Duration (minutes)", "description": "How long the label applies, 1-720 minutes."}
+      }
+    },
+    "mark_room_occupied": {
+      "name": "Mark room occupied",
+      "description": "Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.",
+      "fields": {
+        "room_id": {"name": "Room", "description": "Room id as shown in ThreadSense entities (e.g. kitchen)."},
+        "duration": {"name": "Duration (minutes)", "description": "How long the label applies, 1-720 minutes."}
+      }
+    }
+  },
+  "calibration_light": {
+    "maturing": "Calibration maturing",
+    "ready": "Calibration ready",
+    "quiet_indistinguishable": "Quiet phases indistinguishable from empty"
   }
 }

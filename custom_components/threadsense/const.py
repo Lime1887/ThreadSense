@@ -11,6 +11,7 @@ CONF_ROOM_AREAS = "room_areas"
 CONF_AUTO_BASELINE = "auto_baseline"
 CONF_ADAPTIVE_BASELINE = "adaptive_baseline"
 CONF_AWAY_ENTITY = "away_entity"
+CONF_CALIBRATION_SOURCES = "calibration_sources"
 DEFAULT_SCAN_INTERVAL = 5
 MIN_SCAN_INTERVAL = 2
 MAX_SCAN_INTERVAL = 3600
