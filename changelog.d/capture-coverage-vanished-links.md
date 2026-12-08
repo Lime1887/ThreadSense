@@ -1,0 +1,1 @@
+- Calibration captures no longer stall for the full hour when a room link disappears mid-session: links that are dropped entirely are now excluded from the link-coverage requirement instead of counting as permanently uncovered.

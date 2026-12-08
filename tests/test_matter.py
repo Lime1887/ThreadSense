@@ -960,13 +960,49 @@ async def test_capture_session_commits_partial_after_max_duration(tmp_path):
 
     # Only 1 of 3 room links reported fresh values during the session:
     # below the 80% coverage requirement, so the max-duration commit is
-    # flagged as partial.
-    session["link_updates"] = {**session["link_updates"],
-                               "matter-5:deadbeef00": 0, "matter-5:cafebabe00": 0}
+    # flagged as partial. The silent links stay tracked (present but never
+    # updating) — links dropped from ``coordinator.links`` entirely are
+    # excluded from coverage instead.
+    from custom_components.threadsense.core.samples import LinkState
+    for dead in ("matter-5:deadbeef00", "matter-5:cafebabe00"):
+        coordinator.links[dead] = LinkState(dead, 0, None, None, None, None,
+                                            0.0, None, None, ("stale",))
+        session["link_updates"][dead] = 0
     session["started"] = time.monotonic() - CAPTURE_MAX_SECONDS - 1
     await coordinator._async_update_data()
     assert model.state == "ready"
     assert "partial_coverage" in model.last_reason
+
+
+async def test_capture_coverage_ignores_links_dropped_mid_session(tmp_path):
+    # A link that vanishes during the session can never report again; it
+    # must not hold the 80% coverage gate hostage until the max duration.
+    client = _FakeMatterClient()
+    client.tables = {5: [_row(ext=0x1111111111111111), _row(ext=0x2222222222222222)]}
+    client.tick = True
+    coordinator = _matter_coordinator(HomeAssistant(str(tmp_path)), client)
+    await coordinator._async_update_data()
+    model = coordinator._model_for("kitchen")
+    model.min_baseline = 3
+    coordinator.request_baseline_capture("kitchen", "empty")
+    session = coordinator._capture_sessions["kitchen"]
+    assert len(session["link_updates"]) == 2
+    for _ in range(12):
+        await coordinator._async_update_data()
+    assert len(model._capture_buffer) >= 3
+
+    # One link disappears entirely (node stopped reporting it).
+    gone = next(iter(coordinator.links))
+    del coordinator.links[gone]
+    session["started"] = time.monotonic() - CAPTURE_MIN_SECONDS - 1
+    await coordinator._async_update_data()
+
+    # Coverage is now evaluated over the surviving link only: both links
+    # ticked, so the capture commits at the minimum duration instead of
+    # waiting for the unreachable vanished link.
+    assert model.state == "ready"
+    assert "partial_coverage" not in model.last_reason
+    assert "kitchen" not in coordinator._capture_sessions
 
 
 async def test_capture_request_and_abort_never_wipe_existing_reference(tmp_path):

@@ -51,6 +51,33 @@ Drei Ursachen im Koordinator (`custom_components/threadsense/coordinator.py`, `_
 - `tests/test_integration.py` — Debounce-/Domain-Tests ergänzt.
 - `changelog.d/away-entity-debounce.md` — Fragment für den Changelog-Workflow.
 
+## Kalibrierung läuft sehr lange — Befund (0.10.1)
+
+Die Capture-Session hat drei gestaffelte Gates (`_maybe_complete_capture`):
+
+1. **Mindestdauer 600 s** (`CAPTURE_MIN_SECONDS`) — by design, nicht verkürzbar ohne Produktentscheidung.
+2. **`min_baseline` = 30 eligible Samples** — ein Sample zählt nur, wenn mindestens ein Link des Raums einen *neuen Frame* gemeldet hat (`no_new_frame` liefert kein Feature → `RoomState.probability = None` → nicht eligible).
+   In ruhigen Räumen und bei schlafenden Thread-Batteriegeräten sind frische Frames selten → der Buffer füllt sich nur langsam.
+3. **Link-Coverage ≥ 80 %** — die Raum-Links müssen während der Session ihren `updates`-Zähler erhöhen (Fingerprint-Änderung).
+
+Erst danach wird committed; **maximal `CAPTURE_MAX_SECONDS` = 3600 s**.
+Wird die Coverage nicht erreicht, endet die Session nach 60 min mit `*_capture_complete_partial_coverage`; kommt der Buffer nicht auf 30 Samples, bricht sie mit `capture_timeout_insufficient_samples` ab — also Worst Case: **1 Stunde, dann ggf. Fehlschlag**.
+
+### Gefixter Fehler
+
+`_capture_coverage` zählte Links, die **mitten in der Session verschwunden** waren (Zeilen aus der Neighbor Table weg, Grace-Period abgelaufen → aus `self.links` entfernt), weiterhin im Nenner `total` — sie konnten nie `covered` werden und blockierten die 80-%-Hürde zwingend bis zur vollen Stunde.
+**Fix:** Links, die nicht mehr in `self.links` getrackt sind, werden aus der Coverage ausgenommen.
+Links, die noch getrackt sind, aber keine frischen Werte liefern (sleepy, `stale`-Flag), bleiben im Nenner — sie *könnten* noch aufwachen und sind ehrlich messbar.
+
+### Was die lange Laufzeit sonst erklärt
+
+- **10-Minuten-Untergrenze** ist gewollt: Kurzzeit-Aufzeichnungen wären nicht repräsentativ.
+- **Frische-Frame-Pflicht** ist die Datenintegrität: Ein nur erneut ausgelesener Cache-Wert ist keine neue Messung.
+- Der Scan-Intervall (`scan_interval`, Standard 5 s) beeinflusst die Sample-Rate: bei z. B. 60 s braucht allein das Füllen des Buffers 30 min.
+- Panel zeigt live `capture_elapsed_seconds`, `capture_links_covered/total` und `capture_samples` — daran ist ablesbar, welches Gate bremst.
+
+281/281 Tests grün (inkl. neuem Test `test_capture_coverage_ignores_links_dropped_mid_session`).
+
 ## Hinweis für bestehende Installationen
 
 Wer `binary_sensor.*` als Away-Entity konfiguriert hat, muss die Option auf `person.*`/`device_tracker.*` oder einen `switch`/`input_boolean`-Helper umstellen — der Sensor wird jetzt ignoriert (Away-Modus bleibt aus, bis eine gültige Entität greift).

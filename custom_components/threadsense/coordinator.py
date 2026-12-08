@@ -905,6 +905,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         current = self.matter_reader.updates if self._is_matter() else {}
         covered = total = 0
         for link_id, start_count in session["link_updates"].items():
+            if link_id not in self.links:
+                # The link was dropped mid-session (its rows vanished and
+                # the grace period expired): it can never report again in
+                # this window, so counting it would stall every capture at
+                # the max duration for coverage that is unreachable.
+                continue
             total += 1
             if current.get(link_id, 0) > start_count:
                 covered += 1
