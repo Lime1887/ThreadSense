@@ -57,7 +57,7 @@ def test_score_tracks_occupied_reference():
 def test_weak_and_inverted_reference_fall_back():
     m = _small_model(on_polls=0, off_hold_seconds=0)
     _capture(m, "empty", 0.20)
-    expected = m.update(0.28, eligible=True)["probability"]
+    m.update(0.28, eligible=True)
     for value, status in ((0.21, "weak"), (0.1, "inverted")):
         _capture(m, "occupied", value)
         result = m.update(0.28, eligible=True)

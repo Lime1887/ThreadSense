@@ -1024,7 +1024,7 @@ def test_inverted_reference_adds_additive_margin():
     for _ in range(30):
         m.update(0.6, eligible=True)
     m.complete_capture()
-    plain = m.update(0.65, eligible=True)
+    m.update(0.65, eligible=True)
     boundary_plain = m.last_eval["decision_boundary"]
     m.request_capture("occupied")
     for _ in range(30):

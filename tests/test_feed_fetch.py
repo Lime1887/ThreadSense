@@ -198,7 +198,8 @@ async def test_raw_export_writes_jsonl_with_meta(tmp_path, monkeypatch):
     await coordinator._async_update_data()
     result = await coordinator.async_export_raw_samples()
     assert result["records"] == len(coordinator._raw_records) > 0
-    lines = open(result["path"], encoding="utf-8").read().splitlines()
+    from pathlib import Path
+    lines = Path(result["path"]).read_text(encoding="utf-8").splitlines()
     meta = json.loads(lines[0])["_meta"]
     assert meta["kind"] == "threadsense_raw_export"
     assert meta["model_version"]

@@ -99,6 +99,19 @@ Done
     assert rows[0]["AverageRssi"] == -70.0
 
 
+def test_missing_age_stays_missing_instead_of_becoming_zero():
+    # A "-" age cell means unknown; exporting 0 would claim a fresh link.
+    table = """\
+| Role | Age | Avg RSSI | Extended MAC |
++------+-----+----------+------------------+
+| R | - | -70 | aabbccddeeff0011 |
+Done
+"""
+    rows = feed_tool.parse_neighbor_table_output(table)
+    assert len(rows) == 1
+    assert rows[0]["Age"] is None
+
+
 def test_router_table_output_without_metrics_is_empty():
     assert feed_tool.parse_router_table_output("no table here") == {}
     # A neighbor table has no LQ/path-cost columns, so it yields no metrics.

@@ -82,8 +82,8 @@ def _export_session(base: str, token: str, entry_id: str | None) -> list[dict[st
         raise SystemExit(
             f"export wrote {target.get('path')} but it is not web-accessible; "
             "copy that file from the HA host instead")
-    status, _ = _request(base, token, "GET", url)
-    # The download itself is a plain GET of the JSONL text.
+    # The download itself is a plain GET of the JSONL text; _request cannot
+    # be used here because it parses the body as a single JSON document.
     req = urllib.request.Request(base.rstrip("/") + url,
                                  headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=60) as resp:

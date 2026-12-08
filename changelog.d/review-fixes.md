@@ -1,0 +1,1 @@
+- Fix `scripts/record_session.py` failing at export time (the JSONL file was pre-fetched through a JSON parser) and stop `tools/otbr_neighbor_feed.py` from reporting a missing neighbor age as `0`, which claimed a fresh link; includes minor lint cleanups.

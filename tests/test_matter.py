@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from homeassistant.core import HomeAssistant
 
 from custom_components.threadsense.collectors.matter import (
-    NEIGHBOR_TABLE_PATH, REFRESH_PATHS, ROUTE_TABLE_PATH, MatterNeighborReader,
+    NEIGHBOR_TABLE_PATH, REFRESH_PATHS, MatterNeighborReader,
     MatterNodeSnapshot, cluster_attribute_path, neighbor_rows)
 from custom_components.threadsense.coordinator import (
     CAPTURE_MAX_SECONDS, CAPTURE_MIN_SECONDS, ThreadSenseCoordinator)

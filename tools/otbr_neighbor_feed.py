@@ -151,7 +151,9 @@ def parse_neighbor_table_output(text: str) -> list[dict[str, Any]]:
         rloc = _cell(cells, col_rloc)
         rows.append({
             "ExtAddress": mac or rloc or f"row-{len(rows)}",
-            "Age": int(age) if age is not None else 0,
+            # A missing age stays missing: exporting 0 would claim the link
+            # was heard just now, which the parser would treat as fresh.
+            "Age": int(age) if age is not None else None,
             "AverageRssi": avg,
             "LastRssi": last,
         })
@@ -222,7 +224,8 @@ def build_feed_payload(rows: list[dict[str, Any]], observer_id: str) -> dict[str
 
 
 def run_otctl(command: list[str], timeout: float = 10.0) -> str:
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(command, capture_output=True, text=True,
+                          timeout=timeout, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(command)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout

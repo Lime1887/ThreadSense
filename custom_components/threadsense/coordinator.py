@@ -10,7 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, ClassVar
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -748,7 +748,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     # closed), which is the normal state while people are home — it is not
     # evidence of an empty home and must never declare away mode. Unknown
     # and unavailable states never qualify either.
-    _AWAY_ENTITY_ABSENCE_STATES = {
+    _AWAY_ENTITY_ABSENCE_STATES: ClassVar[dict[str, frozenset[str]]] = {
         "switch": frozenset({"on"}),
         "input_boolean": frozenset({"on"}),
     }
@@ -1577,7 +1577,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             summary[link_id] = item
         return summary
 
-    _CONTEXT_DOMAINS = {"binary_sensor", "sensor", "switch", "light"}
+    _CONTEXT_DOMAINS: ClassVar[frozenset[str]] = frozenset(
+        {"binary_sensor", "sensor", "switch", "light"})
     _CONTEXT_MAX_ENTITIES = 40
 
     def _room_context(self) -> dict:
