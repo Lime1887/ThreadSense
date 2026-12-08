@@ -464,3 +464,47 @@ def test_leave_room_out_common_mode_uses_other_rooms():
     aggregated = aggregate_links(states, rooms)["r"]
     assert "common_mode_rejected" not in aggregated.evidence
     assert aggregated.probability == pytest.approx(0.9)
+
+
+def _counter_sample(i, rssi=-60.0, **meta):
+    base = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    return SignalSample("test", "link-a", base + timedelta(seconds=10 * i),
+                        rssi_dbm=rssi, metadata=meta)
+
+
+def test_advancing_mle_counter_survives_stuck_link_counter():
+    # Firmware that never updates linkFrameCounter must not veto freshness:
+    # an advancing mleFrameCounter still proves new frames arrived.
+    processor = LinkProcessor()
+    meta = {"link_frame_counter": 5, "mle_frame_counter": 10}
+    processor.add(_counter_sample(0, **meta))
+    for i in range(1, 5):
+        state = processor.add(_counter_sample(i, **meta))
+        assert "no_new_frame" in state.flags
+    state = processor.add(_counter_sample(5, link_frame_counter=5,
+                                          mle_frame_counter=11))
+    assert "no_new_frame" not in state.flags
+
+
+def test_static_counters_fall_back_to_row_age():
+    # With every counter frozen, the neighbor row's own age decides: a
+    # last-heard frame younger than the poll gap is a new measurement.
+    processor = LinkProcessor()
+    meta = {"link_frame_counter": 5, "mle_frame_counter": 10}
+    processor.add(_counter_sample(0, age_seconds=3, **meta))
+    fresh = processor.add(_counter_sample(1, age_seconds=3, **meta))
+    assert "no_new_frame" not in fresh.flags
+    stale = processor.add(_counter_sample(2, age_seconds=25, **meta))
+    assert "no_new_frame" in stale.flags
+
+
+def test_counter_less_row_uses_age_fallback():
+    # Rows without any frame counter (e.g. OTBR-style feeds) were previously
+    # treated as fresh on every poll because the fallback compared the stamp
+    # against itself; the age check must use the previous poll's timestamp.
+    processor = LinkProcessor()
+    processor.add(_counter_sample(0, age_seconds=3))
+    fresh = processor.add(_counter_sample(1, age_seconds=3))
+    assert "no_new_frame" not in fresh.flags
+    stale = processor.add(_counter_sample(2, age_seconds=25))
+    assert "no_new_frame" in stale.flags

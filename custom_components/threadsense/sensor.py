@@ -159,6 +159,7 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
         super().__init__(coordinator, entry, _entity_key(room_id, "score"), f"{label} score")
         self._room_id = room_id
         self._history = []
+        self._last_history_key = None
 
     @property
     def native_value(self):
@@ -166,10 +167,14 @@ class ThreadSenseRoomScoreSensor(ThreadSenseBase):
         if not room or room.probability is None:
             return None
         value = round(room.probability * 100, 1)
-        # Track history for sparklines in the panel
-        self._history.append(value)
-        if len(self._history) > 20:
-            self._history = self._history[-20:]
+        # HA may evaluate native_value several times per update; only a new
+        # (timestamp, value) pair may add a sparkline point.
+        key = (room.updated_at, value)
+        if key != self._last_history_key:
+            self._last_history_key = key
+            self._history.append(value)
+            if len(self._history) > 20:
+                self._history = self._history[-20:]
         return value
 
     @property

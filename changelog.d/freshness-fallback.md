@@ -1,0 +1,1 @@
+- Fix link freshness in the sensing core: a static `linkFrameCounter` no longer vetoes freshness forever when `mleFrameCounter` or the row's `age_seconds` still prove new frames, and the age fallback now compares against the previous poll instead of itself (counter-less feed rows are no longer treated as fresh on every poll).

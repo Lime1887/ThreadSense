@@ -114,6 +114,9 @@ MODEL_SAVE_INTERVAL = 30.0
 # so it cannot grow without limit; at ~200 links per poll this covers roughly
 # one to two hours of Matter polling.
 RAW_EXPORT_MAX_RECORDS = 100_000
+# Exported JSONL files accumulate in www//config otherwise; raw traces are
+# transient by default, so only the newest few exports per entry are kept.
+RAW_EXPORT_KEEP_FILES = 5
 # The away entity must report an absence state continuously for this long
 # before it may switch away mode on. Brief tracker flaps (GPS drift,
 # reconnects, zone handovers) then cannot toggle baseline learning; a
@@ -252,6 +255,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._away_manual = False
         self._away_entity = False
         self._away_entity_id = ""
+        # Set by a manual 'off' on the away switch: the entity half stays
+        # silenced until the entity reports a non-absence state again, so a
+        # stale ``not_home`` cannot silently re-arm away learning.
+        self._away_entity_suppressed = False
         # Monotonic timestamp of the first consecutive absence report from
         # the away entity; the debounce window in _sync_away_entity.
         self._away_entity_absent_since: float | None = None
@@ -395,6 +402,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._labeler.observe(entity_id, state.state, at)
             self._labeler_unsubs.append(async_track_state_change_event(
                 self.hass, entity_id, self._on_calibration_state_change))
+        # Seeding observes entities one by one, so intermediate states can
+        # fabricate transitions (e.g. an activity sensor already "on" while
+        # seeded persons report absent looks like motion during a declared
+        # absence and would emit a phantom ``invalidate`` plus a 24h source
+        # block). Seeded states are not transitions — discard the artifacts.
+        self._labeler.reset_seed_transitions()
 
     def _on_calibration_state_change(self, event) -> None:
         """Feed one state_changed event into the labeler."""
@@ -441,8 +454,20 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._last_label_decision[room_id] = decision
         self._last_room_value[room_id] = value
         evidence = raw.link_evidence if raw is not None else None
-        self._buffer_for(room_id).add(now, decision, value,
-                                      link_evidence=evidence or ())
+        buffer = self._buffer_for(room_id)
+        try:
+            buffer.add(now, decision, value, link_evidence=evidence or ())
+        except ValueError:
+            # The buffer's monotonic guard rejects regressed timestamps. A
+            # backwards wall-clock step would otherwise wedge the room's
+            # quarantine forever — every later sample raises until real
+            # time passes the stored stamp. Restart the buffer instead:
+            # pending windows are lost, but calibration keeps working.
+            _LOGGER.warning("calibration buffer for %s rejected a regressed "
+                            "timestamp; restarting quarantine", room_id)
+            buffer = QuarantineBuffer(room_id)
+            self._buffers[room_id] = buffer
+            buffer.add(now, decision, value, link_evidence=evidence or ())
 
     def _calibration_commit(self, now: datetime) -> None:
         """Distribute labeler events, isolate rooms, commit ready windows."""
@@ -710,14 +735,25 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._apply_away_mode()
 
     def stop_away_mode(self) -> None:
-        if not self._away_manual:
-            return
+        """Clear the manual declaration and silence the away entity.
+
+        The switch shows the combined away state, so 'off' must also work
+        when only the entity keeps the mode alive — including an absence
+        still inside its debounce window. The entity half is suppressed
+        until the entity reports a non-absence state again; a stale
+        ``not_home`` must not silently re-arm away learning on the next
+        poll. A manual 'on' still wins over everything (OR semantics).
+        """
         self._away_manual = False
+        if self._away_entity_id:
+            self._away_entity_absent_since = None
+            self._away_entity_suppressed = True
         self._apply_away_mode()
 
     def _apply_away_mode(self) -> None:
         """Recompute the effective away flag from its two declaration sources."""
-        active = self._away_manual or self._away_entity
+        active = (self._away_manual
+                  or (self._away_entity and not self._away_entity_suppressed))
         if active == self._away_mode:
             return
         self._away_mode = active
@@ -732,10 +768,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 model.end_away_learning()
         self._models_dirty = True
         self._schedule_model_save()
-        _LOGGER.info("away mode %s (manual=%s entity=%s%s): %d room models",
+        _LOGGER.info("away mode %s (manual=%s entity=%s%s suppressed=%s): "
+                     "%d room models",
                      "enabled" if active else "disabled",
                      self._away_manual, self._away_entity, self._away_entity_id,
-                     len(self.room_models))
+                     self._away_entity_suppressed, len(self.room_models))
 
     # Entity states that count as an absence declaration for the optional
     # away entity. person/device_tracker are handled separately below: any
@@ -769,6 +806,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         if entity_id != self._away_entity_id:
             self._away_entity_id = entity_id
             self._away_entity_absent_since = None
+            self._away_entity_suppressed = False
             if self._away_entity:
                 self._away_entity = False
                 _LOGGER.info("away entity option changed to %r; entity flag cleared",
@@ -797,6 +835,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                          >= AWAY_ENTITY_DEBOUNCE_SECONDS)
         else:
             self._away_entity_absent_since = None
+            # A definitive non-absence state lifts a manual 'off' suppression:
+            # the next absence streak is a new declaration, not the stale one
+            # the user overrode. Unknown/unavailable states above never
+            # reach this branch, so a flaky entity cannot re-arm the mode.
+            self._away_entity_suppressed = False
             confirmed = False
         if confirmed != self._away_entity:
             self._away_entity = confirmed
@@ -828,13 +871,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         fresh diagnostics, not just that we re-polled the same values.
         """
         link_updates = {}
-        if self._is_matter():
-            updates = self.matter_reader.updates
-            for link_id, room in self._last_link_rooms.items():
-                if room == room_id:
-                    link_updates[link_id] = updates.get(link_id, 0)
+        link_ids = {}
+        for link_id, room in self._last_link_rooms.items():
+            if room != room_id:
+                continue
+            if self._is_matter():
+                link_updates[link_id] = self.matter_reader.updates.get(link_id, 0)
+            else:
+                # The feed source has no per-link update counter; coverage
+                # is measured by whether the row is still reported.
+                link_ids[link_id] = True
         return {"started": time.monotonic(), "kind": kind,
-                "link_updates": link_updates}
+                "link_updates": link_updates, "link_ids": link_ids}
 
     def abort_room_capture(self, room_id: str) -> None:
         """User-cancelled measurement session: buffer discarded, reference kept."""
@@ -1195,19 +1243,35 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         return rooms
 
     def _capture_coverage(self, room_id: str, session: dict) -> tuple[int, int]:
-        """(covered, total) room links that reported a fresh value this session."""
-        current = self.matter_reader.updates if self._is_matter() else {}
-        covered = total = 0
-        for link_id, start_count in session["link_updates"].items():
+        """(covered, total) room links that reported fresh data this session."""
+        if self._is_matter():
+            current = self.matter_reader.updates
+            covered = total = 0
+            for link_id, start_count in session["link_updates"].items():
+                if link_id not in self.links:
+                    # The link was dropped mid-session (its rows vanished and
+                    # the grace period expired): it can never report again in
+                    # this window, so counting it would stall every capture at
+                    # the max duration for coverage that is unreachable.
+                    continue
+                total += 1
+                if current.get(link_id, 0) > start_count:
+                    covered += 1
+            return covered, total
+        # Feed source: a link is covered once its row was reported on any
+        # poll of this session; links already dropped cannot report again
+        # and are excluded from both counts, same as the Matter path.
+        link_ids = session.get("link_ids") or {}
+        seen = session.setdefault("seen_links", set())
+        total = 0
+        for link_id in link_ids:
             if link_id not in self.links:
-                # The link was dropped mid-session (its rows vanished and
-                # the grace period expired): it can never report again in
-                # this window, so counting it would stall every capture at
-                # the max duration for coverage that is unreachable.
                 continue
             total += 1
-            if current.get(link_id, 0) > start_count:
-                covered += 1
+            if (self._link_signals.get(link_id) or {}).get("last_poll_ok"):
+                seen.add(link_id)
+        covered = sum(1 for link_id in seen
+                      if link_id in link_ids and link_id in self.links)
         return covered, total
 
     def _maybe_complete_capture(self, room_id: str, model: RoomPresenceModel) -> None:
@@ -1494,7 +1558,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "t": now, "kind": "sys",
             "away_mode": self._away_mode,
             "away_manual": self._away_manual,
-            "away_entity": self._away_entity})
+            "away_entity": self._away_entity,
+            "away_entity_suppressed": self._away_entity_suppressed})
 
     async def async_export_raw_samples(self) -> dict:
         """Write buffered raw samples as JSONL and return location info.
@@ -1553,6 +1618,17 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 handle.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
                 handle.writelines(json.dumps(record, separators=(",", ":"),
                                             default=str) + "\n" for record in records)
+            try:
+                siblings = sorted(
+                    (os.path.join(directory, name)
+                     for name in os.listdir(directory)
+                     if name.startswith(f"threadsense_raw_{self.entry.entry_id}_")
+                     and name.endswith(".jsonl")),
+                    key=os.path.getmtime, reverse=True)
+                for old in siblings[RAW_EXPORT_KEEP_FILES:]:
+                    os.remove(old)
+            except OSError:
+                pass
 
         await self.hass.async_add_executor_job(_write)
         return {"path": str(path), "url": url_path, "records": len(records)}

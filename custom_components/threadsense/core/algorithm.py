@@ -210,15 +210,13 @@ def _fisher_feature(p_values: list[float]) -> float | None:
     return _clip01(1.0 - survival)
 
 
-def _frame_counter(meta: dict[str, Any]) -> tuple[str | None, int | None]:
-    """Preferred freshness counter: link frame counter, else MLE counter."""
-    for key in ("link_frame_counter", "mle_frame_counter"):
-        raw = meta.get(key)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            continue
-        if isfinite(raw) and float(raw).is_integer() and 0 <= raw <= 0xFFFFFFFF:
-            return key, int(raw)
-    return None, None
+def _frame_counter_value(raw: Any) -> int | None:
+    """One frame counter as int, or ``None`` when absent/out of range."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isfinite(raw) and float(raw).is_integer() and 0 <= raw <= 0xFFFFFFFF:
+        return int(raw)
+    return None
 
 
 @dataclass(frozen=True)
@@ -356,25 +354,45 @@ class LinkProcessor:
             oldest = min(self._timestamps, key=lambda k: self._last_seen.get(k, self._timestamps[k]))
             self.forget(oldest)
 
-    def _counter_freshness(self, link: str, meta: dict[str, Any], stamp: datetime) -> str:
+    def _counter_freshness(self, link: str, meta: dict[str, Any],
+                           stamp: datetime,
+                           previous_seen: datetime | None) -> str:
         """'new' | 'same' | 'reset' for this sample's frame counters/age."""
-        kind, counter = _frame_counter(meta)
+        # Every reported counter is evaluated independently: firmware that
+        # leaves one field static must not veto the other. Any advancing
+        # counter proves a new frame; any reset wins over 'new' because the
+        # link's history can no longer be trusted.
         seen_counters = self._counters.setdefault(link, {})
-        previous = seen_counters.get(kind) if kind else None
-        if kind is not None and counter is not None:
-            if previous is None:
-                seen_counters[kind] = counter
-                return "new"
-            if counter == previous:
-                return "same"
-            if counter < previous:
-                seen_counters[kind] = counter
-                return "reset"
+        verdicts = []
+        for kind in ("link_frame_counter", "mle_frame_counter"):
+            counter = _frame_counter_value(meta.get(kind))
+            if counter is None:
+                continue
+            previous = seen_counters.get(kind)
+            if previous is None or counter > previous:
+                verdicts.append("new")
+            elif counter == previous:
+                verdicts.append("same")
+            else:
+                verdicts.append("reset")
             seen_counters[kind] = counter
+        if "reset" in verdicts:
+            return "reset"
+        if "new" in verdicts:
             return "new"
-        # No usable counter on this sample: fall back to age vs. poll gap.
+        # Counters unanimously claim 'same'. A *fresh* age can still prove a
+        # new frame — firmware that leaves a counter field static must not
+        # veto freshness forever — but a missing age must not fabricate one.
         age = _finite(meta.get("age_seconds"))
-        previous_seen = self._last_seen.get(link)
+        age_says_new = (age is not None and previous_seen is not None
+                        and stamp > previous_seen
+                        and age < (stamp - previous_seen).total_seconds())
+        if verdicts:
+            return "new" if age_says_new else "same"
+        # No counters reported at all: fall back to age versus the poll gap.
+        # ``previous_seen`` must be the timestamp from *before* this sample,
+        # not the stamp that was just stored — otherwise the comparison can
+        # never hold and every poll would look fresh.
         if (age is not None and previous_seen is not None and stamp > previous_seen
                 and age >= (stamp - previous_seen).total_seconds()):
             return "same"
@@ -513,6 +531,7 @@ class LinkProcessor:
         flags = list(sample.quality_flags)
         meta = sample.metadata or {}
         previous = self._timestamps.get(link)
+        previous_seen = self._last_seen.get(link)
         if stamp.utcoffset() is None:
             flags.append("malformed")
         elif previous is not None and stamp <= previous:
@@ -529,7 +548,7 @@ class LinkProcessor:
         quality = health if health is not None else 1.0
 
         # --- freshness: only newly received frames may produce features ---
-        freshness = self._counter_freshness(link, meta, stamp)
+        freshness = self._counter_freshness(link, meta, stamp, previous_seen)
         if freshness == "same":
             flags.append("no_new_frame")
             state = self._state(link)

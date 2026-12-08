@@ -105,6 +105,7 @@ There are exactly three paths that produce an `empty` label; everything else sta
 1. **Away mode** (the away switch or the `away_entity` option): a manual declaration.
    The moment it is active, eligible samples feed `learn_empty` directly — this is the fastest path but trusts the declaration completely.
    The entity variant activates after a 30 s debounce; for `person`/`device_tracker` any valid state other than `home` counts as absence (zone names like `Arbeit` included), for `switch`/`input_boolean` helpers `on` declares absence (an `away_mode` toggle is on while away; its resting `off` never starts learning).
+   Turning the away switch off also silences the entity half until the entity reports presence again, so a stale absence state cannot silently re-arm the mode; a manual 'on' still wins over everything.
    A `binary_sensor` can never declare absence: `off` only means "no detection", which is the normal state while people are home.
 2. **Manual labels**: the capture buttons and the `threadsense.mark_room_empty` / `mark_room_occupied` services.
 3. **Self-calibration** (the labeler below): `empty` only while the *whole house* is provably absent.
@@ -168,5 +169,6 @@ Committed windows feed the existing `learn_empty` / `learn_occupied` paths sampl
 - While anyone is home, no room is learned as automatically empty; quiet occupants in rooms without quiet sources or door sensors stay `unknown` by design.
 - A forgotten phone or unexpected guest can contradict absence and blocks the source for 24 h.
 - Pets are handled only via the explicit `pets_present` / `pet_access_rooms` settings; unmodelled pet motion in other rooms can contaminate windows until rejected by quarantine checks.
+- `pet_access_rooms` is an area selector, so it can only name rooms backed by Home Assistant areas; rooms that exist only via the `link_rooms` text mapping cannot be pet-protected through the options flow.
 - Rooms without quiet-occupancy sources or door sensors cannot distinguish quiet presence from empty and rely on manual captures.
 - The calibration status light reports `maturing`, `ready`, or `quiet_indistinguishable` (quiet-vs-empty AUC below 0.6 with at least 30 quiet samples) in `capture_status`.

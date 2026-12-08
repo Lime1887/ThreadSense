@@ -16,7 +16,8 @@ Sources: Matter cluster survey <https://matter-survey.org/cluster/0x0035>, OpenT
 ## Freshness and channel selection
 
 - A neighbor-table row describes the link's state at its *last received frame*, not a per-poll sample.
-  Features are computed only when `linkFrameCounter` (preferred) or `mleFrameCounter` advances; repeated counters yield `no_new_frame`, counter decreases yield `counter_reset` (history cleared), and missing counters fall back to `age_seconds` versus the poll gap.
+  Features are computed only when `linkFrameCounter` or `mleFrameCounter` advances — both are evaluated independently so a firmware-static field cannot veto the other; counter decreases yield `counter_reset` (history cleared).
+  When every reported counter is unchanged, a fresh `age_seconds` (younger than the poll gap) can still prove a new frame; when no counter is reported at all, `age_seconds` versus the poll gap is the freshness signal, and a missing age never fabricates freshness.
 - Each link uses exactly one measurement channel: `rssi_last` (fast, preferred) or `rssi_avg` (only when `last` is never reported).
   A channel switch clears learned state (`signal_unit_changed`).
 - LQI (0..3 in the Matter mapping) is a coarse quality hint only — never a deviation channel.

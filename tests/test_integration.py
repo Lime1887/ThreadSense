@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.util import dt as dt_util
 
 from custom_components.threadsense.binary_sensor import ThreadSenseRoomOccupancy
 from custom_components.threadsense.button import ThreadSenseBaselineButton
@@ -937,3 +938,153 @@ async def test_boundary_only_room_reports_low_confidence(tmp_path):
     coordinator._link_signals["matter-1:a"]["link_scope"] = "intra_room"
     rooms = coordinator._apply_room_models({"kitchen": raw}, eligible=True)
     assert rooms["kitchen"].confidence.startswith("heuristic_")
+
+
+async def test_calibration_labeler_seed_discards_transition_artifacts(tmp_path):
+    """States already current at startup are not transitions.
+
+    A person seeded ``not_home`` plus an activity sensor already ``on`` must
+    not look like motion during a declared absence: that would emit a
+    phantom ``invalidate`` and block EMPTY labels for ``source_block``.
+    """
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"calibration_sources": {
+        "home_presence": ["person.max"],
+        "alarm": "alarm.home",
+        "room_activity": {"kitchen": ["binary_sensor.kitchen_motion"]},
+    }})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("person.max", "not_home")
+    hass.states.async_set("alarm.home", "disarmed")
+    hass.states.async_set("binary_sensor.kitchen_motion", "on")
+
+    await coordinator._ensure_calibration_labeler()
+
+    labeler = coordinator._labeler
+    assert labeler.drain_events() == []
+    assert labeler._away_contradicted is False
+    assert labeler._blocked_until is None
+    # The seeded absence itself is still reflected: labels stay conservative.
+    decision = labeler.label("kitchen", dt_util.utcnow())
+    assert decision.reason in {"transition_guard", "away_pending"}
+
+
+async def test_calibration_sample_recovers_from_backwards_clock(tmp_path, monkeypatch):
+    """A wall-clock step backwards must not wedge a room's quarantine."""
+    from datetime import datetime, timedelta, timezone
+
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry())
+    now = [datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)]
+    monkeypatch.setattr(dt_util, "utcnow", lambda: now[0])
+
+    coordinator._calibration_sample("kitchen", None, 0.5)
+    buffer = coordinator._buffers["kitchen"]
+
+    now[0] -= timedelta(minutes=5)
+    coordinator._calibration_sample("kitchen", None, 0.5)
+    assert coordinator._buffers["kitchen"] is not buffer
+
+    now[0] += timedelta(minutes=10)
+    coordinator._calibration_sample("kitchen", None, 0.5)
+
+
+async def test_feed_capture_coverage_tracks_reported_links(tmp_path):
+    """Feed captures have no update counter; coverage = rows still reported."""
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(data={"source": "thread_neighbor_feed",
+                         "diagnostics_url": "http://feed.local/feed.json",
+                         "room_areas": ["kitchen"]})
+    coordinator = _coordinator(hass, entry)
+    coordinator._last_link_rooms = {"observer:tok": "kitchen"}
+    coordinator.links["observer:tok"] = SimpleNamespace()
+
+    session = coordinator._start_capture_session("kitchen", "empty")
+    assert session["link_ids"] == {"observer:tok": True}
+    assert session["link_updates"] == {}
+
+    # Not yet reported during this session: uncovered.
+    coordinator._link_signals["observer:tok"] = {"last_poll_ok": False}
+    assert coordinator._capture_coverage("kitchen", session) == (0, 1)
+
+    # Reported on one poll: covered for the rest of the session.
+    coordinator._link_signals["observer:tok"] = {"last_poll_ok": True}
+    assert coordinator._capture_coverage("kitchen", session) == (1, 1)
+    coordinator._link_signals["observer:tok"] = {"last_poll_ok": False}
+    assert coordinator._capture_coverage("kitchen", session) == (1, 1)
+
+    # A link dropped mid-session can never report again: excluded entirely.
+    coordinator.links.pop("observer:tok")
+    assert coordinator._capture_coverage("kitchen", session) == (0, 0)
+
+
+async def test_away_switch_off_silences_entity_until_presence_returns(tmp_path):
+    """Manual 'off' must work when only the away entity holds the mode on.
+
+    The switch shows the combined away state; turning it off suppresses the
+    entity half until the entity reports a non-absence state again, so a
+    stale ``not_home`` cannot silently re-arm away learning — while a real
+    return followed by a new absence still declares away mode normally.
+    """
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "person.max"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+    coordinator.stop_away_mode()
+    assert coordinator.away_mode is False
+    assert coordinator._away_entity_suppressed is True
+    # The stale absence must not re-arm the mode on later polls.
+    coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+    # Presence lifts the suppression; a new absence streak works again.
+    hass.states.async_set("person.max", "home")
+    coordinator._sync_away_entity()
+    assert coordinator._away_entity_suppressed is False
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+
+async def test_raw_export_rotates_old_files(tmp_path):
+    """Only the newest few per-entry exports survive; other entries untouched."""
+    import os
+
+    from custom_components.threadsense.coordinator import RAW_EXPORT_KEEP_FILES
+
+    hass = HomeAssistant(str(tmp_path))
+    coordinator = _coordinator(hass, _entry(entry_id="rot1"))
+    other = _coordinator(hass, _entry(entry_id="rot2"))
+    config_dir = str(tmp_path)
+
+    def _touch(name, mtime):
+        path = os.path.join(config_dir, name)
+        with open(path, "w") as handle:
+            handle.write("{}\n")
+        os.utime(path, (mtime, mtime))
+
+    for i in range(RAW_EXPORT_KEEP_FILES + 2):
+        _touch(f"threadsense_raw_rot1_2020010{i}T000000Z.jsonl",
+               1_577_000_000 + i)
+    _touch("threadsense_raw_rot2_20200101T000000Z.jsonl", 1_577_000_000)
+
+    result = await coordinator.async_export_raw_samples()
+
+    remaining = sorted(n for n in os.listdir(config_dir)
+                       if n.startswith("threadsense_raw_rot1_"))
+    assert len(remaining) == RAW_EXPORT_KEEP_FILES
+    assert os.path.basename(result["path"]) in remaining
+    # The other entry's export is not this coordinator's business.
+    assert os.path.exists(
+        os.path.join(config_dir, "threadsense_raw_rot2_20200101T000000Z.jsonl"))
+    # Sanity: the coordinator's own method works for the second entry too.
+    assert (await other.async_export_raw_samples())["records"] == 0

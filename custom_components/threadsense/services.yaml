@@ -18,6 +18,77 @@ mark_room_empty:
           max: 720
           mode: box
           unit_of_measurement: min
+set_options:
+  name: Set options
+  description: Merge option keys into every ThreadSense config entry. Only the provided keys are changed; the entry reloads afterwards. This is what the sidebar settings card calls.
+  fields:
+    occupied_threshold:
+      name: Occupied threshold
+      description: Presence probability above which a room counts as occupied (0.3-0.9).
+      required: false
+      selector:
+        number:
+          min: 0.3
+          max: 0.9
+          mode: box
+          step: 0.05
+    scan_interval:
+      name: Scan interval (seconds)
+      description: Poll interval for Thread diagnostics, 2-3600 seconds.
+      required: false
+      selector:
+        number:
+          min: 2
+          max: 3600
+          mode: box
+          unit_of_measurement: s
+    auto_baseline:
+      name: Auto baseline
+      description: Learn each room's empty baseline automatically.
+      required: false
+      selector:
+        boolean:
+    adaptive_baseline:
+      name: Adaptive baseline
+      description: Adapt the baseline within declared bounds from labeled evidence.
+      required: false
+      selector:
+        boolean:
+    away_entity:
+      name: Away entity
+      description: entity_id (e.g. input_boolean.urlaubsmodus) whose on state marks the whole house as away.
+      required: false
+      selector:
+        entity:
+    diagnostics_url:
+      name: Diagnostics URL
+      description: URL of the Thread diagnostics JSON feed. Must be http(s); keep credentials in feed_token, not in the URL.
+      required: false
+      selector:
+        text:
+    feed_token:
+      name: Feed token
+      description: Bearer token sent when polling diagnostics_url. Stored in config entries, never logged.
+      required: false
+      selector:
+        text:
+    record_raw:
+      name: Record raw samples
+      description: Buffer raw diagnostics samples for the opt-in local export (export_raw_samples). Off by default.
+      required: false
+      selector:
+        boolean:
+    link_rooms:
+      name: Link room mapping
+      description: "Text mapping of link ids to room ids, one per line (link_id=room_id), for feed sources without Home Assistant area mapping."
+      required: false
+      selector:
+        text:
+        multiline: true
+export_raw_samples:
+  name: Export raw samples
+  description: Write the buffered raw diagnostics samples to a JSONL file in the Home Assistant config directory (and www/ if present) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
+  fields: {}
 mark_room_occupied:
   name: Mark room occupied
   description: Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.

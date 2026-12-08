@@ -111,6 +111,14 @@
           "description": "How long the label applies, 1-720 minutes."
         }
       }
+    },
+    "set_options": {
+      "name": "Set options",
+      "description": "Merge option keys into every ThreadSense config entry. Only the provided keys are changed; the entry reloads afterwards. This is what the sidebar settings card calls."
+    },
+    "export_raw_samples": {
+      "name": "Export raw samples",
+      "description": "Write the buffered raw diagnostics samples to a JSONL file in the Home Assistant config directory (and www/ if present) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept."
     }
   },
   "calibration_light": {

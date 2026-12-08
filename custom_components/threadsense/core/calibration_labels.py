@@ -264,6 +264,22 @@ class CalibrationLabeler:
         self._events = []
         return events
 
+    def reset_seed_transitions(self) -> None:
+        """Undo side effects of bulk-seeding already-current states.
+
+        Seeded states are not transitions: an activity sensor that was
+        already ``on`` before startup must not contradict a just-declared
+        absence (the labeler only treats *changes* as evidence), and pending
+        door exits cannot be established from a single snapshot either.
+        Events are drained and the contradiction/block state is cleared;
+        ``_states``, guard timestamps and ``_away_since`` are kept so the
+        labeler still reflects the observed present.
+        """
+        self._events.clear()
+        self._away_contradicted = False
+        self._blocked_until = None
+        self._pending_exits.clear()
+
     # -- internals ----------------------------------------------------------
 
     def _emit(self, kind: str, label: str, room: str | None,

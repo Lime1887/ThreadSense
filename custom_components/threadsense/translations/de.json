@@ -111,6 +111,14 @@
           "description": "Wie lange das Label gilt, 1-720 Minuten."
         }
       }
+    },
+    "set_options": {
+      "name": "Optionen setzen",
+      "description": "Übernimmt Option-Schlüssel in jeden ThreadSense-Konfigurationseintrag. Nur die übergebenen Schlüssel werden geändert; der Eintrag wird danach neu geladen. Das ist der Aufruf der Seitenleisten-Einstellungen."
+    },
+    "export_raw_samples": {
+      "name": "Rohdaten exportieren",
+      "description": "Schreibt die gepufferten rohen Diagnose-Samples als JSONL-Datei ins Home-Assistant-Konfigurationsverzeichnis (und www/, falls vorhanden) und gibt die Dateipfade zurück. Ohne die Option record_raw bleibt der Puffer leer und der Export enthält nur Metadaten; die Daten verlassen den HA-Host nicht. Nur die neuesten Exporte pro Eintrag bleiben erhalten."
     }
   },
   "calibration_light": {
