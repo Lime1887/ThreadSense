@@ -18,11 +18,13 @@ Sources: Matter cluster survey <https://matter-survey.org/cluster/0x0035>, OpenT
 - A neighbor-table row describes the link's state at its *last received frame*, not a per-poll sample.
   Features are computed only when `linkFrameCounter` or `mleFrameCounter` advances — both are evaluated independently so a firmware-static field cannot veto the other; counter decreases yield `counter_reset` (history cleared).
   When every reported counter is unchanged, a fresh `age_seconds` (younger than the poll gap) can still prove a new frame; when no counter is reported at all, `age_seconds` versus the poll gap is the freshness signal, and a missing age never fabricates freshness.
+- When a poll re-reports an unchanged counter (`no_new_frame`), the link's last measured feature is carried forward with its original frame timestamp (`carried_evidence`) instead of contributing nothing; counter resets, signal-unit changes, topology changes and `forget()` clear the carried evidence.
 - Each link uses exactly one measurement channel: `rssi_last` (fast, preferred) or `rssi_avg` (only when `last` is never reported).
   A channel switch clears learned state (`signal_unit_changed`).
 - LQI (0..3 in the Matter mapping) is a coarse quality hint only — never a deviation channel.
   Links without any RSSI emit `no_rssi` and no feature.
 - Sentinel values are dropped: exactly `0` dBm and OpenThread's invalid-RSSI marker `127` (`OT_RADIO_RSSI_INVALID`); `null` RSSI fields mean "not measured", not an error.
+  Values at or above `RSSI_PLAUSIBLE_MAX_DBM` (-25 dBm) are also dropped: no Thread link measures that strong, and observed -14/-17 dBm averages are firmware artifacts, not measurements.
 - Per-link state is bounded: links idle for `LINK_EXPIRY_SECONDS` are dropped and at most `MAX_TRACKED_LINKS` are tracked (LRU).
 
 ## Baseline and noise
@@ -53,12 +55,16 @@ Sources: Wilson & Patwari, variance-based RTI <https://arxiv.org/pdf/0909.5417v2
 - A path belongs to the rooms of *both* endpoints (resolved via ExtAddress → Matter node → HA area), so inter-room links feed both rooms; explicit `link_rooms` mappings override the automatic geometry.
 - Rooms with fewer than `MIN_ROOM_PATHS` usable paths are breadth-damped (`BREADTH_DAMPING`) and reported with low confidence — one noisy link cannot produce a full score.
 - **Common-mode rejection** subtracts the network-wide median raw evidence computed *without* the considered room's own paths (leave-room-out), gated by `COMMON_MODE_MIN_LINKS`/`COMMON_MODE_MIN_CENTER` so real signal is not erased.
+- Raw evidence is weighted by frame age (`updated_at - feature_at`): full weight for `EVIDENCE_FRESH_SECONDS` (90 s), linear decay to `EVIDENCE_MAX_AGE_SECONDS` (600 s), then the link is omitted entirely — an expired link is not coverage, neither for room scoring nor for the common-mode pool.
+  `feature_at` is the frame's receipt time (poll time minus the row's `age_seconds`), so decay measures the true age of the measurement; carried features keep that original stamp, so quiet links decay out instead of looking permanently fresh.
 - Aggregation emits **evidence only**: `RoomState.label` is always `"evidence_only"` and `probability` is the aggregated score; the occupied/clear decision belongs solely to `RoomPresenceModel`.
 
 ## Room decision model
 
-`RoomPresenceModel` (version `room-presence-v12`) turns the aggregate score into a calibrated label:
+`RoomPresenceModel` (version `room-presence-v13`) turns the aggregate score into a calibrated label:
 
+- The label, score, baseline percentile and `last_eval` are decided on the **median of the last `DECISION_WINDOW` (5) eligible raw aggregates**, so a single-poll spike cannot flip the label; baseline learning, occupied references, `adapt()` and the calibration buffer still see raw per-poll values, and the window is cleared on every recalibration path.
+  `last_eval` exposes both `value` (decision median) and `raw_value` (latest poll).
 - The empty state is modeled as **null-inflated**: the share of exact zeros `p0` plus the distribution of positive values; the score is a likelihood ratio between empty and occupied references when both exist, else an exceedance probability under the empty distribution.
   `likelihood_empty`/`likelihood_occupied` are exposed so downstream fusion (e.g. area occupancy detection) can use the sensor as a Bayesian input.
 - Link weights come from per-path **AUC** (Mann–Whitney between empty and occupied captures), not MAD on mostly-zero data.
@@ -77,7 +83,7 @@ Sources: Wilson & Patwari, variance-based RTI <https://arxiv.org/pdf/0909.5417v2
 
 - A person stationary off every link's line of sight is essentially invisible to shadowing; only motion-induced variance may hint at them.
   ThreadSense is a weak auxiliary sensor, not a standalone presence proof.
-- The effective sampling rate equals the mesh's own frame traffic: sleepy end devices and quiet links update slowly, and `no_new_frame` polls carry no information.
+- The effective sampling rate equals the mesh's own frame traffic: sleepy end devices and quiet links update slowly, and `no_new_frame` polls only re-report the last frame's feature (carried and decayed), never a new measurement.
 - Attribute polling itself generates mesh traffic; diagnostics should stay on the configured scan interval.
 - OTBR-wide diagnostics are often unreliable (`ResponseTimeout` reports); the Matter neighbor-table path is preferred and OTBR is diagnostic-only.
 - Common-mode disturbances (interference, mesh-wide drift) are rejected statistically, not proven — borderline cases remain possible.

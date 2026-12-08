@@ -68,6 +68,11 @@ class LinkState:
     # All calibrated per-link features as (name, value) pairs, so the
     # provenance of the combined ``feature`` stays inspectable.
     features: tuple[tuple[str, float], ...] = ()
+    # Timestamp of the new frame that produced ``feature``. ``None`` means
+    # the feature is treated as fresh (directly constructed states); a
+    # carried feature keeps the stamp of the frame it describes so
+    # aggregation can decay it with age.
+    feature_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -374,25 +374,42 @@ def test_label_hysteresis_is_asymmetric_fast_on_slow_off():
     for _ in range(60):
         m.update(0.02, eligible=True)
     m.complete_capture()
-    # The first scored poll adopts its candidate immediately.
+    # The first scored poll adopts its candidate immediately. v13 decides on
+    # the median of the last DECISION_WINDOW polls, so every label transition
+    # below needs enough consecutive samples to turn the window over.
     assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
     # OFF is time-based: clear candidates must persist for off_hold_seconds.
+    # The first in-band poll only halves the window (median still occupied);
+    # the second makes the median clear and starts the hold clock at t0.
+    assert m.update(0.02, eligible=True, now=t0)["label"] == "occupied"
     assert m.update(0.02, eligible=True, now=t0)["label"] == "occupied"
     assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=60))["label"] == "occupied"
     assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=119))["label"] == "occupied"
     assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=120))["label"] == "clear"
     # ON is poll-based: on_polls consecutive occupied candidates flip back.
-    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
-    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
+    # Two 0.9 polls still read clear through the median; the third, fourth
+    # and fifth are occupied candidates 1..3 of the required streak.
+    for _ in range(2):
+        assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
+    for _ in range(2):
+        assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
     assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
-    # A contrary candidate restarts the off-hold clock.
+    # A contrary candidate restarts the off-hold clock; under the median
+    # window each direction change needs three polls to register.
     assert m.update(0.9, eligible=True, now=t0)["label"] == "occupied"
-    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=100))["label"] == "occupied"
-    assert m.update(0.9, eligible=True, now=t0 + timedelta(seconds=110))["label"] == "occupied"
-    assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=111))["label"] == "occupied"
+    for _ in range(3):
+        assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=100))["label"] == "occupied"
+    for _ in range(3):
+        assert m.update(0.9, eligible=True, now=t0 + timedelta(seconds=110))["label"] == "occupied"
+    for _ in range(3):
+        assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=111))["label"] == "occupied"
     assert m.update(0.02, eligible=True, now=t0 + timedelta(seconds=231))["label"] == "clear"
     # The candidate label is reported every poll, ungated by hysteresis.
-    assert m.update(0.9, eligible=True, now=t0)["label"] == "clear"
+    # Three 0.9 polls turn the window median occupied (candidate) while the
+    # stable label still needs on_polls consecutive candidates to flip.
+    for _ in range(3):
+        out = m.update(0.9, eligible=True, now=t0)
+    assert out["label"] == "clear"
     assert m.last_eval["candidate_label"] == "occupied"
 
 

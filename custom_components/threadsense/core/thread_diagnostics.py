@@ -30,6 +30,10 @@ from typing import Any, Iterable, Mapping
 from .samples import SignalSample
 
 _RSSI_RANGE = (-150.0, 20.0)
+# Values at or above this are treated like sentinels: no Thread link
+# measures this strong outside direct contact, and observed -14..-17 dBm
+# averages are firmware artifacts, not measurements.
+RSSI_PLAUSIBLE_MAX_DBM = -25.0
 # OpenThread OT_RADIO_RSSI_INVALID; also outside _RSSI_RANGE but handled
 # explicitly so the sentinel is documented rather than incidental.
 _RSSI_INVALID_SENTINELS = (0.0, 127.0)
@@ -94,7 +98,10 @@ def rssi_dbm(value: Any) -> tuple[float | None, bool]:
     Returns ``(value, sentinel_dropped)``. ``None`` input stays ``None``
     (nullable Matter fields mean "not measured", not an error). Exactly
     ``0.0`` and ``127.0`` are sentinels — no Thread hop measures 0 dBm and
-    127 is ``OT_RADIO_RSSI_INVALID``.
+    127 is ``OT_RADIO_RSSI_INVALID``. Values at or above
+    ``RSSI_PLAUSIBLE_MAX_DBM`` are also dropped and flagged as sentinels:
+    they are physically implausible for a Thread link and observed values
+    like -14/-17 dBm averages are firmware artifacts.
     """
     number = _number(value)
     if number is None:
@@ -103,6 +110,8 @@ def rssi_dbm(value: Any) -> tuple[float | None, bool]:
         return None, True
     if not _RSSI_RANGE[0] <= number <= _RSSI_RANGE[1]:
         return None, False
+    if number >= RSSI_PLAUSIBLE_MAX_DBM:
+        return None, True
     return number, False
 
 

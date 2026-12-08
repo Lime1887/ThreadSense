@@ -5,7 +5,12 @@ Data-level rules implemented here (see docs/signal_model.md):
 - Only *new* frames produce features: the link/mle frame counter is the
   primary freshness signal, ``age_seconds`` the fallback. Repeated polls
   that report the same counter yield ``no_new_frame`` and contribute
-  nothing to history, baseline or features.
+  nothing new to history, baseline or features — but the link's last
+  computed feature is carried forward (flagged ``carried_evidence``,
+  tagged with the frame timestamp it describes) so one advancing counter
+  per poll no longer makes evidence flicker in and out. Aggregation
+  weights carried evidence down as the frame ages and drops it past
+  ``EVIDENCE_MAX_AGE_SECONDS``.
 - Two separate measurement channels exist — ``rssi_last`` (last received
   frame, fast) and ``rssi_avg`` (averaged). A link uses one channel at a
   time; switching clears learned state (``signal_unit_changed``). LQI is
@@ -26,7 +31,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from math import erfc, isfinite, log, sqrt
 from statistics import median
@@ -120,6 +125,13 @@ AGGREGATION_TOP_K = 5
 ELEVATED_RAW = 0.3
 CORROBORATION_WEIGHT = 0.25
 CORROBORATION_BOOST = 0.35
+# Evidence freshness: a feature describes the frame that produced it, so
+# once carried forward its weight is 1.0 until EVIDENCE_FRESH_SECONDS,
+# decays linearly to 0 at EVIDENCE_MAX_AGE_SECONDS, and the link is then
+# omitted from the evidence pool entirely (an expired link is not
+# coverage). Both are AggregateTuning fields for validation sweeps.
+EVIDENCE_FRESH_SECONDS = 90.0
+EVIDENCE_MAX_AGE_SECONDS = 600.0
 INVALID_FLAGS = frozenset({"stale", "malformed", "discontinuous", "missing",
                            "duplicate_or_old", "no_new_frame", "counter_reset",
                            "baseline_shift_accepted", "no_rssi",
@@ -274,6 +286,8 @@ class AggregateTuning:
     min_room_paths: int = MIN_ROOM_PATHS
     breadth_damping: float = BREADTH_DAMPING
     common_mode: bool = True
+    evidence_fresh_seconds: float = EVIDENCE_FRESH_SECONDS
+    evidence_max_age_seconds: float = EVIDENCE_MAX_AGE_SECONDS
 
 
 @dataclass
@@ -295,6 +309,10 @@ class LinkProcessor:
     _shift_since: dict[str, datetime] = field(init=False, repr=False, compare=False)
     _last_purge: datetime | None = field(init=False, repr=False, compare=False)
     _tuning: LinkTuning = field(init=False, repr=False, compare=False)
+    # link_id -> (combined feature, features tuple, frame stamp): the last
+    # computed evidence, carried forward across ``no_new_frame`` polls.
+    _evidence: dict[str, tuple[float, tuple[tuple[str, float], ...], datetime]] = field(
+        init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         t = self.tuning or LinkTuning(
@@ -319,6 +337,7 @@ class LinkProcessor:
         self._divergence_samples = defaultdict(lambda: deque(maxlen=t.empty_feature_window))
         self._shift_since = {}
         self._last_purge = None
+        self._evidence = {}
 
     def forget(self, link_id: str) -> None:
         for store in (self._baseline, self._history, self._diffs, self._empty_features,
@@ -327,6 +346,7 @@ class LinkProcessor:
             store.pop(link_id, None)
         self._timestamps.pop(link_id, None)
         self._last_seen.pop(link_id, None)
+        self._evidence.pop(link_id, None)
 
     @property
     def tracked_links(self) -> int:
@@ -552,13 +572,25 @@ class LinkProcessor:
         if freshness == "same":
             flags.append("no_new_frame")
             state = self._state(link)
+            evidence = self._evidence.get(link)
+            if evidence is None:
+                return LinkState(link, state.sample_count, state.baseline,
+                                 state.median_absolute_deviation, state.latest_value,
+                                 None, 1.0, None, stamp, tuple(dict.fromkeys(flags)))
+            # Carry the last measured frame's feature forward: it is
+            # evidence about that frame, not a new measurement, so it is
+            # flagged and keeps the frame's original timestamp for decay.
+            feature, features, feature_at = evidence
             return LinkState(link, state.sample_count, state.baseline,
                              state.median_absolute_deviation, state.latest_value,
-                             None, 1.0, None, stamp, tuple(dict.fromkeys(flags)))
+                             None, quality, feature, stamp,
+                             tuple(dict.fromkeys([*flags, "carried_evidence"])),
+                             features=features, feature_at=feature_at)
         if freshness == "reset":
             flags.append("counter_reset")
             self._history[link].clear()
             self._diffs[link].clear()
+            self._evidence.pop(link, None)
 
         if quality < 0.5:
             flags.extend(("high_link_error_rate", "low_data_quality"))
@@ -579,6 +611,7 @@ class LinkProcessor:
             diffs.clear()
             self._empty_features.pop(link, None)
             self._divergence_samples.pop(link, None)
+            self._evidence.pop(link, None)
             flags.append("signal_unit_changed")
         self._units[link] = unit
         signature = _topology_signature(meta)
@@ -590,6 +623,7 @@ class LinkProcessor:
                 diffs.clear()
                 self._empty_features.pop(link, None)
                 self._divergence_samples.pop(link, None)
+                self._evidence.pop(link, None)
                 flags.append("topology_changed")
                 self._topology[link] = signature
                 # The measured radio path just changed, so no feature from
@@ -671,9 +705,19 @@ class LinkProcessor:
         if admitted:
             baseline.append(value)
 
+        # The feature describes the *frame*, not the poll: when the neighbor
+        # row reports how old that frame is, the evidence timestamp is the
+        # frame's receipt time so freshness decay measures true measurement
+        # age rather than time since we happened to poll.
+        frame_age = _finite(meta.get("age_seconds"))
+        frame_at = (stamp - timedelta(seconds=frame_age)
+                    if frame_age is not None and frame_age >= 0 else stamp)
+        if combined is not None:
+            self._evidence[link] = (combined, tuple(feature_items), frame_at)
         return LinkState(link, len(history), center, spread, value, deviation, quality,
                          combined, stamp, tuple(dict.fromkeys(flags)),
-                         features=tuple(feature_items))
+                         features=tuple(feature_items),
+                         feature_at=frame_at if combined is not None else None)
 
 
 def _weight(x: object) -> float:
@@ -684,8 +728,39 @@ def _weight(x: object) -> float:
     return min(1.0, max(0.0, value)) if isfinite(value) else 1.0
 
 
-def _link_evidence_raws(states: Iterable[LinkState]) -> dict[str, float]:
-    """Newest raw evidence (feature * quality) per link, capped at 0.95."""
+def _evidence_freshness_weight(state: LinkState,
+                               tuning: AggregateTuning) -> float:
+    """Decay weight for a link's evidence based on its frame age.
+
+    ``1.0`` while the underlying frame is fresh (or ``feature_at`` is
+    unknown), linear decay to ``0.0`` at ``evidence_max_age_seconds``.
+    """
+    fresh = min(tuning.evidence_fresh_seconds, tuning.evidence_max_age_seconds)
+    span = tuning.evidence_max_age_seconds - fresh
+    if state.feature_at is None or state.updated_at is None:
+        return 1.0
+    try:
+        age = (state.updated_at - state.feature_at).total_seconds()
+    except TypeError:
+        return 1.0
+    if age <= fresh:
+        return 1.0
+    if span <= 0 or age > tuning.evidence_max_age_seconds:
+        return 0.0
+    return (tuning.evidence_max_age_seconds - age) / span
+
+
+def _link_evidence_raws(states: Iterable[LinkState],
+                        tuning: AggregateTuning | None = None) -> dict[str, float]:
+    """Newest raw evidence (feature * quality) per link, capped at 0.95.
+
+    A feature describes the frame that produced it, so evidence is weighted
+    by ``updated_at - feature_at``: full weight until
+    ``evidence_fresh_seconds``, linear decay to ``evidence_max_age_seconds``,
+    then the link is omitted entirely — an expired link is not coverage.
+    ``feature_at=None`` (or an uncomputable age) is treated as fresh.
+    """
+    t = tuning or AggregateTuning()
     newest: dict[str, LinkState] = {}
     for state in states:
         stamp = state.updated_at
@@ -700,7 +775,9 @@ def _link_evidence_raws(states: Iterable[LinkState]) -> dict[str, float]:
         if (feature is None or quality is None
                 or not 0 <= feature <= 1 or not 0 < quality <= 1):
             continue
-        raws[state.link_id] = min(0.95, feature * quality)
+        raw = min(0.95, feature * quality) * _evidence_freshness_weight(state, t)
+        if raw > 0:
+            raws[state.link_id] = raw
     return raws
 
 
@@ -769,6 +846,9 @@ def group_link_paths(
         feature = (sum(feats) / len(feats)) if feats else None
         quality = (sum(quals) / len(quals)) if quals else 0.0
         newest = max(group, key=lambda s: s.updated_at or datetime.min.replace(tzinfo=timezone.utc))
+        feature_ats = [s.feature_at for s in group if s.feature_at is not None]
+        # A path is only as fresh as its stalest direction.
+        feature_at = min(feature_ats) if feature_ats else None
         baselines = [s.baseline for s in group if s.baseline is not None]
         mads = [s.median_absolute_deviation for s in group
                 if s.median_absolute_deviation is not None]
@@ -778,7 +858,8 @@ def group_link_paths(
             path_id, sum(s.sample_count for s in group),
             median(baselines) if baselines else None,
             median(mads) if mads else None,
-            newest.latest_value, None, quality, feature, newest.updated_at, flags))
+            newest.latest_value, None, quality, feature, newest.updated_at, flags,
+            feature_at=feature_at))
         members[path_id] = ids
     return path_states, members
 
@@ -791,7 +872,7 @@ def aggregate_links(states: Iterable[LinkState], link_rooms: dict[str, str],
     t = tuning or AggregateTuning()
     states = list(states)
     path_states, members = group_link_paths(states, link_endpoints)
-    raws = _link_evidence_raws(path_states)
+    raws = _link_evidence_raws(path_states, t)
     grouped: dict[str, list[LinkState]] = defaultdict(list)
     extras, weights = link_extra_rooms or {}, link_weights or {}
     for link in path_states:
@@ -841,7 +922,10 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
         weight = _weight(weights.get(state.link_id, 1))
         if feature is None or quality is None or not 0 <= feature <= 1 or not 0 < quality <= 1 or weight == 0:
             continue
-        raw = min(0.95, feature * quality)
+        freshness = _evidence_freshness_weight(state, t)
+        if freshness <= 0:
+            continue
+        raw = min(0.95, feature * quality) * freshness
         if raw_adjustments is not None:
             adjusted = _finite(raw_adjustments.get(state.link_id))
             if adjusted is not None:

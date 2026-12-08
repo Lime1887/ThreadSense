@@ -1559,7 +1559,9 @@ class ThreadsensePanel extends HTMLElement {
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: raw export failed", err);
-      this._setSettingsStatus(false, "Export fehlgeschlagen — Details in der Browser-Konsole.");
+      const detail = err && err.message ? ` (${err.message})` : "";
+      this._setSettingsStatus(false,
+        `Export fehlgeschlagen${detail} — Details in der Browser-Konsole.`);
     } finally {
       this._exporting = false;
       this._render();

@@ -197,7 +197,7 @@ def test_stale_duplicate_and_weak_samples_do_not_enter_link_stats():
         return parse_neighbor_table("s", [row],
                                     timestamp=NOW + timedelta(seconds=i))[0]
 
-    assert proc.add(observation(0, -20, Age=130)).feature is None
+    assert proc.add(observation(0, -75, Age=130)).feature is None
     assert proc.tracked_links == 0
     # The first fresh sample only seeds the baseline; features start once
     # the link has enough admitted values (no evidence while learning).
@@ -205,8 +205,8 @@ def test_stale_duplicate_and_weak_samples_do_not_enter_link_stats():
     warm = proc.add(observation(2, -60))
     assert warm.feature == pytest.approx(0.0, abs=0.05)
     # A same-timestamp re-poll is a duplicate and never enters the stats.
-    assert proc.add(observation(2, -10)).feature is None
-    assert proc.add(observation(3, -10, FrameErrorRate=80)).feature is None
+    assert proc.add(observation(2, -65)).feature is None
+    assert proc.add(observation(3, -65, FrameErrorRate=80)).feature is None
     healthy = proc.add(observation(4, -60))
     assert (healthy.sample_count, healthy.baseline) == (3, -60)
     assert healthy.feature == pytest.approx(0.0, abs=0.05)

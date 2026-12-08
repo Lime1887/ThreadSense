@@ -15,8 +15,14 @@ from math import erfc, exp, isfinite, log, pi, sqrt
 from statistics import median
 from typing import Any
 
-MODEL_VERSION = "room-presence-v12"
+MODEL_VERSION = "room-presence-v13"
 DEFAULT_BASELINE_WINDOW = 120
+# Room decision smoothing (v13): the candidate label, likelihood score,
+# baseline percentile and last_eval are computed on the median of the last
+# DECISION_WINDOW eligible raw aggregates, not the single latest poll.
+# Baseline capture, learn_*/adapt and the calibration buffer keep receiving
+# raw per-poll values; the window is cleared on every recalibration path.
+DECISION_WINDOW = 5
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
 DEFAULT_STALE_AFTER = 10
@@ -165,6 +171,9 @@ class RoomPresenceModel:
     last_reason: str = "init"
     _baseline: deque[float] = field(init=False, repr=False)
     _occupied: deque[float] = field(init=False, repr=False)
+    # Raw per-poll aggregates feeding the decision path only; never
+    # persisted and never an input to baseline/occupied learning.
+    _decision_window: deque[float] = field(init=False, repr=False)
     # Parallel to ``_occupied``: "active" | "quiet" per sample. Same maxlen
     # and append points, so maxlen eviction stays in sync automatically.
     _occupied_kinds: deque[str] = field(init=False, repr=False)
@@ -211,6 +220,7 @@ class RoomPresenceModel:
             raise ValueError("threshold must be strictly between 0 and 1")
         self._baseline = deque(maxlen=self.baseline_window)
         self._occupied = deque(maxlen=self.baseline_window)
+        self._decision_window = deque(maxlen=DECISION_WINDOW)
         self._occupied_kinds = deque(maxlen=self.baseline_window)
         self._capture_buffer = deque(maxlen=self.baseline_window)
         self.state = "learning"
@@ -282,6 +292,7 @@ class RoomPresenceModel:
         self._on_streak = 0
         self._clear_since = None
         self.last_eval = None
+        self._decision_window.clear()
 
     def reset(self) -> None:
         self._baseline.clear()
@@ -628,6 +639,7 @@ class RoomPresenceModel:
             self.last_reason = "recovered_eligible_samples"
         self.state = "ready"
         link_count = len(pairs) if pairs is not None else None
+        self._decision_window.append(sample)
         return self._score(sample, link_count=link_count, now=moment)
 
     def _capture_link_sample(self, pairs: Iterable[tuple[str, float]] | None) -> None:
@@ -705,6 +717,10 @@ class RoomPresenceModel:
 
     def _score(self, value: float, *, link_count: int | None = None,
                now: datetime | None = None) -> dict:
+        # The decision runs on the median of the recent eligible window so a
+        # single-poll spike cannot flip the label; ``value`` stays the raw
+        # sample for last_eval diagnostics.
+        decision_value = median(self._decision_window)
         center, mad = _stats(self._baseline)
         scale = max(MIN_SCORE_SCALE, MAD_SCALE * mad)
         boundary = center + max(MIN_EFFECT, EMPTY_MARGIN_SIGMAS * MAD_SCALE * mad)
@@ -743,10 +759,10 @@ class RoomPresenceModel:
         # likelihoods are exposed for Bayes-style fusion (e.g. Area Occupancy
         # Detection) — they are densities under each hypothesis, not
         # posteriors.
-        likelihood_empty, _p0_empty, exceedance = self._two_part(self._baseline, value)
+        likelihood_empty, _p0_empty, exceedance = self._two_part(self._baseline, decision_value)
         likelihood_occupied: float | None = None
         if reference == "usable":
-            likelihood_occupied, _p0_occ, _ = self._two_part(self._occupied, value)
+            likelihood_occupied, _p0_occ, _ = self._two_part(self._occupied, decision_value)
             lr = ((likelihood_occupied + DENSITY_EPS)
                   / (likelihood_empty + DENSITY_EPS))
             lr = min(1e4, max(1e-4, lr))
@@ -756,8 +772,8 @@ class RoomPresenceModel:
         # Safeguard: rooms without occupied reference should be cautious about "occupied" labels.
         # Only suppress moderate scores (<0.8) to avoid false positives; allow high scores to pass.
         no_occupied_ref = reference == "missing"
-        rank = _rank(self._baseline, value)
-        margin = value - boundary
+        rank = _rank(self._baseline, decision_value)
+        margin = decision_value - boundary
         candidate = "occupied" if margin >= 0 else "clear"
         # Apply safeguard: suppress "occupied" label for rooms without occupied reference
         # only for moderate scores. High scores (>0.8) indicate strong evidence and should pass.
@@ -770,10 +786,11 @@ class RoomPresenceModel:
         else:
             label = self._apply_label_hysteresis(candidate, now or datetime.now(UTC))
         self.last_eval = {
-            "value": round(value, 4), "baseline_median": round(center, 4),
+            "value": round(decision_value, 4), "raw_value": round(value, 4),
+            "baseline_median": round(center, 4),
             "baseline_spread": round(mad, 4), "baseline_percentile": round(rank * 100, 1),
             "occupied_median": occupied_center,
-            "occupied_percentile": round(_rank(self._occupied, value) * 100, 1) if self.occupied_reference_ready else None,
+            "occupied_percentile": round(_rank(self._occupied, decision_value) * 100, 1) if self.occupied_reference_ready else None,
             "reference_separation": round(separation, 3) if separation is not None else None,
             "occupied_reference_status": reference, "decision_boundary": round(boundary, 4),
             "likelihood_empty": round(likelihood_empty, 6),

@@ -1,6 +1,9 @@
 from datetime import datetime, timezone
 
 from collectors.thread_diagnostics import diagnostic_capability_summary, parse_neighbor_table
+from custom_components.threadsense.collectors.matter import neighbor_row_from_struct
+from custom_components.threadsense.core.thread_diagnostics import (
+    RSSI_PLAUSIBLE_MAX_DBM, row_from_mapping, rssi_dbm)
 
 
 def test_parser_keeps_real_diagnostic_fields_and_pseudonymizes_neighbor():
@@ -68,6 +71,43 @@ def test_parser_treats_zero_rssi_as_missing_sentinel():
     # AverageRssi 0.0 is dropped too; the row survives on its LQI value.
     assert samples[1].rssi_dbm is None and samples[1].lqi == 120
     assert "rssi_sentinel_dropped" in samples[1].quality_flags
+
+
+def test_rssi_dbm_drops_implausibly_strong_values_as_sentinels():
+    # Boundary is inclusive: values >= RSSI_PLAUSIBLE_MAX_DBM (-25.0) are
+    # firmware artifacts — no Thread link measures that strong.
+    assert RSSI_PLAUSIBLE_MAX_DBM == -25.0
+    assert rssi_dbm(-14) == (None, True)
+    assert rssi_dbm(-25) == (None, True)
+    assert rssi_dbm(-24.9) == (None, True)
+    assert rssi_dbm(-25.1) == (-25.1, False)
+    assert rssi_dbm(-60) == (-60.0, False)
+    # Out-of-range values still return (None, False) — not sentinel drops.
+    assert rssi_dbm(30) == (None, False)
+    assert rssi_dbm(None) == (None, False)
+
+
+def test_row_from_mapping_drops_implausible_average_rssi():
+    row = row_from_mapping({"ExtAddress": "0011223344556677",
+                            "AverageRssi": -14, "LastRssi": -60})
+    assert row is not None
+    assert row.rssi_avg_dbm is None
+    assert row.rssi_last_dbm == -60
+    assert row.rssi_sentinel_dropped is True
+
+
+def test_neighbor_row_from_struct_drops_implausible_rssi_tags():
+    # Matter Server cache form: struct fields keyed by numeric tag as
+    # strings; tag 6 = averageRssi, tag 7 = lastRssi.
+    row = neighbor_row_from_struct({"0": 0x1122334455667788, "6": -17, "7": -60})
+    assert row is not None
+    assert row.rssi_avg_dbm is None
+    assert row.rssi_last_dbm == -60
+    assert row.rssi_sentinel_dropped is True
+    plausible = neighbor_row_from_struct({"0": 9, "6": -70, "7": -60})
+    assert plausible is not None
+    assert plausible.rssi_avg_dbm == -70 and plausible.rssi_last_dbm == -60
+    assert plausible.rssi_sentinel_dropped is False
 
 
 def test_coverage_summary_does_not_claim_sensing_readiness_from_counts():

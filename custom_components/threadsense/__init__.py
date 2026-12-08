@@ -173,9 +173,17 @@ async def _async_register_panel(hass: HomeAssistant) -> None:
         # debug data and rotated, but still worth deleting when done.
         export_dir = hass.config.path(EXPORT_DIR_NAME)
         os.makedirs(export_dir, exist_ok=True)
-        from homeassistant.components.http import StaticPathConfig
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig(EXPORT_URL_BASE, export_dir, cache_headers=False)])
+        try:
+            from homeassistant.components.http import StaticPathConfig
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(EXPORT_URL_BASE, export_dir,
+                                  cache_headers=False)])
+        except AttributeError:
+            # ``async_register_static_paths`` is newer; older releases only
+            # have the blocking ``register_static_path`` (deprecated but
+            # functional until it is removed).
+            hass.http.register_static_path(
+                EXPORT_URL_BASE, export_dir, cache_headers=False)
     except Exception:
         _LOGGER.warning("ThreadSense export path registration failed",
                         exc_info=True)

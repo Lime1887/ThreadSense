@@ -23,6 +23,7 @@
 - Thread devices and Matter entities do not generically expose per-packet CSI or a complete high-rate mesh link matrix to this integration. Some existing devices expose standardized per-neighbor diagnostic values.
 - A border router forwards network traffic; availability of a REST interface depends on build/platform options. Network diagnostics, when exposed, are not automatically a suitable sensing stream.
 - Ordinary RSSI is affected by multipath, body orientation, device placement, channel, power, doors, furniture, HVAC and other sources. It can indicate a change without identifying its cause.
+- Some firmware report implausible RSSI values (observed -14/-17 dBm averages on real links); values at or above -25 dBm are dropped as artifacts rather than treated as measurements, which can leave a link without any usable signal.
 - CSI and standardized WLAN sensing can provide richer measurements but need compatible radios, firmware and an accessible API. IEEE 802.11bf-2025 does not guarantee that a consumer router exposes data to Home Assistant.
 - Room attribution needs several spatially useful links and a known layout. Room height alone cannot provide localization. Exact x/y/z tracking and multiple people separation are not supported goals.
 - The only intended output is per-area presence. Person identity, count and activity classes are out of scope.
