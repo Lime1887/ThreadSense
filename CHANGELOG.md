@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Away mode no longer switches on too easily: the optional away entity now requires the absence state to persist for about 30 seconds before activating, so brief tracker flaps cannot start baseline learning, and `binary_sensor` entities are no longer accepted because their `off` state ("no detection") is normal while people are home.
+  The sidebar panel also keeps open detail sections and input focus across its periodic refresh and fits narrow sidebar widths better.
 - Reworked the radio-sensing pipeline end to end: neighbor rows now come from typed per-source adapters with canonical ExtAddresses, RSSI sentinel filtering and frame-counter freshness gating, so features are only computed from newly received frames.
   Per-link features (attenuation, motion, enhancement, persistence, divergence) are calibrated against each link's own empty distribution and aggregated per physical path with leave-room-out common-mode rejection; rooms emit evidence only and `RoomPresenceModel` alone decides occupancy via a null-inflated likelihood score, AUC-based link weights and asymmetric hysteresis.
   The presence model version is now `room-presence-v12`, which discards stored baselines on upgrade because earlier ones may be contaminated.
