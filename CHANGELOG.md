@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix `scripts/record_session.py` failing at export time (the JSONL file was pre-fetched through a JSON parser) and stop `tools/otbr_neighbor_feed.py` from reporting a missing neighbor age as `0`, which claimed a fresh link; includes minor lint cleanups.
 - Self-calibration: optional HA calibration sources (home presence, alarm, per-room motion/quiet/door sensors) let ThreadSense learn empty and occupied room baselines through a delayed-commit quarantine, with manual `threadsense.mark_room_empty` / `mark_room_occupied` labels and per-room calibration diagnostics.
 - Sidebar panel redesign: header summary chips (belegt/frei/unbekannt counts, data quality, last update), per-room score-trend chart colored by presence label with occupancy threshold, occupancy timeline strip, decision-space meter, metric tiles, top-link weight bars, live capture progress bars, attention-first room sorting and a toggle switch for away mode — all still reading only existing entities, with trend history kept in a transient client-side buffer.
 - Calibration captures no longer stall for the full hour when a room link disappears mid-session: links that are dropped entirely are now excluded from the link-coverage requirement instead of counting as permanently uncovered.
