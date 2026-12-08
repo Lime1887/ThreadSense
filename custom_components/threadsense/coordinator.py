@@ -413,15 +413,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for unsub in self._labeler_unsubs:
             try:
                 unsub()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.debug("calibration unsubscribe failed", exc_info=True)
         self._labeler_unsubs.clear()
 
     def mark_room_label(self, room_id: str, label: str,
                         duration: timedelta) -> None:
         """Manual room label behind the mark_room_* services."""
-        self._labeler.mark_room(room_id, label, at=dt_util.utcnow(),
-                                duration=duration)
+        # Service callers pass display-ish ids; the labeler keys rooms by
+        # the normalized id used everywhere else, so normalize here or the
+        # label would silently never match.
+        self._labeler.mark_room(normalize_room_id(room_id), label,
+                                at=dt_util.utcnow(), duration=duration)
 
     def _buffer_for(self, room_id: str) -> QuarantineBuffer:
         buffer = self._buffers.get(room_id)
