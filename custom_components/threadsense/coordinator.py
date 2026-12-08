@@ -76,6 +76,11 @@ MODEL_SAVE_INTERVAL = 30.0
 # so it cannot grow without limit; at ~200 links per poll this covers roughly
 # one to two hours of Matter polling.
 RAW_EXPORT_MAX_RECORDS = 100_000
+# The away entity must report an absence state continuously for this long
+# before it may switch away mode on. Brief tracker flaps (GPS drift,
+# reconnects, zone handovers) then cannot toggle baseline learning; a
+# non-absence state still switches the entity half off immediately.
+AWAY_ENTITY_DEBOUNCE_SECONDS = 30.0
 
 
 def _jsonable(value):
@@ -209,6 +214,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._away_manual = False
         self._away_entity = False
         self._away_entity_id = ""
+        # Monotonic timestamp of the first consecutive absence report from
+        # the away entity; the debounce window in _sync_away_entity.
+        self._away_entity_absent_since: float | None = None
         # Last reported label per room, for transition logging.
         self._last_room_labels: dict[str, str] = {}
         # Bounded ring buffer of raw per-link samples, filled only while the
@@ -449,10 +457,19 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                      len(self.room_models))
 
     # Entity states that count as an absence declaration for the optional
-    # away entity: person/device_tracker "not_home"/"away", binary_sensor
-    # and switch "off". Unknown/unavailable deliberately do not qualify —
-    # a missing state is not evidence of an empty home.
-    _AWAY_ENTITY_STATES = frozenset({"off", "not_home", "away"})
+    # away entity, resolved per domain: person/device_tracker report
+    # "not_home"/"away", while a user-defined switch or input_boolean helper
+    # declares emptiness via "off". binary_sensor is deliberately absent:
+    # its "off" state means "no detection" (motion stopped, door closed),
+    # which is the normal state while people are home — it is not evidence
+    # of an empty home and must never declare away mode. Unknown and
+    # unavailable states never qualify either.
+    _AWAY_ENTITY_ABSENCE_STATES = {
+        "person": frozenset({"not_home", "away"}),
+        "device_tracker": frozenset({"not_home", "away"}),
+        "switch": frozenset({"off"}),
+        "input_boolean": frozenset({"off"}),
+    }
 
     def _sync_away_entity(self) -> None:
         """Drive the entity half of away mode from the configured option.
@@ -461,10 +478,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         OR-ed declaration source next to the manual switch: it can switch
         away mode on but never revoke a manual 'on'. Changing the option
         clears the entity flag so a stale entity cannot keep the mode alive.
+        Activation is debounced: the absence state must persist for
+        AWAY_ENTITY_DEBOUNCE_SECONDS so a single flap cannot start learning;
+        any non-absence state clears the entity flag on the next poll.
         """
         entity_id = str(entry_value(self.entry, CONF_AWAY_ENTITY, "") or "").strip()
         if entity_id != self._away_entity_id:
             self._away_entity_id = entity_id
+            self._away_entity_absent_since = None
             if self._away_entity:
                 self._away_entity = False
                 _LOGGER.info("away entity option changed to %r; entity flag cleared",
@@ -474,12 +495,26 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return
         state = self.hass.states.get(entity_id)
         if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            # A missing state is not evidence either way; it does, however,
+            # break the debounce streak so re-appearing absence must be
+            # confirmed again from scratch.
+            self._away_entity_absent_since = None
             return
-        away = state.state.strip().lower() in self._AWAY_ENTITY_STATES
-        if away != self._away_entity:
-            self._away_entity = away
+        domain = entity_id.split(".", 1)[0]
+        absence_states = self._AWAY_ENTITY_ABSENCE_STATES.get(domain, frozenset())
+        absent = state.state.strip().lower() in absence_states
+        if absent:
+            if self._away_entity_absent_since is None:
+                self._away_entity_absent_since = time.monotonic()
+            confirmed = (time.monotonic() - self._away_entity_absent_since
+                         >= AWAY_ENTITY_DEBOUNCE_SECONDS)
+        else:
+            self._away_entity_absent_since = None
+            confirmed = False
+        if confirmed != self._away_entity:
+            self._away_entity = confirmed
             _LOGGER.info("away entity %s reports %r -> entity away flag %s",
-                         entity_id, state.state, away)
+                         entity_id, state.state, confirmed)
             self._apply_away_mode()
 
     def request_baseline_capture(self, room_id: str, kind: str = "empty") -> None:

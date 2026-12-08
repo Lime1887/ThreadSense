@@ -166,13 +166,14 @@ _ADAPTIVE_BASELINE_HINT = (
 
 _AWAY_ENTITY_HINT = (
     "Optional entity that declares 'home empty' for away mode — e.g. a "
-    "person entity reporting not_home, a motion/occupancy binary_sensor "
-    "that is off, or a device_tracker away from home. While it reports an "
-    "absence state (off / not_home / away), away mode switches on "
-    "automatically and every room keeps learning its empty baseline. It "
-    "only adds the declaration; it never turns away mode off by itself "
-    "while the manual switch is on. Unknown or unavailable states change "
-    "nothing. Leave empty to control away mode only via the switch."
+    "person or device_tracker entity reporting not_home/away, or a dedicated "
+    "switch/input_boolean helper that is off while nobody is home. The "
+    "absence must persist for about 30 seconds before away mode switches on, "
+    "so brief tracker flaps cannot trigger it. It only adds the declaration; "
+    "it never turns away mode off by itself while the manual switch is on. "
+    "Unknown or unavailable states change nothing. Binary sensors are not "
+    "accepted: their 'off' state means 'no detection', not an empty home. "
+    "Leave empty to control away mode only via the switch."
 )
 
 _RECORD_RAW_HINT = (
@@ -182,10 +183,11 @@ _RECORD_RAW_HINT = (
     "Nothing is sent anywhere; turn off when done."
 )
 
-# Domains whose 'off'/'not_home'/'away' states the coordinator treats as an
-# absence declaration for the away entity option.
-_AWAY_ENTITY_DOMAINS = ["person", "device_tracker", "binary_sensor",
-                        "switch", "input_boolean"]
+# Domains whose absence states the coordinator treats as an 'home empty'
+# declaration for the away entity option. binary_sensor is intentionally
+# excluded: 'off' only means the sensor detects nothing, which is normal
+# while people are home.
+_AWAY_ENTITY_DOMAINS = ["person", "device_tracker", "switch", "input_boolean"]
 
 
 def _opt(key, default):

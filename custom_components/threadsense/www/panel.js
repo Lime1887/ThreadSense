@@ -144,8 +144,8 @@ function reliabilityBar(reliability) {
   </div>`;
 }
 
-function reliabilityDetails(reliability) {
-  return `<details class="reliability-details">
+function reliabilityDetails(reliability, detailKey) {
+  return `<details class="reliability-details"${detailKey ? ` data-detail="${esc(detailKey)}"` : ""}>
     <summary>Zuverlässigkeits-Analyse</summary>
     <div class="reliability-factors">
       ${reliability.factors.map(f => `
@@ -543,11 +543,11 @@ function roomCard(hass, room, roomId) {
     ${scoreHtml}
     ${reliabilityBar(reliability)}
     <p class="guide">${esc(guide)}</p>
-    ${explanation ? `<details class="explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono">${esc(explanation)}</p></details>` : ""}
+    ${explanation ? `<details class="explanation" data-detail="${esc(roomId)}:explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono">${esc(explanation)}</p></details>` : ""}
     ${ev ? `<p class="evidence">${esc(ev)}</p>` : ""}
     <p class="meta">${esc(details)}</p>
-    ${topLinks ? `<details class="tech"><summary>Stärkste Links</summary><p class="mono">${topLinks}</p></details>` : ""}
-    ${reliabilityDetails(reliability)}
+    ${topLinks ? `<details class="tech" data-detail="${esc(roomId)}:links"><summary>Stärkste Links</summary><p class="mono">${topLinks}</p></details>` : ""}
+    ${reliabilityDetails(reliability, `${roomId}:reliability`)}
     <div class="actions">${buttonHtml}</div>
   </section>`;
 }
@@ -644,7 +644,7 @@ function settingsCard(quality, draft, status, saving) {
       <div class="settings-section">
         <h3>Kontext</h3>
         <div class="fields">
-          <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder binary_sensor.y)</span></span>
+          <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder switch.y)</span></span>
             <input type="text" data-setting="away_entity" value="${esc(awayEntity)}"
               placeholder="person.max"></label>
           ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
@@ -813,8 +813,40 @@ class ThreadsensePanel extends HTMLElement {
     }
   }
 
+  // The panel re-renders its whole shadow DOM every 5 s. Without this,
+  // every refresh would collapse open <details> sections and drop the
+  // keyboard focus/caret out of the settings inputs — which is what made
+  // the sidebar view look like it "folded up" on its own.
+  _captureUiState() {
+    const open = new Set();
+    this.shadowRoot.querySelectorAll("details[data-detail][open]")
+      .forEach((d) => open.add(d.dataset.detail));
+    const active = this.shadowRoot.activeElement;
+    let focus = null;
+    if (active && active.dataset && active.dataset.setting !== undefined) {
+      focus = { key: active.dataset.setting,
+                start: active.selectionStart, end: active.selectionEnd };
+    }
+    return { open, focus };
+  }
+
+  _restoreUiState(ui) {
+    if (!ui) return;
+    this.shadowRoot.querySelectorAll("details[data-detail]").forEach((d) => {
+      if (ui.open.has(d.dataset.detail)) d.open = true;
+    });
+    if (ui.focus) {
+      const el = this.shadowRoot.querySelector(`[data-setting="${ui.focus.key}"]`);
+      if (el) {
+        el.focus({ preventScroll: true });
+        try { el.setSelectionRange(ui.focus.start, ui.focus.end); } catch { /* not selectable */ }
+      }
+    }
+  }
+
   _render() {
     if (!this._hass) return;
+    const ui = this._captureUiState();
     const { rooms, quality, away } = entitiesByRoom(this._hass);
     const roomIds = [...rooms.keys()].sort((a, b) =>
       roomLabel(rooms.get(a), a).localeCompare(roomLabel(rooms.get(b), b)));
@@ -903,7 +935,7 @@ class ThreadsensePanel extends HTMLElement {
         .warn-text { color: var(--warning-color, #ef6c00); }
         .empty { color: var(--secondary-text-color, #999); padding: 24px; text-align: center; }
         .settings-grid {
-          display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+          display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
           gap: 16px; margin: 16px 0;
         }
         .settings-section {
@@ -920,6 +952,16 @@ class ThreadsensePanel extends HTMLElement {
         .field.check { display: flex; align-items: center; gap: 8px; }
         .field.check > span { margin: 0; }
         .meta-inline { font-size: 0.8rem; color: var(--secondary-text-color, #999); }
+        /* Sidebar widths (~300 px content): shrink the gauge and tighten
+           spacing so cards do not overflow or wrap awkwardly. */
+        @media (max-width: 560px) {
+          :host { padding: 12px; }
+          .card { padding: 12px; }
+          .score-display { gap: 10px; }
+          .gauge { width: 72px; height: 72px; }
+          .score-num { font-size: 1.3rem; }
+          .reliability-bar { height: 20px; }
+        }
       </style>
       <h1>ThreadSense</h1>
       <p class="sub">Kalibrierung und Status der bereichsbezogenen Belegungs-Erkennung.</p>
@@ -930,6 +972,7 @@ class ThreadsensePanel extends HTMLElement {
         ${qualityCard(quality)}
         ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
       </div>`;
+    this._restoreUiState(ui);
   }
 }
 

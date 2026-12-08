@@ -1,4 +1,5 @@
 """Home Assistant-facing integration checks that do not need a live HA instance."""
+import time
 from ipaddress import IPv4Address
 from types import SimpleNamespace
 
@@ -11,7 +12,10 @@ from custom_components.threadsense.config_flow import (
     ThreadSenseConfigFlow,
     ThreadSenseOptionsFlow,
 )
-from custom_components.threadsense.coordinator import ThreadSenseCoordinator
+from custom_components.threadsense.coordinator import (
+    AWAY_ENTITY_DEBOUNCE_SECONDS,
+    ThreadSenseCoordinator,
+)
 from custom_components.threadsense.core.model import MODEL_VERSION
 from custom_components.threadsense.core.samples import RoomState
 from custom_components.threadsense.sensor import ThreadSenseRoomStateSensor
@@ -44,6 +48,12 @@ def _coordinator(hass, entry):
     coordinator = ThreadSenseCoordinator(hass, entry)
     coordinator._models_loaded = True
     return coordinator
+
+
+def _away_entity_confirmed(coordinator):
+    """Fast-forward the away-entity debounce as if absence persisted."""
+    coordinator._away_entity_absent_since = (
+        time.monotonic() - AWAY_ENTITY_DEBOUNCE_SECONDS - 1)
 
 
 async def test_removed_simulator_source_reports_unavailable(tmp_path):
@@ -694,8 +704,12 @@ async def test_away_entity_option_drives_away_mode(tmp_path):
     coordinator._sync_away_entity()
     assert coordinator.away_mode is False
 
-    # Absence state switches the entity half on.
+    # Absence state switches the entity half on — but only after the
+    # debounce window; a single poll must not activate away mode.
     hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    _away_entity_confirmed(coordinator)
     coordinator._sync_away_entity()
     assert coordinator.away_mode is True
     assert coordinator._away_entity is True
@@ -731,10 +745,71 @@ async def test_away_entity_option_change_clears_stale_flag(tmp_path):
     coordinator = _coordinator(hass, entry)
     hass.states.async_set("person.max", "not_home")
     coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
     assert coordinator.away_mode is True
 
     # Clearing the option must not leave the entity flag holding the mode on.
     entry.options = {}
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+
+async def test_away_entity_debounce_resets_on_presence_flap(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "person.max"})
+    coordinator = _coordinator(hass, entry)
+
+    # Repeated short absences never accumulate into an activation.
+    for _ in range(3):
+        hass.states.async_set("person.max", "not_home")
+        coordinator._sync_away_entity()
+        hass.states.async_set("person.max", "home")
+        coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    assert coordinator._away_entity is False
+
+    # Unknown/unavailable breaks the streak as well.
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    hass.states.async_set("person.max", "unavailable")
+    coordinator._sync_away_entity()
+    hass.states.async_set("person.max", "not_home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+
+async def test_away_entity_binary_sensor_off_is_not_absence(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "binary_sensor.motion"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("binary_sensor.motion", "off")
+
+    coordinator._sync_away_entity()
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+
+    # 'off' only means "no motion detected" — normal while people are home.
+    assert coordinator._away_entity is False
+    assert coordinator.away_mode is False
+
+
+async def test_away_entity_switch_off_declares_after_debounce(tmp_path):
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "switch.nobody_home"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("switch.nobody_home", "off")
+
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+    hass.states.async_set("switch.nobody_home", "on")
     coordinator._sync_away_entity()
     assert coordinator.away_mode is False
 
