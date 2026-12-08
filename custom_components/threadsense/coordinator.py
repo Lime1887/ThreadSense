@@ -730,19 +730,19 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                      len(self.room_models))
 
     # Entity states that count as an absence declaration for the optional
-    # away entity, resolved per domain: person/device_tracker report
-    # "not_home"/"away", while a user-defined switch or input_boolean helper
-    # declares emptiness via "off". binary_sensor is deliberately absent:
-    # its "off" state means "no detection" (motion stopped, door closed),
-    # which is the normal state while people are home — it is not evidence
-    # of an empty home and must never declare away mode. Unknown and
-    # unavailable states never qualify either.
+    # away entity. person/device_tracker are handled separately below: any
+    # valid state other than "home" (zone names like "Arbeit", "not_home")
+    # is an absence, matching the calibration labeler. For user-defined
+    # switch/input_boolean helpers "off" declares emptiness. binary_sensor
+    # is deliberately absent: its "off" state means "no detection" (motion
+    # stopped, door closed), which is the normal state while people are
+    # home — it is not evidence of an empty home and must never declare
+    # away mode. Unknown and unavailable states never qualify either.
     _AWAY_ENTITY_ABSENCE_STATES = {
-        "person": frozenset({"not_home", "away"}),
-        "device_tracker": frozenset({"not_home", "away"}),
         "switch": frozenset({"off"}),
         "input_boolean": frozenset({"off"}),
     }
+    _AWAY_PRESENCE_DOMAINS = frozenset({"person", "device_tracker"})
 
     def _sync_away_entity(self) -> None:
         """Drive the entity half of away mode from the configured option.
@@ -774,8 +774,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._away_entity_absent_since = None
             return
         domain = entity_id.split(".", 1)[0]
-        absence_states = self._AWAY_ENTITY_ABSENCE_STATES.get(domain, frozenset())
-        absent = state.state.strip().lower() in absence_states
+        norm = state.state.strip().lower()
+        if domain in self._AWAY_PRESENCE_DOMAINS:
+            absent = norm != "home"
+        else:
+            absent = norm in self._AWAY_ENTITY_ABSENCE_STATES.get(
+                domain, frozenset())
         if absent:
             if self._away_entity_absent_since is None:
                 self._away_entity_absent_since = time.monotonic()

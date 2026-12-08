@@ -809,6 +809,38 @@ async def test_away_entity_binary_sensor_off_is_not_absence(tmp_path):
     assert coordinator.away_mode is False
 
 
+async def test_away_entity_zone_names_count_as_absence(tmp_path):
+    """person/device_tracker zone states (e.g. 'Arbeit') are absences.
+
+    Same rule as the calibration labeler: any valid state other than
+    'home' means the person is not home.
+    """
+    hass = HomeAssistant(str(tmp_path))
+    entry = _entry(options={"away_entity": "device_tracker.phone"})
+    coordinator = _coordinator(hass, entry)
+    hass.states.async_set("device_tracker.phone", "home")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+
+    hass.states.async_set("device_tracker.phone", "Arbeit")
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is False
+    _away_entity_confirmed(coordinator)
+    coordinator._sync_away_entity()
+    assert coordinator.away_mode is True
+
+    # A person entity reporting a zone name behaves identically.
+    entry2 = _entry(options={"away_entity": "person.max"})
+    coordinator2 = _coordinator(hass, entry2)
+    hass.states.async_set("person.max", "home")
+    coordinator2._sync_away_entity()
+    hass.states.async_set("person.max", "not_home")
+    coordinator2._sync_away_entity()
+    _away_entity_confirmed(coordinator2)
+    coordinator2._sync_away_entity()
+    assert coordinator2.away_mode is True
+
+
 async def test_away_entity_switch_off_declares_after_debounce(tmp_path):
     hass = HomeAssistant(str(tmp_path))
     entry = _entry(options={"away_entity": "switch.nobody_home"})

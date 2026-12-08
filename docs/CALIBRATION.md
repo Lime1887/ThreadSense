@@ -98,6 +98,30 @@ Settings are grouped into logical sections: Detection (threshold, interval), Bas
 ThreadSense can learn room baselines without manual captures when the user configures calibration sources in the options flow ("Calibration sources").
 The design never treats missing motion as proof of emptiness: `empty` labels come only from proven whole-house absence or manual labels, and `unknown` is never learned.
 
+### Where "empty" comes from — and why it takes time
+
+There are exactly three paths that produce an `empty` label; everything else stays `unknown`.
+
+1. **Away mode** (the away switch or the `away_entity` option): a manual declaration.
+   The moment it is active, eligible samples feed `learn_empty` directly — this is the fastest path but trusts the declaration completely.
+   The entity variant activates after a 30 s debounce; for `person`/`device_tracker` any valid state other than `home` counts as absence (zone names like `Arbeit` included), for `switch`/`input_boolean` helpers `off` counts.
+   A `binary_sensor` can never declare absence: `off` only means "no detection", which is the normal state while people are home.
+2. **Manual labels**: the capture buttons and the `threadsense.mark_room_empty` / `mark_room_occupied` services.
+3. **Self-calibration** (the labeler below): `empty` only while the *whole house* is provably absent.
+
+The self-calibration path is deliberately slow because every window must survive a quarantine before it is learned:
+
+- the house must be absent for at least `away_min_duration` (20 min) before the label even reads `empty`;
+- the window itself must span at least `min_window_empty` (10 min) — doubled to 20 min for the very first calibration when no baseline exists yet;
+- the window then waits `quarantine_delay` (30 min) and must be confirmed by the return home within `confirm_tolerance` (15 min) — a contradiction (any motion while "away") invalidates it and blocks that source for `source_block` (24 h).
+
+Realistically the first committed empty window needs roughly one hour of uninterrupted, contradiction-free absence.
+On top of that, `empty_bootstrap_satisfied` requires committed empty windows on **two different calendar days** before an automatically learned baseline may reach `ready` — one evening is never enough.
+If no calibration sources are configured, the labeler has no inputs at all and every room stays `unknown`; only the manual paths (1 and 2) then produce labels.
+
+A room reading `clear`/`frei` in the UI is *not* a learned emptiness — it only means "no occupied evidence above threshold".
+`unknown` is the honest state whenever neither positive occupancy nor positive absence evidence exists.
+
 ### Principles
 
 - Absence of motion is never evidence for empty.

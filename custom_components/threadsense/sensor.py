@@ -56,6 +56,12 @@ def _room_details(coordinator, data: dict, room_id: str) -> dict:
         "capture_status": status["status"],
         "capture_instruction": status["instruction"],
         "last_capture_result": status["last_capture_result"],
+        # Self-calibration visibility: why the room currently reads the way
+        # it does (live label + reason, mode, status light).
+        "calibration_light": status.get("calibration_light"),
+        "calibration_mode": (model.get("calibration") or {}).get("mode"),
+        "calibration_label": (model.get("calibration") or {}).get("label"),
+        "calibration_reason": (model.get("calibration") or {}).get("reason"),
         "model_state": model.get("state", "learning"),
         "away_learning": bool(model.get("away_learning")),
         "capture_kind": model.get("capture_kind"),
