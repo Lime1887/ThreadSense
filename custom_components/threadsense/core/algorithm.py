@@ -112,6 +112,14 @@ PERSISTENCE_SIGMA = 2.0
 DIVERGENCE_MIN_SAMPLES = 5
 DIVERGENCE_SCALE_MAD = 4.0
 DIVERGENCE_FLOOR_DB = 1.0
+# Room aggregation (infer_shadow_occupancy): the score is the mean of the
+# top-AGGREGATION_TOP_K weighted raw evidences, scaled by a corroboration
+# factor that rewards agreement across links (fraction of total weight
+# carrying elevated evidence) and penalizes disagreement.
+AGGREGATION_TOP_K = 5
+ELEVATED_RAW = 0.3
+CORROBORATION_WEIGHT = 0.25
+CORROBORATION_BOOST = 0.35
 INVALID_FLAGS = frozenset({"stale", "malformed", "discontinuous", "missing",
                            "duplicate_or_old", "no_new_frame", "counter_reset",
                            "baseline_shift_accepted", "no_rssi",
@@ -213,11 +221,69 @@ def _frame_counter(meta: dict[str, Any]) -> tuple[str | None, int | None]:
     return None, None
 
 
+@dataclass(frozen=True)
+class LinkTuning:
+    """Every tunable constant of the link-level pipeline.
+
+    ``LinkProcessor(tuning=...)`` overrides the module defaults so
+    validation scripts can sweep floors, windows and scales, and can
+    ablate individual features via ``disabled_features`` (names match the
+    keys of ``LinkState.features``: attenuation, motion, persistence,
+    enhancement, divergence).
+    """
+    baseline_window: int = 60
+    history_window: int = 12
+    minimum_samples: int = MIN_BASELINE_SAMPLES
+    deviation_floor: float = DEVIATION_FEATURE_FLOOR
+    deviation_scale: float = DEVIATION_FEATURE_SCALE
+    enhancement_floor: float = ENHANCEMENT_FEATURE_FLOOR
+    enhancement_scale: float = ENHANCEMENT_FEATURE_SCALE
+    unit_noise_floor: float | None = None
+    noise_diff_window: int = NOISE_DIFF_WINDOW
+    min_noise_diffs: int = MIN_NOISE_DIFFS
+    link_shift_min_seconds: float = LINK_SHIFT_MIN_SECONDS
+    link_shift_window: int = LINK_SHIFT_WINDOW
+    link_shift_max_spread_sigma: float = LINK_SHIFT_MAX_SPREAD_SIGMA
+    empty_feature_window: int = EMPTY_FEATURE_WINDOW
+    min_empty_feature_samples: int = MIN_EMPTY_FEATURE_SAMPLES
+    motion_window: int = MOTION_WINDOW
+    motion_scale: float = MOTION_SCALE
+    link_expiry_seconds: float = LINK_EXPIRY_SECONDS
+    max_tracked_links: int = MAX_TRACKED_LINKS
+    persistence_window: int = PERSISTENCE_WINDOW
+    persistence_min_samples: int = PERSISTENCE_MIN_SAMPLES
+    persistence_sigma: float = PERSISTENCE_SIGMA
+    divergence_min_samples: int = DIVERGENCE_MIN_SAMPLES
+    divergence_scale_mad: float = DIVERGENCE_SCALE_MAD
+    divergence_floor_db: float = DIVERGENCE_FLOOR_DB
+    disabled_features: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class AggregateTuning:
+    """Tunables of the path/room aggregation layer.
+
+    ``common_mode=False`` disables leave-room-out common-mode rejection
+    (used by ablation runs); ``disabled_features`` on ``LinkTuning``
+    covers the per-link features.
+    """
+    top_k: int = AGGREGATION_TOP_K
+    elevated_raw: float = ELEVATED_RAW
+    corroboration_weight: float = CORROBORATION_WEIGHT
+    corroboration_boost: float = CORROBORATION_BOOST
+    common_mode_min_links: int = COMMON_MODE_MIN_LINKS
+    common_mode_min_center: float = COMMON_MODE_MIN_CENTER
+    min_room_paths: int = MIN_ROOM_PATHS
+    breadth_damping: float = BREADTH_DAMPING
+    common_mode: bool = True
+
+
 @dataclass
 class LinkProcessor:
     baseline_window: int = 60
     history_window: int = 12
     minimum_samples: int = MIN_BASELINE_SAMPLES
+    tuning: LinkTuning | None = None
     _baseline: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
     _history: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
     _diffs: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
@@ -230,20 +296,29 @@ class LinkProcessor:
     _divergence_samples: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
     _shift_since: dict[str, datetime] = field(init=False, repr=False, compare=False)
     _last_purge: datetime | None = field(init=False, repr=False, compare=False)
+    _tuning: LinkTuning = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not 1 <= self.minimum_samples <= self.baseline_window or self.history_window < 2:
+        t = self.tuning or LinkTuning(
+            baseline_window=self.baseline_window,
+            history_window=self.history_window,
+            minimum_samples=self.minimum_samples)
+        self._tuning = t
+        self.baseline_window = t.baseline_window
+        self.history_window = t.history_window
+        self.minimum_samples = t.minimum_samples
+        if not 1 <= t.minimum_samples <= t.baseline_window or t.history_window < 2:
             raise ValueError("requires 1 <= minimum_samples <= baseline_window and history_window >= 2")
-        self._baseline = defaultdict(lambda: deque(maxlen=self.baseline_window))
-        self._history = defaultdict(lambda: deque(maxlen=self.history_window))
-        self._diffs = defaultdict(lambda: deque(maxlen=NOISE_DIFF_WINDOW))
+        self._baseline = defaultdict(lambda: deque(maxlen=t.baseline_window))
+        self._history = defaultdict(lambda: deque(maxlen=t.history_window))
+        self._diffs = defaultdict(lambda: deque(maxlen=t.noise_diff_window))
         self._units = {}
         self._topology = {}
         self._timestamps = {}
         self._last_seen = {}
         self._counters = {}
         self._empty_features = {}
-        self._divergence_samples = defaultdict(lambda: deque(maxlen=EMPTY_FEATURE_WINDOW))
+        self._divergence_samples = defaultdict(lambda: deque(maxlen=t.empty_feature_window))
         self._shift_since = {}
         self._last_purge = None
 
@@ -272,11 +347,12 @@ class LinkProcessor:
         if last is not None and now is not None and (now - last).total_seconds() < _PURGE_INTERVAL_SECONDS:
             return
         self._last_purge = now
+        t = self._tuning
         expired = [link for link, seen in self._last_seen.items()
-                   if now is not None and (now - seen).total_seconds() > LINK_EXPIRY_SECONDS]
+                   if now is not None and (now - seen).total_seconds() > t.link_expiry_seconds]
         for link in expired:
             self.forget(link)
-        while len(self._timestamps) > MAX_TRACKED_LINKS:
+        while len(self._timestamps) > t.max_tracked_links:
             oldest = min(self._timestamps, key=lambda k: self._last_seen.get(k, self._timestamps[k]))
             self.forget(oldest)
 
@@ -325,47 +401,52 @@ class LinkProcessor:
         return None, None
 
     def _sigma_noise(self, link: str, params: _UnitParams) -> float:
+        t = self._tuning
+        floor = t.unit_noise_floor if t.unit_noise_floor is not None else params.noise_floor
         diffs = list(self._diffs.get(link, ()))
-        if len(diffs) < MIN_NOISE_DIFFS:
-            return params.noise_floor
+        if len(diffs) < t.min_noise_diffs:
+            return floor
         center = median(diffs)
         mad = median(abs(d - center) for d in diffs)
-        return max(MAD_SCALE * mad / (2 ** 0.5), params.noise_floor)
+        return max(MAD_SCALE * mad / (2 ** 0.5), floor)
 
     def _raw_features(self, link: str, value: float, center: float,
                       sigma: float, meta: dict[str, Any]) -> dict[str, float]:
         """Uncalibrated per-link features in [0, 1], before empty-ranking."""
+        t = self._tuning
         raws: dict[str, float] = {}
         deviation = (value - center) / sigma
         attenuation = max(0.0, -deviation)
-        raws["attenuation"] = _clip01((attenuation - DEVIATION_FEATURE_FLOOR)
-                                      / (DEVIATION_FEATURE_SCALE - DEVIATION_FEATURE_FLOOR))
+        raws["attenuation"] = _clip01((attenuation - t.deviation_floor)
+                                      / (t.deviation_scale - t.deviation_floor))
         enhancement = max(0.0, deviation)
-        raws["enhancement"] = _clip01((enhancement - ENHANCEMENT_FEATURE_FLOOR)
-                                      / (ENHANCEMENT_FEATURE_SCALE - ENHANCEMENT_FEATURE_FLOOR))
+        raws["enhancement"] = _clip01((enhancement - t.enhancement_floor)
+                                      / (t.enhancement_scale - t.enhancement_floor))
         history = list(self._history.get(link, ()))
-        recent = history[-MOTION_WINDOW:]
+        recent = history[-t.motion_window:]
         if len(recent) >= 2:
             spread = MAD_SCALE * (median(abs(v - median(recent)) for v in recent) or 0.0)
             # Ratio minus one, scaled: quantisation jitter keeps the ratio
             # near 1, so only a clear excess over the link's noise scale
-            # produces evidence. MOTION_SCALE widens the dead zone so a
+            # produces evidence. motion_scale widens the dead zone so a
             # single unlucky window cannot saturate the feature.
-            raws["motion"] = _clip01((spread / sigma - 1.0) / MOTION_SCALE)
-        if (center is not None and len(self._history.get(link, ())) >= PERSISTENCE_MIN_SAMPLES):
-            window = history[-PERSISTENCE_WINDOW:]
-            hits = sum(1 for v in window if v < center - PERSISTENCE_SIGMA * sigma)
+            raws["motion"] = _clip01((spread / sigma - 1.0) / t.motion_scale)
+        if (center is not None and len(self._history.get(link, ())) >= t.persistence_min_samples):
+            window = history[-t.persistence_window:]
+            hits = sum(1 for v in window if v < center - t.persistence_sigma * sigma)
             raws["persistence"] = hits / len(window)
         last = _finite(meta.get("last_rssi_dbm"))
         average = _finite(meta.get("average_rssi_dbm"))
         if last is not None and average is not None and -150 <= last <= 20 and -150 <= average <= 20:
             gap = abs(last - average)
             samples = list(self._divergence_samples.get(link, ()))
-            if len(samples) >= DIVERGENCE_MIN_SAMPLES:
+            if len(samples) >= t.divergence_min_samples:
                 med = median(samples)
                 mad = MAD_SCALE * (median(abs(s - med) for s in samples) or 0.0)
-                denom = max(DIVERGENCE_SCALE_MAD * mad, DIVERGENCE_FLOOR_DB)
+                denom = max(t.divergence_scale_mad * mad, t.divergence_floor_db)
                 raws["divergence"] = _clip01((gap - med) / denom)
+        for name in t.disabled_features:
+            raws.pop(name, None)
         return raws
 
     def _calibrated_features(self, link: str, raws: dict[str, float]) -> dict[str, float]:
@@ -380,7 +461,7 @@ class LinkProcessor:
         calibrated: dict[str, float] = {}
         for name, raw in raws.items():
             dist = store.get(name)
-            if dist is not None and len(dist) >= MIN_EMPTY_FEATURE_SAMPLES:
+            if dist is not None and len(dist) >= self._tuning.min_empty_feature_samples:
                 exceed = sum(1 for e in dist if e >= raw)
                 p = (exceed + 1) / (len(dist) + 2)
                 calibrated[name] = 1.0 - p
@@ -391,11 +472,12 @@ class LinkProcessor:
     def _record_empty_features(self, link: str, raws: dict[str, float]) -> None:
         store = self._empty_features.setdefault(link, {})
         for name, raw in raws.items():
-            store.setdefault(name, deque(maxlen=EMPTY_FEATURE_WINDOW)).append(raw)
+            store.setdefault(name, deque(maxlen=self._tuning.empty_feature_window)).append(raw)
 
     def _maybe_accept_shift(self, link: str, value: float, center: float,
                             sigma: float, stamp, in_band: bool) -> bool:
         """Heuristic permanent-shift acceptance (see LINK_SHIFT_* comment)."""
+        t = self._tuning
         since = self._shift_since.get(link)
         if in_band:
             self._shift_since.pop(link, None)
@@ -403,10 +485,10 @@ class LinkProcessor:
         if since is None:
             self._shift_since[link] = stamp
             return False
-        if (stamp - since).total_seconds() < LINK_SHIFT_MIN_SECONDS:
+        if (stamp - since).total_seconds() < t.link_shift_min_seconds:
             return False
         history = list(self._history.get(link, ()))
-        recent = history[-LINK_SHIFT_WINDOW:]
+        recent = history[-t.link_shift_window:]
         if len(recent) < 2:
             return False
         # All recent values must sit on the same side of the center and be
@@ -417,7 +499,7 @@ class LinkProcessor:
             self._shift_since.pop(link, None)
             return False
         spread = MAD_SCALE * (median(abs(v - median(recent)) for v in recent) or 0.0)
-        if spread > LINK_SHIFT_MAX_SPREAD_SIGMA * sigma:
+        if spread > t.link_shift_max_spread_sigma * sigma:
             return False
         baseline = self._baseline[link]
         baseline.clear()
@@ -604,20 +686,22 @@ def _link_evidence_raws(states: Iterable[LinkState]) -> dict[str, float]:
 
 
 def _common_mode_adjustments(raws: dict[str, float],
-                             room_links: set[str]) -> dict[str, float] | None:
+                             room_links: set[str],
+                             tuning: AggregateTuning | None = None) -> dict[str, float] | None:
     """Leave-room-out common-mode rejection for one room's links.
 
     The network-wide median is computed *without* the considered room's own
     paths — otherwise a large occupied room would subtract its own evidence.
-    ``COMMON_MODE_MIN_LINKS`` therefore refers to the remaining pool. Returns
+    ``common_mode_min_links`` therefore refers to the remaining pool. Returns
     ``{link: adjusted}`` for the room's links, or ``None`` when the pool is
     too small or the common level is noise-like.
     """
+    t = tuning or AggregateTuning()
     pool = [raw for link, raw in raws.items() if link not in room_links]
-    if len(pool) < COMMON_MODE_MIN_LINKS:
+    if len(pool) < t.common_mode_min_links:
         return None
     center = median(pool)
-    if center is None or center < COMMON_MODE_MIN_CENTER:
+    if center is None or center < t.common_mode_min_center:
         return None
     return {link: max(0.0, raw - center)
             for link, raw in raws.items() if link in room_links}
@@ -683,7 +767,9 @@ def group_link_paths(
 def aggregate_links(states: Iterable[LinkState], link_rooms: dict[str, str],
                     *, link_weights: dict[Any, float] | None = None,
                     link_extra_rooms: dict[str, tuple[str, ...]] | None = None,
-                    link_endpoints: dict[str, tuple[str, str] | None] | None = None) -> dict[str, RoomState]:
+                    link_endpoints: dict[str, tuple[str, str] | None] | None = None,
+                    tuning: AggregateTuning | None = None) -> dict[str, RoomState]:
+    t = tuning or AggregateTuning()
     states = list(states)
     path_states, members = group_link_paths(states, link_endpoints)
     raws = _link_evidence_raws(path_states)
@@ -701,16 +787,18 @@ def aggregate_links(states: Iterable[LinkState], link_rooms: dict[str, str],
     result = {}
     for room, links in grouped.items():
         room_link_ids = {s.link_id for s in links}
-        adjustments = _common_mode_adjustments(raws, room_link_ids)
+        adjustments = (_common_mode_adjustments(raws, room_link_ids, t)
+                       if t.common_mode else None)
         result[room] = infer_shadow_occupancy(room, links,
                     link_weights={s.link_id: _weight(weights.get((room, s.link_id), weights.get(s.link_id, 1))) for s in links},
-                    raw_adjustments=adjustments)
+                    raw_adjustments=adjustments, tuning=t)
     return result
 
 
 def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
                            link_weights: dict[str, float] | None = None,
-                           raw_adjustments: dict[str, float] | None = None) -> RoomState:
+                           raw_adjustments: dict[str, float] | None = None,
+                           tuning: AggregateTuning | None = None) -> RoomState:
     """Top-k mean of observed evidence. Zero is observed; absent is not zero.
 
     This function emits *evidence only*: ``probability`` is the aggregated
@@ -719,6 +807,7 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
     calibrated threshold, hysteresis and references.
     """
     weights = link_weights or {}
+    t = tuning or AggregateTuning()
     newest: dict[str, LinkState] = {}
     for state in links:
         stamp = state.updated_at
@@ -742,12 +831,12 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
     if not usable:
         return RoomState(room_id, None, "unknown", "unavailable", 0, 0.0, None,
                          ("no_usable_signal_features",))
-    ranked = sorted(usable, key=lambda x: (-x[3], x[0].link_id))[:5]
+    ranked = sorted(usable, key=lambda x: (-x[3], x[0].link_id))[:t.top_k]
     top_mean = sum(x[3] for x in ranked) / len(ranked)
     total_weight = sum(x[4] for x in usable)
-    elevated_weight = sum(x[4] for x in usable if x[2] >= 0.3)
-    corroboration = min(1.0, elevated_weight / (0.25 * total_weight))
-    score = top_mean * (1 - 0.35 + 0.35 * corroboration)
+    elevated_weight = sum(x[4] for x in usable if x[2] >= t.elevated_raw)
+    corroboration = min(1.0, elevated_weight / (t.corroboration_weight * total_weight))
+    score = top_mean * ((1 - t.corroboration_boost) + t.corroboration_boost * corroboration)
     quality = sum(x[1] for x in usable) / len(usable)
     latest = max(x[0].updated_at for x in usable if x[0].updated_at is not None)
     top = tuple((x[0].link_id, round(x[3], 4)) for x in ranked if x[3] > 0)
@@ -758,12 +847,12 @@ def infer_shadow_occupancy(room_id: str, links: Iterable[LinkState], *,
         evidence.append("common_mode_rejected")
     if corroboration < 1.0:
         evidence.append("weak_link_corroboration")
-    # Breadth gate: fewer than MIN_ROOM_PATHS physical paths cannot
+    # Breadth gate: fewer than min_room_paths physical paths cannot
     # corroborate the room, so the score is damped and confidence is low
     # regardless of how strong the single path's evidence looks.
-    breadth_limited = len(usable) < MIN_ROOM_PATHS
+    breadth_limited = len(usable) < t.min_room_paths
     if breadth_limited:
-        score *= BREADTH_DAMPING
+        score *= t.breadth_damping
         evidence.append("insufficient_path_breadth")
     return RoomState(room_id, round(score, 4), "evidence_only",
                      "low" if breadth_limited or quality < 0.6 else "heuristic",

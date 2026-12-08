@@ -1179,6 +1179,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "record_raw": self._raw_recording(),
             },
             "link_rooms": dict(self._last_link_rooms),
+            # Endpoint pairs let replay group A->B / B->A into physical
+            # paths exactly like the live pipeline; model payloads let a
+            # replay warm-start from the calibrated state at export time.
+            "link_endpoints": {k: list(v) for k, v in self._link_endpoints.items()},
+            "room_model_payloads": {rid: m.to_dict()
+                                    for rid, m in self.room_models.items()},
             "room_states": self._room_states_summary(self.data or {}),
             "room_models": self.room_model_states(),
             "record_kinds": {
