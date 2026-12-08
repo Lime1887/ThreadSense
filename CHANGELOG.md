@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Reworked the radio-sensing pipeline end to end: neighbor rows now come from typed per-source adapters with canonical ExtAddresses, RSSI sentinel filtering and frame-counter freshness gating, so features are only computed from newly received frames.
+  Per-link features (attenuation, motion, enhancement, persistence, divergence) are calibrated against each link's own empty distribution and aggregated per physical path with leave-room-out common-mode rejection; rooms emit evidence only and `RoomPresenceModel` alone decides occupancy via a null-inflated likelihood score, AUC-based link weights and asymmetric hysteresis.
+  The presence model version is now `room-presence-v12`, which discards stored baselines on upgrade because earlier ones may be contaminated.
+  New `scripts/record_session.py` and `scripts/replay.py` support ground-truth recording and deterministic offline evaluation, including single-feature ablation runs.
+- Bound baseline drift for away-mode and adaptive learning: learned samples can now move the empty baseline only a limited distance from the last trusted empty reference.
+  A sustained larger shift (e.g. away mode left on while people are home) sets the new `baseline_drift_suspect` state and asks for an explicit empty-baseline recapture instead of silently absorbing occupancy into the reference.
+  The presence model version is bumped to `room-presence-v9`, which resets stored baselines on upgrade because earlier ones may be contaminated.
 - The settings gear on the ThreadSense device page now opens the integration options flow instead of the sidebar panel view; the panel remains available via its sidebar entry.
 - Extended the opt-in raw-data export: records now also include per-room HA entity context (`kind: "ctx"` — motion detectors, mmWave/radar sensors and other entities assigned to the room's area) and per-poll system flags (`kind: "sys"` — away mode), so captures can be correlated with real occupancy events during offline analysis.
 - `threadsense.export_raw_samples` now writes the JSONL into the `www` directory when present, making it downloadable at `/local/<file>` (service response includes the URL); otherwise it stays in the config directory.

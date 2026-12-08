@@ -1,4 +1,0 @@
-- Reworked the radio-sensing pipeline end to end: neighbor rows now come from typed per-source adapters with canonical ExtAddresses, RSSI sentinel filtering and frame-counter freshness gating, so features are only computed from newly received frames.
-  Per-link features (attenuation, motion, enhancement, persistence, divergence) are calibrated against each link's own empty distribution and aggregated per physical path with leave-room-out common-mode rejection; rooms emit evidence only and `RoomPresenceModel` alone decides occupancy via a null-inflated likelihood score, AUC-based link weights and asymmetric hysteresis.
-  The presence model version is now `room-presence-v12`, which discards stored baselines on upgrade because earlier ones may be contaminated.
-  New `scripts/record_session.py` and `scripts/replay.py` support ground-truth recording and deterministic offline evaluation, including single-feature ablation runs.
