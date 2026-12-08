@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sidebar panel: per-room detail view ("Raum-Details") with enlarged score chart incl. time axis, occupancy timeline, decision meter, full metric tiles, a radial Thread-link network graph (observer nodes, edge width = summed link weight, explicitly structural — no positions), a calibration card with self-calibration light and reference progress bars, plus enlargable score/decision charts in a modal view; trend buffer extended to ~30 minutes.
+- Self-calibration: room activity sensors now keep a room labelled `occupied_active` for 90 s after the last `off` (`activity_hold`), so brief motion-sensor dropouts no longer fragment occupied windows below the 3-minute minimum; isolated pulses still cannot form committable windows.
 - Harden calibration and capture edge cases: a backwards wall-clock step no longer wedges a room's quarantine buffer (the buffer restarts and calibration continues), entity states seeded at startup no longer fabricate transitions that could emit phantom confirm/invalidate events or a 24h source block, feed-source captures now require per-link report coverage like Matter captures instead of committing on duration and sample count alone, and the room score sparkline history no longer double-counts when Home Assistant evaluates the sensor value repeatedly.
 - The away switch now actually turns away mode off when only the configured away entity keeps it on: a manual 'off' suppresses the entity half until the entity reports presence again, so a stale absence state cannot silently re-arm baseline learning.
 - Raw-sample exports rotate: only the newest few `threadsense_raw_*` files per entry are kept instead of accumulating in `www/` or the config directory.

@@ -1,1 +1,0 @@
-- Self-calibration: room activity sensors now keep a room labelled `occupied_active` for 90 s after the last `off` (`activity_hold`), so brief motion-sensor dropouts no longer fragment occupied windows below the 3-minute minimum; isolated pulses still cannot form committable windows.
