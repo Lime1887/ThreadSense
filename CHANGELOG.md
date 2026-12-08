@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Calibration captures no longer stall for the full hour when a room link disappears mid-session: links that are dropped entirely are now excluded from the link-coverage requirement instead of counting as permanently uncovered.
 - Away mode no longer switches on too easily: the optional away entity now requires the absence state to persist for about 30 seconds before activating, so brief tracker flaps cannot start baseline learning, and `binary_sensor` entities are no longer accepted because their `off` state ("no detection") is normal while people are home.
   The sidebar panel also keeps open detail sections and input focus across its periodic refresh and fits narrow sidebar widths better.
 - Reworked the radio-sensing pipeline end to end: neighbor rows now come from typed per-source adapters with canonical ExtAddresses, RSSI sentinel filtering and frame-counter freshness gating, so features are only computed from newly received frames.
