@@ -1,0 +1,82 @@
+# Signal model
+
+ThreadSense estimates whether an area is occupied from perturbations of existing Thread radio links.
+It never identifies persons, counts occupants or classifies activity; outputs are anonymous area-level presence plus explicit `unknown`/`unavailable` states.
+
+## Data sources
+
+- **Matter ThreadNetworkDiagnostics** (cluster `0x0035`, endpoint 0): the `NeighborTable` attribute (`0x0007`) yields per-neighbor `extAddress`, `age`, `rloc16`, `linkFrameCounter`, `mleFrameCounter`, `lqi`, nullable `averageRssi`/`lastRssi`, error rates, `rxOnWhenIdle`, `fullThreadDevice`, `fullNetworkData`, `isChild`.
+  `PathCost`, `LQIIn` and `LQIOut` exist only in the `RouteTable` (`0x0008`) and are deliberately not used as link features because path cost fluctuates with link quality — i.e. with presence itself.
+- **OTBR REST feed** (`tools/otbr_neighbor_feed.py`, port 8081) provides the same neighbor diagnostics in OTBR/`ot-ctl` style for networks where the Matter path is unavailable.
+- Both sources normalize into typed `NeighborRow`s and then into `SignalSample`s; parsers never invent measurements — missing values stay `None`.
+- Error rates are send-side sliding means over roughly 128 frames/messages (OpenThread `OPENTHREAD_CONFIG_FRAME_TX_ERR_RATE_AVERAGING_WINDOW`), so they react slowly and are used only as a quality gate, never as a presence feature.
+
+Sources: Matter cluster survey <https://matter-survey.org/cluster/0x0035>, OpenThread `otNeighborInfo` <https://openthread.io/reference/struct/ot-neighbor-info>, link-quality averaging config <https://openthread.io/reference/config/group/config-link-quality>, connectedhomeip OpenThread platform <https://github.com/project-chip/connectedhomeip/tree/master/src/platform/OpenThread>.
+
+## Freshness and channel selection
+
+- A neighbor-table row describes the link's state at its *last received frame*, not a per-poll sample.
+  Features are computed only when `linkFrameCounter` (preferred) or `mleFrameCounter` advances; repeated counters yield `no_new_frame`, counter decreases yield `counter_reset` (history cleared), and missing counters fall back to `age_seconds` versus the poll gap.
+- Each link uses exactly one measurement channel: `rssi_last` (fast, preferred) or `rssi_avg` (only when `last` is never reported).
+  A channel switch clears learned state (`signal_unit_changed`).
+- LQI (0..3 in the Matter mapping) is a coarse quality hint only — never a deviation channel.
+  Links without any RSSI emit `no_rssi` and no feature.
+- Sentinel values are dropped: exactly `0` dBm and OpenThread's invalid-RSSI marker `127` (`OT_RADIO_RSSI_INVALID`); `null` RSSI fields mean "not measured", not an error.
+- Per-link state is bounded: links idle for `LINK_EXPIRY_SECONDS` are dropped and at most `MAX_TRACKED_LINKS` are tracked (LRU).
+
+## Baseline and noise
+
+- The **level** baseline is the median of admitted samples; the **noise** scale `sigma_noise` is estimated from diffs of consecutive new values (`1.4826 * MAD(diffs) / sqrt(2)`), floored by the baseline spread and a per-unit floor.
+  Diff-based noise is robust against permanent level shifts because a jump contributes only one large diff.
+- A sample enters the baseline when it is in-band or while `baseline_learning` is active.
+- A sustained out-of-band level that stays tightly clustered for `LINK_SHIFT_MIN_SECONDS` is accepted as a new static environment (`baseline_shift_accepted`); this is a heuristic — a motionless person can mimic it — so it is flagged for capture review.
+
+## Per-link features
+
+All features are computed only on new frames, only after the baseline is ready (`baseline_learning` suppresses them), and each is calibrated against the link's own empty-feature distribution (empirical upper-tail exceedance) before combination.
+
+- **attenuation** — one-sided negative deviation in robust units; shadowing by a body on/near the link's line of sight (Radio Tomographic Imaging).
+- **motion** — short-window robust spread relative to `sigma_noise`; multipath variance from movement (variance-based RTI, Wilson & Patwari).
+- **enhancement** — one-sided positive deviation; ambiguous (constructive multipath) so deliberately weak.
+- **persistence** — fraction of the recent window spent beyond `PERSISTENCE_SIGMA` on the attenuation side; separates sustained presence from jitter.
+- **divergence** — `|lastRssi - averageRssi|` normalized per link against its own median/MAD; last-vs-average gap indicates recent link change.
+
+Combination is Fisher-style: `-2 * sum(ln p_i)` mapped through a Wilson–Hilferty chi-square approximation, so no single moderately unusual feature dominates.
+Each link exposes all calibrated features on `LinkState.features` for provenance.
+
+Sources: Wilson & Patwari, variance-based RTI <https://arxiv.org/pdf/0909.5417v2>, RTI overview <https://ieeexplore.ieee.org/document/5374407>.
+
+## Path and room aggregation
+
+- Directed links A→B and B→A measuring the same unordered endpoint pair are merged into one **path** (`group_link_paths`); the path feature is the mean of its directions because they are correlated measurements of one physical path.
+- A path belongs to the rooms of *both* endpoints (resolved via ExtAddress → Matter node → HA area), so inter-room links feed both rooms; explicit `link_rooms` mappings override the automatic geometry.
+- Rooms with fewer than `MIN_ROOM_PATHS` usable paths are breadth-damped (`BREADTH_DAMPING`) and reported with low confidence — one noisy link cannot produce a full score.
+- **Common-mode rejection** subtracts the network-wide median raw evidence computed *without* the considered room's own paths (leave-room-out), gated by `COMMON_MODE_MIN_LINKS`/`COMMON_MODE_MIN_CENTER` so real signal is not erased.
+- Aggregation emits **evidence only**: `RoomState.label` is always `"evidence_only"` and `probability` is the aggregated score; the occupied/clear decision belongs solely to `RoomPresenceModel`.
+
+## Room decision model
+
+`RoomPresenceModel` (version `room-presence-v12`) turns the aggregate score into a calibrated label:
+
+- The empty state is modeled as **null-inflated**: the share of exact zeros `p0` plus the distribution of positive values; the score is a likelihood ratio between empty and occupied references when both exist, else an exceedance probability under the empty distribution.
+  `likelihood_empty`/`likelihood_occupied` are exposed so downstream fusion (e.g. area occupancy detection) can use the sensor as a Bayesian input.
+- Link weights come from per-path **AUC** (Mann–Whitney between empty and occupied captures), not MAD on mostly-zero data.
+- The inverted-reference margin is an additive offset in robust units, not a multiplicative fudge factor.
+- Hysteresis is asymmetric: `on_polls` fast turn-on, `off_hold_seconds` slow turn-off; `hysteresis_polls` is still accepted on load for older persisted models.
+- `adapt()` admits only in-band samples and sizes its band from the **anchor** baseline spread, not the running (self-truncating) one; a drift bound (`MAX_BASELINE_DRIFT_ABS`/`BASELINE_DRIFT_SIGMAS`) flags `baseline_drift_suspect` instead of absorbing occupancy.
+- Any change to score semantics bumps `MODEL_VERSION`; `from_dict` then returns a recalibrating model (`model_version_changed_recalibrate`) so stale baselines are discarded deliberately.
+
+## Validation and replay
+
+- `core/validation.py` computes coverage-aware metrics (None scores are uncovered, never zero), rank-based AUC, Youden-J threshold selection on a temporal train split, event metrics (entry latency, exit hold, false alarms per empty hour) and block-bootstrap confidence intervals.
+- `scripts/record_session.py` records raw samples plus reference labels from user-chosen HA entities into one JSONL session; `scripts/replay.py` replays it deterministically through the whole pipeline with per-room metrics, JSON tuning overrides and `--ablate` for single-feature/common-mode AUC deltas.
+- Exports carry `link_endpoints` and `room_model_payloads` so replay reproduces path grouping and can warm-start calibrated models; sessions recorded before that change replay with directed links as singleton paths.
+
+## Known limits
+
+- A person stationary off every link's line of sight is essentially invisible to shadowing; only motion-induced variance may hint at them.
+  ThreadSense is a weak auxiliary sensor, not a standalone presence proof.
+- The effective sampling rate equals the mesh's own frame traffic: sleepy end devices and quiet links update slowly, and `no_new_frame` polls carry no information.
+- Attribute polling itself generates mesh traffic; diagnostics should stay on the configured scan interval.
+- OTBR-wide diagnostics are often unreliable (`ResponseTimeout` reports); the Matter neighbor-table path is preferred and OTBR is diagnostic-only.
+- Common-mode disturbances (interference, mesh-wide drift) are rejected statistically, not proven — borderline cases remain possible.
