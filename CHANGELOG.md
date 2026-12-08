@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Room presence model `room-presence-v13`: occupied/clear labels are now decided on the median of the last 5 eligible samples, so a single noisy poll can no longer flip a room's state; existing models recalibrate once on upgrade.
+- Thread links whose neighbor table does not change between polls now carry their last measured feature forward briefly (decaying after ~90 s, gone after ~10 min) instead of dropping out of the room score entirely.
+- Implausible RSSI values (-25 dBm and above, e.g. firmware-reported -14/-17 dBm averages) are now discarded as artifacts instead of polluting link baselines.
 - Raw data export: JSONL exports now always land in a dedicated `<config>/threadsense_exports/` directory served at `/threadsense_exports/`, and the sidebar panel settings card gained a **Rohdaten herunterladen** button that calls `threadsense.export_raw_samples` and downloads the file directly — no `www` directory or manual URL needed.
 - Sidebar panel: hover tooltips on all controls — every calibration action (empty/occupied capture, abort, apply link weights, reset) now explains what it does, including that applying link weights adopts the capture-derived per-link proposal and forces recalibration; status/presence/reliability badges, chart legends, metric tiles, hero summary chips, the away switch and the enlarge buttons all carry explanatory titles.
 - Sidebar panel: per-room detail view ("Raum-Details") with enlarged score chart incl. time axis, occupancy timeline, decision meter, full metric tiles, a radial Thread-link network graph (observer nodes, edge width = summed link weight, explicitly structural — no positions), a calibration card with self-calibration light and reference progress bars, plus enlargable score/decision charts in a modal view; trend buffer extended to ~30 minutes.

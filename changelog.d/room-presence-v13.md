@@ -1,3 +1,0 @@
-- Room presence model `room-presence-v13`: occupied/clear labels are now decided on the median of the last 5 eligible samples, so a single noisy poll can no longer flip a room's state; existing models recalibrate once on upgrade.
-- Thread links whose neighbor table does not change between polls now carry their last measured feature forward briefly (decaying after ~90 s, gone after ~10 min) instead of dropping out of the room score entirely.
-- Implausible RSSI values (-25 dBm and above, e.g. firmware-reported -14/-17 dBm averages) are now discarded as artifacts instead of polluting link baselines.
