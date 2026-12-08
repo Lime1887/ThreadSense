@@ -77,7 +77,7 @@
           "occupied_threshold": "Score threshold for 'occupied' (0.3-0.9). Lower = more sensitive.",
           "auto_baseline": "Automatically capture empty baselines once enough evidence exists. Only while rooms are empty.",
           "adaptive_baseline": "Keep refining each room's empty baseline from in-band samples while calibrated, so slow environmental drift does not accumulate. Out-of-band signals (likely occupancy) are never absorbed.",
-          "away_entity": "Entity that declares 'home empty'. For person/device_tracker any valid state other than 'home' counts as absence (not_home, zone names like 'Arbeit'); for switch/input_boolean helpers 'off' counts. Binary sensors are not accepted The absence must persist ~30 s before away mode switches on. Binary sensors are not accepted — 'off' only means no detection. Leave empty for manual-only control.",
+          "away_entity": "Entity that declares 'home empty'. For person/device_tracker any valid state other than 'home' counts as absence (not_home, zone names like 'Arbeit'); for switch/input_boolean helpers 'off' counts. Binary sensors are not accepted — 'off' only means no detection. The absence must persist ~30 s before away mode switches on. Leave empty for manual-only control.",
           "record_raw": "Buffers raw per-link RF measurements in memory (bounded ring buffer) for the threadsense.export_raw_samples debug export. Local only, nothing is transmitted; disable when the capture is done."
         }
       }

@@ -5,7 +5,7 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": ["http"],
-  "documentation": "https://github.com/example/threadsense",
+  "documentation": "https://github.com/Lime1887/ThreadSense",
   "iot_class": "local_polling",
   "requirements": [],
   "version": "0.10.1",

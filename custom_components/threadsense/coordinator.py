@@ -718,6 +718,10 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return
         self._away_mode = active
         for model in self.room_models.values():
+            # unassigned aggregates cross-room links and never learns an
+            # empty baseline; flagging it would only mislead diagnostics.
+            if model.room_id == UNASSIGNED_ROOM:
+                continue
             if active:
                 model.begin_away_learning()
             else:
@@ -2386,6 +2390,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "away_mode": {"manual": self._away_manual,
                               "entity": self._away_entity,
                               "effective": self._away_mode},
+                # Self-calibration configuration and debug recording flag,
+                # so an export shows whether automatic labels can run at all.
+                "calibration_sources": entry_value(
+                    self.entry, CONF_CALIBRATION_SOURCES, {}),
+                "record_raw": bool(entry_value(self.entry, CONF_RECORD_RAW, False)),
             },
             "room_models": self.room_model_states(),
             # Plain-language calibration view: status, instruction and last
