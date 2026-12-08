@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from math import erfc, exp, isfinite, log, pi, sqrt
 from statistics import median
-from typing import Iterable
+from typing import Any
 
 MODEL_VERSION = "room-presence-v12"
 DEFAULT_BASELINE_WINDOW = 120
@@ -72,6 +73,11 @@ LINK_COVERAGE_RATIO = (0.5, 2.0)
 # recalibration instead of silently absorbing occupancy into the reference.
 MAX_BASELINE_DRIFT_ABS = 0.10
 BASELINE_DRIFT_SIGMAS = 8.0
+# Occupied-reference composition: quiet (still-occupant) samples may make up
+# at most half of the reference. A reference that is mostly quiet phases
+# cannot discriminate "someone resting" from "empty", so further quiet
+# samples are refused instead of diluting the active signature.
+MAX_QUIET_SHARE = 0.5
 
 
 def _unit(value: object) -> float | None:
@@ -159,6 +165,15 @@ class RoomPresenceModel:
     last_reason: str = "init"
     _baseline: deque[float] = field(init=False, repr=False)
     _occupied: deque[float] = field(init=False, repr=False)
+    # Parallel to ``_occupied``: "active" | "quiet" per sample. Same maxlen
+    # and append points, so maxlen eviction stays in sync automatically.
+    _occupied_kinds: deque[str] = field(init=False, repr=False)
+    # Committed calibration windows seen per label (self-calibration only;
+    # not persisted — quarantine buffers restart empty anyway).
+    _committed_empty_windows: int = field(default=0, init=False)
+    _committed_occupied_windows: int = field(default=0, init=False)
+    _proposal_marks: tuple[int, int] | None = field(default=None, init=False, repr=False)
+    _cached_proposal: dict[str, float] | None = field(default=None, init=False, repr=False)
     _capture_remaining: int = field(default=0, init=False)
     _ineligible_streak: int = field(default=0, init=False)
     _capture_buffer: deque[float] = field(init=False, repr=False)
@@ -196,6 +211,7 @@ class RoomPresenceModel:
             raise ValueError("threshold must be strictly between 0 and 1")
         self._baseline = deque(maxlen=self.baseline_window)
         self._occupied = deque(maxlen=self.baseline_window)
+        self._occupied_kinds = deque(maxlen=self.baseline_window)
         self._capture_buffer = deque(maxlen=self.baseline_window)
         self.state = "learning"
         self.capture_kind = "empty"
@@ -229,6 +245,10 @@ class RoomPresenceModel:
             self._capture_quality_warning = None
         else:
             self._occupied, self._link_occupied = reference, links
+            # Manual occupied captures count as active evidence; quiet share
+            # is only earned through learn_occupied(kind="quiet").
+            self._occupied_kinds = deque(
+                ("active",) * len(reference), maxlen=self.baseline_window)
         # Validate capture quality after commit (only for occupied captures)
         quality_warning = self._validate_capture_quality(kind, self._reference()) if kind == "occupied" else None
         if quality_warning:
@@ -266,6 +286,11 @@ class RoomPresenceModel:
     def reset(self) -> None:
         self._baseline.clear()
         self._occupied.clear()
+        self._occupied_kinds.clear()
+        self._committed_empty_windows = 0
+        self._committed_occupied_windows = 0
+        self._proposal_marks = None
+        self._cached_proposal = None
         self._link_weights.clear()
         self._link_empty.clear()
         self._link_occupied.clear()
@@ -294,10 +319,29 @@ class RoomPresenceModel:
 
     @property
     def pending_link_weights(self) -> dict[str, float] | None:
-        """Propose weights from paired explicit captures; never mutate live scale."""
+        """Propose weights from paired explicit captures; never mutate live scale.
+
+        A proposal is only *recomputed* once at least one new committed
+        ``empty`` and one new committed occupied calibration window arrived
+        since the last proposal; until then the still-unadopted proposal (or
+        ``None``) is returned unchanged, so self-calibration commits cannot
+        churn the suggested weights poll after poll.
+        """
         # Do not train weights from a weak or inverted room calibration.
         if self._reference()[2] != "usable":
             return None
+        marks = (self._committed_empty_windows, self._committed_occupied_windows)
+        if (self._proposal_marks is not None
+                and not (marks[0] > self._proposal_marks[0]
+                         and marks[1] > self._proposal_marks[1])):
+            return self._cached_proposal
+        proposed = self._compute_link_weights()
+        result = proposed if proposed != self._link_weights else None
+        self._proposal_marks = marks
+        self._cached_proposal = result
+        return result
+
+    def _compute_link_weights(self) -> dict[str, float]:
         proposed = dict(self._link_weights)
         min_samples = max(4, (self.min_baseline + 1) // 2)
         for link in sorted(self._link_empty.keys() & self._link_occupied.keys()):
@@ -315,7 +359,7 @@ class RoomPresenceModel:
                 proposed.pop(link, None)
             elif link in proposed or len(proposed) < MAX_LEARNED_LINKS:
                 proposed[link] = weight
-        return proposed if proposed != self._link_weights else None
+        return proposed
 
     def begin_away_learning(self) -> None:
         """Start a declared-empty window: eligible samples extend the baseline.
@@ -355,7 +399,8 @@ class RoomPresenceModel:
         return abs(sample - anchor_med) > limit
 
     def learn_empty(self, value: float | None, *,
-                    link_evidence: Iterable[tuple[str, float]] | None = None) -> bool:
+                    link_evidence: Iterable[tuple[str, float]] | None = None,
+                    source: str = "away_learning") -> bool:
         """Fold one declared-empty sample into the empty baseline.
 
         Returns ``True`` when the sample was accepted. While a baseline
@@ -364,9 +409,19 @@ class RoomPresenceModel:
         out-of-band samples is accepted as a sustained new empty level
         (e.g. furniture moved while away), which also keeps tracking
         further samples until they fall back inside the band.
+
+        ``source="away_learning"`` (default) requires the away-mode flag;
+        ``source="auto_calibration"`` is the explicit path for committed
+        self-calibration windows and bypasses only that flag — the band,
+        streak and drift-bound checks apply identically.
         """
-        if not self._away_learning or self.state == "capturing":
+        if self.state == "capturing":
             return False
+        if source == "away_learning":
+            if not self._away_learning:
+                return False
+        elif source != "auto_calibration":
+            raise ValueError("source must be 'away_learning' or 'auto_calibration'")
         sample = _unit(value)
         if sample is None:
             return False
@@ -395,6 +450,73 @@ class RoomPresenceModel:
             # anchor so subsequent drift is still bounded.
             self._baseline_anchor = _stats(self._baseline)
         return True
+
+    def learn_occupied(self, value: float | None, *, kind: str,
+                       link_evidence: Iterable[tuple[str, float]] | None = None
+                       ) -> bool:
+        """Fold one confirmed-occupied sample into the occupied reference.
+
+        ``kind`` is ``"active"`` (motion/media evidence) or ``"quiet"``
+        (resting-occupant evidence). There is still only one occupied
+        reference for scoring; the kind is bookkeeping for the quiet-share
+        cap and diagnostics. Quiet samples are refused once they would push
+        the quiet share of the reference past ``MAX_QUIET_SHARE``.
+        """
+        if kind not in ("active", "quiet"):
+            raise ValueError("kind must be 'active' or 'quiet'")
+        if self.state == "capturing":
+            return False
+        sample = _unit(value)
+        if sample is None:
+            return False
+        if kind == "quiet":
+            quiet = sum(1 for k in self._occupied_kinds if k == "quiet")
+            if (quiet + 1) / (len(self._occupied) + 1) > MAX_QUIET_SHARE:
+                return False
+        self._occupied.append(sample)
+        self._occupied_kinds.append(kind)
+        self._link_samples_into(self._link_occupied, link_evidence)
+        return True
+
+    def note_committed_window(self, label: str) -> None:
+        """Record one committed self-calibration window for link proposals.
+
+        Called once per ``CommittedWindow`` handed to ``learn_empty`` /
+        ``learn_occupied``; only the *count* matters — it gates when
+        ``pending_link_weights`` may recompute its proposal.
+        """
+        if label == "empty":
+            self._committed_empty_windows += 1
+        elif label in ("occupied", "occupied_active", "occupied_quiet"):
+            self._committed_occupied_windows += 1
+        else:
+            raise ValueError(f"unknown committed window label {label!r}")
+
+    def calibration_stats(self) -> dict:
+        """Reference composition for diagnostics (counts, never identity)."""
+        active = sum(1 for k in self._occupied_kinds if k == "active")
+        quiet = sum(1 for k in self._occupied_kinds if k == "quiet")
+        return {
+            "empty_samples": len(self._baseline),
+            "occupied_samples": len(self._occupied),
+            "occupied_active_samples": active,
+            "occupied_quiet_samples": quiet,
+            "baseline_ready": self.baseline_ready,
+            "occupied_reference_ready": self.occupied_reference_ready,
+            "committed_empty_windows": self._committed_empty_windows,
+            "committed_occupied_windows": self._committed_occupied_windows,
+            # Mann-Whitney separation of each occupied kind against the
+            # empty reference; None until both sides have samples.
+            "auc_active_vs_empty": self._kind_auc("active"),
+            "auc_quiet_vs_empty": self._kind_auc("quiet"),
+        }
+
+    def _kind_auc(self, kind: str) -> float | None:
+        if not self.baseline_ready:
+            return None
+        values = [v for v, k in zip(self._occupied, self._occupied_kinds)
+                  if k == kind]
+        return _auc(self._baseline, values) if values else None
 
     def adapt(self, value: float | None, *,
               link_evidence: Iterable[tuple[str, float]] | None = None) -> bool:
@@ -478,9 +600,9 @@ class RoomPresenceModel:
         it is materialized once so generators are not consumed twice.
         """
         self.last_eval = None
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
+            moment = moment.replace(tzinfo=UTC)
         pairs = (tuple(link_evidence) if link_evidence is not None else None)
         sample = _unit(value)
         quality_value = _unit(quality)
@@ -646,7 +768,7 @@ class RoomPresenceModel:
             self._reset_label()
             label = "unknown"
         else:
-            label = self._apply_label_hysteresis(candidate, now or datetime.now(timezone.utc))
+            label = self._apply_label_hysteresis(candidate, now or datetime.now(UTC))
         self.last_eval = {
             "value": round(value, 4), "baseline_median": round(center, 4),
             "baseline_spread": round(mad, 4), "baseline_percentile": round(rank * 100, 1),
@@ -714,6 +836,7 @@ class RoomPresenceModel:
         return {"version": MODEL_VERSION, "room_id": self.room_id,
                 "state": "ready" if self.baseline_ready else "learning", "capture_kind": "empty",
                 "baseline": list(self._baseline), "occupied": list(self._occupied),
+                "occupied_kinds": list(self._occupied_kinds),
                 "baseline_window": self.baseline_window, "min_baseline": self.min_baseline,
                 "quality_gate": self.quality_gate, "threshold": self.threshold,
                 "stale_after": self.stale_after, "on_polls": self.on_polls,
@@ -785,6 +908,17 @@ class RoomPresenceModel:
 
         model._baseline = values(data.get("baseline"))
         model._occupied = values(data.get("occupied"))
+        # Occupied kinds are diagnostic bookkeeping: missing or mismatched
+        # data degrades to all-"active", which is the conservative default
+        # (manual captures are active evidence).
+        kinds_raw = data.get("occupied_kinds")
+        if (isinstance(kinds_raw, (list, tuple))
+                and len(kinds_raw) == len(model._occupied)
+                and all(k in ("active", "quiet") for k in kinds_raw)):
+            model._occupied_kinds = deque(kinds_raw, maxlen=window)
+        else:
+            model._occupied_kinds = deque(
+                ("active",) * len(model._occupied), maxlen=window)
         model._link_empty = links(data.get("link_empty"))
         model._link_occupied = links(data.get("link_occupied"))
         weights = data.get("link_weights")
@@ -818,7 +952,39 @@ class RoomPresenceModel:
         return model
 
 
-def capture_status(model_state: dict) -> dict:
+def capture_status(model_state: dict[str, Any]) -> dict[str, Any]:
+    """Return the public capture status fields consumed by diagnostics."""
+    status = _capture_status_impl(model_state)
+    light = _calibration_light(model_state.get("calibration"))
+    if light is not None:
+        status["calibration_light"] = light
+    return status
+
+
+def _calibration_light(calibration: dict[str, Any] | None) -> str | None:
+    """Status light for self-calibration: maturing, ready, or indistinguishable.
+
+    ``quiet_indistinguishable`` means quiet occupancy cannot be separated from
+    empty (AUC below 0.6 with at least 30 committed quiet samples). Returns
+    ``None`` when no self-calibration has run, so manual-only rooms are
+    unaffected.
+    """
+    if not isinstance(calibration, dict):
+        return None
+    mode = calibration.get("mode")
+    if mode not in ("auto", "mixed"):
+        return None
+    auc_quiet = calibration.get("auc_quiet_vs_empty")
+    quiet_samples = calibration.get("occupied_quiet_samples") or 0
+    if (isinstance(auc_quiet, (int, float)) and quiet_samples >= 30
+            and auc_quiet < 0.6):
+        return "quiet_indistinguishable"
+    if calibration.get("bootstrap_satisfied"):
+        return "ready"
+    return "maturing"
+
+
+def _capture_status_impl(model_state: dict[str, Any]) -> dict[str, Any]:
     """Return the public capture status fields consumed by diagnostics."""
     state = model_state.get("state", "learning")
     kind = model_state.get("capture_kind") or "empty"
