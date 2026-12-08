@@ -414,7 +414,7 @@ function reliabilityDetails(reliability, detailKey) {
 // Charts and data trends (client-side ring buffer per room)
 // ---------------------------------------------------------------------------
 
-const BUFFER_MAX = 120;      // ~10 min at the default 5 s scan interval
+const BUFFER_MAX = 360;      // ~30 min at the default 5 s scan interval
 const SAMPLE_MIN_GAP_MS = 2500;
 
 function isNum(v) {
@@ -450,8 +450,9 @@ function sampleRoom(buf, room, now) {
   if (buf.pts.length > BUFFER_MAX) buf.pts.splice(0, buf.pts.length - BUFFER_MAX);
 }
 
-function scoreChart(pts, threshold) {
-  const W = 640, H = 150, P = 10;
+function scoreChart(pts, threshold, opts = {}) {
+  const W = opts.w || 640, H = opts.h || 150, P = opts.pad || 10;
+  const AXH = opts.timeAxis ? 20 : 0;   // extra bottom space for time labels
   const numeric = pts.map((p, i) => ({ i, v: p.v })).filter((p) => isNum(p.v));
   if (numeric.length < 2) {
     return `<div class="chart-empty">Trend erscheint nach dem zweiten Messwert.</div>`;
@@ -468,7 +469,8 @@ function scoreChart(pts, threshold) {
 
   const n = pts.length;
   const x = (i) => P + (n === 1 ? 0 : (i / (n - 1)) * (W - 2 * P));
-  const y = (v) => H - P - ((v - lo) / (hi - lo)) * (H - 2 * P);
+  const plotH = H - 2 * P - AXH;
+  const y = (v) => H - P - AXH - ((v - lo) / (hi - lo)) * plotH;
 
   // Soft area under each contiguous run (gaps break the path).
   let areaPath = "";
@@ -484,7 +486,8 @@ function scoreChart(pts, threshold) {
       if (run.length < 2) continue;
       const d = run.map((p, j) => `${j === 0 ? "M" : "L"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
       const lastI = run[run.length - 1].i;
-      areaPath += `${d} L${x(lastI).toFixed(1)},${H - P} L${x(run[0].i).toFixed(1)},${H - P} Z `;
+      const baseY = (H - P - AXH).toFixed(1);
+      areaPath += `${d} L${x(lastI).toFixed(1)},${baseY} L${x(run[0].i).toFixed(1)},${baseY} Z `;
     }
   }
 
@@ -512,7 +515,7 @@ function scoreChart(pts, threshold) {
 
   // Horizontal grid + threshold.
   const grid = [0, 0.5, 1].map((f) => {
-    const gy = P + f * (H - 2 * P);
+    const gy = P + f * plotH;
     const gv = hi - f * (hi - lo);
     return `<line class="chart-grid" x1="${P}" y1="${gy.toFixed(1)}" x2="${W - P}" y2="${gy.toFixed(1)}"/>
       <text class="chart-tick" x="${W - P - 4}" y="${(gy + 3).toFixed(1)}" text-anchor="end">${Math.round(gv)}</text>`;
@@ -520,9 +523,21 @@ function scoreChart(pts, threshold) {
   const thresholdLine = isNum(threshold)
     ? `<line class="chart-threshold" x1="${P}" y1="${y(threshold).toFixed(1)}" x2="${W - P}" y2="${y(threshold).toFixed(1)}"/>` : "";
 
+  let axis = "";
+  if (opts.timeAxis && pts.length > 1) {
+    const fmtT = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    for (let k = 0; k <= 5; k += 1) {
+      const idx = Math.round((k / 5) * (pts.length - 1));
+      const p = pts[idx];
+      if (p && p.t) {
+        axis += `<text class="chart-tick axis" x="${x(idx).toFixed(1)}" y="${H - 5}" text-anchor="middle">${fmtT(p.t)}</text>`;
+      }
+    }
+  }
+
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
       aria-label="Score-Verlauf der letzten Minuten">
-    ${grid}${thresholdLine}
+    ${grid}${thresholdLine}${axis}
     ${areaPath ? `<path class="chart-area" d="${areaPath}"/>` : ""}
     <g>${lines}</g>
   </svg>
@@ -554,7 +569,7 @@ function occupancyTimeline(pts) {
     <div class="timeline-axis"><span>vor ${Math.max(1, Math.round((Date.now() - pts[0].t) / 60000))} Min.</span><span>jetzt</span></div>`;
 }
 
-function decisionMeter(room) {
+function decisionMeter(room, opts = {}) {
   const st = room.stateSensor?.attributes || {};
   const ev = st.eval || {};
   const value = ev.value;
@@ -563,7 +578,10 @@ function decisionMeter(room) {
   const spread = isNum(ev.baseline_spread) ? ev.baseline_spread : null;
   if (!isNum(value) && !isNum(boundary)) return "";
 
-  const W = 320, H = 64, AX = 8, AW = W - 16, AY = 30;
+  const W = opts.w || 320, H = opts.h || 64;
+  const u = H / 64;                    // scale unit: all offsets derive from H
+  const AX = 8 * u, AW = W - 16 * u, AY = 30 * u;
+  const fs = Math.round(9 * u);
   const nums = [value, median, boundary].filter(isNum);
   if (!nums.length) return "";
   let lo = Math.min(...nums);
@@ -580,18 +598,18 @@ function decisionMeter(room) {
   let inner = "";
   if (isNum(median) && spread !== null) {
     const x0 = px(median - spread), x1 = px(median + spread);
-    inner += `<rect class="dm-band" x="${x0.toFixed(1)}" y="${AY - 9}" width="${(x1 - x0).toFixed(1)}" height="18" rx="4"/>`;
-    inner += `<line class="dm-median" x1="${px(median).toFixed(1)}" y1="${AY - 13}" x2="${px(median).toFixed(1)}" y2="${AY + 13}"/>`;
+    inner += `<rect class="dm-band" x="${x0.toFixed(1)}" y="${(AY - 9 * u).toFixed(1)}" width="${(x1 - x0).toFixed(1)}" height="${(18 * u).toFixed(1)}" rx="${(4 * u).toFixed(1)}"/>`;
+    inner += `<line class="dm-median" x1="${px(median).toFixed(1)}" y1="${(AY - 13 * u).toFixed(1)}" x2="${px(median).toFixed(1)}" y2="${(AY + 13 * u).toFixed(1)}"/>`;
   }
   if (isNum(boundary)) {
-    inner += `<line class="dm-boundary" x1="${px(boundary).toFixed(1)}" y1="${AY - 15}" x2="${px(boundary).toFixed(1)}" y2="${AY + 15}"/>`;
+    inner += `<line class="dm-boundary" x1="${px(boundary).toFixed(1)}" y1="${(AY - 15 * u).toFixed(1)}" x2="${px(boundary).toFixed(1)}" y2="${(AY + 15 * u).toFixed(1)}"/>`;
   }
   if (isNum(value)) {
-    inner += `<line class="dm-stem" x1="${px(value).toFixed(1)}" y1="${AY + 2}" x2="${px(value).toFixed(1)}" y2="${AY + 14}"/>
-      <circle class="dm-value" cx="${px(value).toFixed(1)}" cy="${AY - 4}" r="4"/>`;
+    inner += `<line class="dm-stem" x1="${px(value).toFixed(1)}" y1="${(AY + 2 * u).toFixed(1)}" x2="${px(value).toFixed(1)}" y2="${(AY + 14 * u).toFixed(1)}"/>
+      <circle class="dm-value" cx="${px(value).toFixed(1)}" cy="${(AY - 4 * u).toFixed(1)}" r="${Math.max(3, 4 * u).toFixed(1)}"/>`;
   }
-  inner += `<text class="dm-label" x="${AX}" y="${H - 6}">${lo.toFixed(2)}</text>
-    <text class="dm-label right" x="${W - AX}" y="${H - 6}">${hi.toFixed(2)}</text>`;
+  inner += `<text class="dm-label" x="${AX}" y="${H - 6 * u}" font-size="${fs}">${lo.toFixed(2)}</text>
+    <text class="dm-label right" x="${W - AX}" y="${H - 6 * u}" font-size="${fs}">${hi.toFixed(2)}</text>`;
 
   return `<div class="decision">
     <div class="decision-head"><span>Entscheidungsraum</span>
@@ -602,8 +620,8 @@ function decisionMeter(room) {
   </div>`;
 }
 
-function topLinksViz(room) {
-  const links = (room.stateSensor?.attributes?.top_links || []).slice(0, 6);
+function topLinksViz(room, limit = 6) {
+  const links = (room.stateSensor?.attributes?.top_links || room.scoreSensor?.attributes?.top_links || []).slice(0, limit);
   if (!links.length) return "";
   const max = Math.max(...links.map((l) => Math.abs(l.weight ?? l[1] ?? 0)), 1e-9);
   const rows = links.map((l) => {
@@ -617,6 +635,80 @@ function topLinksViz(room) {
     </div>`;
   }).join("");
   return `<div class="link-list">${rows}</div>`;
+}
+
+// Radial link-structure graph: the room in the center, one node per Thread
+// observer (the part before ":" in a link id), edge width = summed |weight|.
+// The layout is structural only — Thread diagnostics carry no positions, so
+// nothing here pretends to be a floor plan.
+function networkGraph(room, roomTitle) {
+  const st = room.stateSensor?.attributes || {};
+  const scoreAttrs = room.scoreSensor?.attributes || {};
+  const rawLinks = st.top_links || scoreAttrs.top_links || [];
+  const links = rawLinks
+    .map((l) => ({ id: String(l.link ?? l[0] ?? ""), w: Number(l.weight ?? l[1] ?? 0) }))
+    .filter((l) => l.id && Number.isFinite(l.w));
+  const linkCount = st.link_count ?? scoreAttrs.link_count ?? links.length;
+  if (!links.length) {
+    return `<div class="chart-empty">Keine Link-Daten für die Netzansicht.</div>`;
+  }
+
+  const groups = new Map();
+  for (const l of links) {
+    const obs = l.id.includes(":") ? l.id.split(":", 1)[0] : l.id;
+    const g = groups.get(obs) || { obs, n: 0, w: 0 };
+    g.n += 1;
+    g.w += l.w;
+    groups.set(obs, g);
+  }
+  const observers = [...groups.values()].sort((a, b) => Math.abs(b.w) - Math.abs(a.w));
+  const shown = observers.slice(0, 8);
+  const hidden = observers.length - shown.length;
+
+  const W = 560, H = 330, CX = W / 2, CY = H / 2 + 6, RX = 208, RY = 118;
+  const maxW = Math.max(...shown.map((g) => Math.abs(g.w)), 1e-9);
+  const maxN = Math.max(...shown.map((g) => g.n), 1);
+  const short = (s, n = 12) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+  let edges = "";
+  let nodes = "";
+  shown.forEach((g, i) => {
+    const ang = -Math.PI / 2 + (i * 2 * Math.PI) / Math.max(shown.length, 1);
+    const x = CX + RX * Math.cos(ang);
+    const y = CY + RY * Math.sin(ang);
+    g._x = x; g._y = y;
+    const wdt = 1 + 5 * (Math.abs(g.w) / maxW);
+    edges += `<line class="net-edge" x1="${CX}" y1="${CY}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"
+      stroke-width="${wdt.toFixed(1)}"><title>${esc(g.obs)} — ${g.n} Link(s), Σ Gewicht ${fmtNum(g.w)}</title></line>`;
+  });
+  shown.forEach((g) => {
+    const r = 8 + 8 * Math.sqrt(g.n / maxN);
+    const lx = g._x, ly = g._y;
+    const below = ly > CY + 10;
+    nodes += `<g class="net-obs">
+      <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="${r.toFixed(1)}">
+        <title>${esc(g.obs)} — ${g.n} Link(s), Σ Gewicht ${fmtNum(g.w)}</title></circle>
+      <text class="net-label" x="${lx.toFixed(1)}" y="${(ly + (below ? r + 14 : -r - 5)).toFixed(1)}" text-anchor="middle">${esc(short(g.obs))}</text>
+      <text class="net-count num" x="${lx.toFixed(1)}" y="${(ly + (below ? r + 25 : -r + 7)).toFixed(1)}" text-anchor="middle">${g.n}</text>
+    </g>`;
+  });
+
+  const title = short(roomTitle, 16);
+  const bw = Math.min(160, Math.max(88, title.length * 8 + 20));
+  const bh = 40;
+  const roomNode = `<g class="net-room">
+    <rect x="${(CX - bw / 2).toFixed(1)}" y="${(CY - bh / 2).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh}" rx="10">
+      <title>${esc(roomTitle)} — ${linkCount} Link(s) insgesamt</title></rect>
+    <text class="net-room-label" x="${CX}" y="${CY - 2}" text-anchor="middle">${esc(title)}</text>
+    <text class="net-room-sub num" x="${CX}" y="${CY + 14}" text-anchor="middle">${linkCount} Links</text>
+  </g>`;
+
+  return `<svg class="net" viewBox="0 0 ${W} ${H}" role="img"
+      aria-label="Link-Struktur des Raums ${esc(roomTitle)}">
+    ${edges}${nodes}${roomNode}
+  </svg>
+  <p class="net-note">Knoten = Thread-Beobachter, Kanten = diagnostische Links; Linienstärke = kumuliertes Modellgewicht. Die Anordnung ist strukturell — Thread-Diagnosen liefern keine Positionen.</p>
+  ${hidden > 0 ? `<p class="net-note">+${hidden} weitere Beobachter nur in der Link-Liste.</p>` : ""}`;
 }
 
 function captureProgress(room) {
@@ -736,7 +828,9 @@ function decisionExplanation(room) {
   return parts.join(" · ");
 }
 
-function roomCard(hass, room, roomId, pts, qualityThreshold) {
+// Shared per-room derivations used by both the overview card and the
+// full-room detail view.
+function roomBasics(room, roomId) {
   const label = roomId === "unassigned" ? "Nicht zugeordnete Links" : roomLabel(room, roomId);
   const status = roomStatus(room);
   const st = room.stateSensor?.attributes || {};
@@ -750,13 +844,10 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
   const ev = st.eval || {};
   const reliability = reliabilityScore(room);
   const explanation = decisionExplanation(room);
-  const qThreshold = Number(qualityThreshold);
-  const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
   const guide = roomId === "unassigned"
-    ? "Links, die keinem Raum zugeordnet werden konnten. Sie werden bewusst nicht kalibriert und nicht als Raum-Belegung gewertet."
+    ? "Links, die nenhum Raum zugeordnet werden konnten. Sie werden bewusst nicht kalibriert und nicht als Raum-Belegung gewertet."
     : statusGuide(room, status);
 
-  // Status line under the title: calibration phrase + last change age.
   const calState = room.calibration?.state;
   const updated = timeAgo(room.stateSensor?.last_updated || room.calibration?.last_updated);
   const subBits = [];
@@ -771,7 +862,37 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     ["empty", "occupied", "abort", "weights", "reset"].indexOf(a.attributes.calibration)
     - ["empty", "occupied", "abort", "weights", "reset"].indexOf(b.attributes.calibration));
 
-  const buttonHtml = buttons.map((b) => {
+  const metaBits = [
+    confidence ? `Konfidenz: ${esc(confidence)}` : "",
+    st.last_reason ? `Grund: ${esc(st.last_reason)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  return {
+    label, status, st, cal, scoreValue, presence, labelText, confidence,
+    linkCount, staleLinks, ev, reliability, explanation, guide,
+    subBits, captureNote, buttons, metaBits,
+  };
+}
+
+function roomHeaderHtml(b) {
+  return `<header class="room-head">
+    <div class="room-title">
+      <span class="presence-dot" style="background:${LABEL_VARS[b.presence] || LABEL_VARS.unknown}"></span>
+      <div>
+        <h2>${esc(b.label)}</h2>
+        ${b.subBits.length ? `<div class="room-sub">${b.subBits.join(" · ")}</div>` : ""}
+      </div>
+    </div>
+    <div class="badges">
+      ${presenceBadge(b.presence)}
+      ${statusBadge(b.status)}
+      ${reliabilityBadge(b.reliability)}
+    </div>
+  </header>`;
+}
+
+function roomButtonsHtml(buttons, status) {
+  return buttons.map((b) => {
     const kind = b.attributes.calibration;
     const battrs = b.attributes || {};
     const disabled = b.state === "unavailable"
@@ -791,8 +912,15 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     return `<button class="action ${kind}" data-action="press" data-entity="${esc(b.entity_id)}"
       ${disabled ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(text)}</button>`;
   }).join("");
+}
 
-  const metrics = [
+function roomMetricsHtml(room) {
+  const st = room.stateSensor?.attributes || {};
+  const cal = room.calibration?.attributes || {};
+  const ev = st.eval || {};
+  const linkCount = st.link_count ?? room.scoreSensor?.attributes?.link_count ?? 0;
+  const staleLinks = st.stale_links ?? 0;
+  return [
     metricTile("Messwert", isNum(ev.value) ? fmtNum(ev.value, 3) : null,
       isNum(ev.score_logit) ? `Logit ${fmtNum(ev.score_logit)}` : ""),
     metricTile("Baseline-Median", isNum(ev.baseline_median) ? fmtNum(ev.baseline_median, 3) : null,
@@ -809,43 +937,39 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     metricTile("Belegt-Ref.", isNum(cal.occupied_samples) || isNum(st.occupied_samples)
       ? `${cal.occupied_samples ?? st.occupied_samples}` : null, "belegte Samples"),
   ].join("");
+}
 
-  const metaBits = [
-    confidence ? `Konfidenz: ${esc(confidence)}` : "",
-    st.last_reason ? `Grund: ${esc(st.last_reason)}` : "",
-  ].filter(Boolean).join(" · ");
+function scoreBlockHtml(b) {
+  return `<div class="score-block">
+    ${scoreGauge(b.scoreValue, b.labelText)}
+    <div class="score-side">
+      <div class="score-big num">${b.scoreValue !== null ? `${Math.round(b.scoreValue)}%` : "–"}</div>
+      <div class="score-sub">${esc(b.labelText)}</div>
+      <div class="score-conf">${esc(b.confidence)}</div>
+    </div>
+  </div>`;
+}
 
-  return `<section class="card room room-${esc(status.key)}">
-    <header class="room-head">
-      <div class="room-title">
-        <span class="presence-dot" style="background:${LABEL_VARS[presence] || LABEL_VARS.unknown}"></span>
-        <div>
-          <h2>${esc(label)}</h2>
-          ${subBits.length ? `<div class="room-sub">${subBits.join(" · ")}</div>` : ""}
-        </div>
-      </div>
-      <div class="badges">
-        ${presenceBadge(presence)}
-        ${statusBadge(status)}
-        ${reliabilityBadge(reliability)}
-      </div>
-    </header>
+function roomCard(hass, room, roomId, pts, qualityThreshold) {
+  const b = roomBasics(room, roomId);
+  const qThreshold = Number(qualityThreshold);
+  const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
+  const buttonHtml = roomButtonsHtml(b.buttons, b.status);
+  const metrics = roomMetricsHtml(room);
+
+  return `<section class="card room room-${esc(b.status.key)}">
+    ${roomHeaderHtml(b)}
 
     <div class="room-main">
-      <div class="score-block">
-        ${scoreGauge(scoreValue, labelText)}
-        <div class="score-side">
-          <div class="score-big num">${scoreValue !== null ? `${Math.round(scoreValue)}%` : "–"}</div>
-          <div class="score-sub">${esc(labelText)}</div>
-          <div class="score-conf">${esc(confidence)}</div>
-        </div>
-      </div>
-
+      ${scoreBlockHtml(b)}
       <div class="viz-stack">
         ${captureProgress(room)}
         ${decisionMeter(room)}
         <div class="chart-wrap">
-          <div class="chart-title">Score-Verlauf</div>
+          <div class="chart-title-row">
+            <span class="chart-title">Score-Verlauf</span>
+            <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+          </div>
           ${scoreChart(pts, threshold)}
         </div>
         ${occupancyTimeline(pts)}
@@ -856,25 +980,150 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
 
     <div class="reliability-row">
       <span class="reliability-label">Zuverlässigkeit</span>
-      ${reliabilityBar(reliability)}
+      ${reliabilityBar(b.reliability)}
     </div>
 
-    <p class="guide">${esc(guide)}</p>
-    ${captureNote}
+    <p class="guide">${esc(b.guide)}</p>
+    ${b.captureNote}
     ${evidenceChips(room)}
-    ${metaBits ? `<p class="meta">${metaBits}</p>` : ""}
+    ${b.metaBits ? `<p class="meta">${b.metaBits}</p>` : ""}
 
     <details class="details" data-detail="${esc(roomId)}:tech">
       <summary>Details & Links</summary>
       <div class="details-body">
-        ${explanation ? `<p class="mono-line">${esc(explanation)}</p>` : ""}
+        ${b.explanation ? `<p class="mono-line">${esc(b.explanation)}</p>` : ""}
         ${topLinksViz(room)}
-        ${reliabilityDetails(reliability, `${roomId}:reliability`)}
+        ${reliabilityDetails(b.reliability, `${roomId}:reliability`)}
       </div>
     </details>
 
-    ${buttonHtml ? `<div class="actions">${buttonHtml}</div>` : ""}
+    <div class="actions">
+      <button class="action ghost open" data-action="open-room" data-room="${esc(roomId)}"><span class="action-icon">›</span>Raum-Details</button>
+      ${buttonHtml}
+    </div>
   </section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Full-room detail view
+// ---------------------------------------------------------------------------
+
+const CAL_LIGHT = {
+  maturing: ["Selbst-Kalibrierung: reift", "warn"],
+  ready: ["Selbst-Kalibrierung: bereit", "ok"],
+  quiet_indistinguishable: ["Selbst-Kalibrierung: leise Anwesenheit nicht trennbar", "warn"],
+};
+
+function calibrationCard(room) {
+  const st = room.stateSensor?.attributes || {};
+  const cal = room.calibration?.attributes || {};
+  const src = { ...st, ...cal };
+  const baseline = src.baseline_samples;
+  const minBaseline = src.min_baseline;
+  const occupied = src.occupied_samples;
+  const hasOccupiedRef = src.occupied_reference;
+  const light = CAL_LIGHT[src.calibration_light];
+
+  const bar = (label, value, max, suffix = "") => {
+    if (!isNum(value) || !isNum(max) || max <= 0) return "";
+    const pct = Math.min(100, (value / max) * 100);
+    return `<div class="progress-row"><span>${esc(label)}</span>
+      <span class="progress"><i style="width:${pct.toFixed(1)}%"></i></span>
+      <span class="num">${value}/${max}${esc(suffix)}</span></div>`;
+  };
+
+  const rows = [
+    bar("Leer-Referenz", baseline, minBaseline, " Samples"),
+    bar("Belegt-Referenz", hasOccupiedRef ? occupied : null, minBaseline, " Samples"),
+  ].join("");
+  if (!rows && !light && !src.model_state) return "";
+
+  return `<section class="card">
+    <h2>Kalibrierung</h2>
+    <div class="cal-head">
+      ${src.model_state ? `<span class="badge ${modelTone(src.model_state)}">${esc(src.model_state)}</span>` : ""}
+      ${light ? `<span class="badge ${light[1]}">${esc(light[0])}</span>` : ""}
+      ${src.capture_kind ? `<span class="chip">${esc(KIND_TEXT[src.capture_kind] || src.capture_kind)}</span>` : ""}
+      ${src.away_learning ? `<span class="chip warn-chip">Away-Lernen aktiv</span>` : ""}
+    </div>
+    ${rows}
+    ${src.next_step ? `<p class="meta">Nächster Schritt: ${esc(src.next_step)}</p>` : ""}
+    ${src.calibration_reason ? `<p class="meta mono-line-inline">${esc(src.calibration_reason)}</p>` : ""}
+  </section>`;
+}
+
+function modelTone(modelState) {
+  return { ready: "ok", capturing: "warn live", stale: "error" }[modelState] || "";
+}
+
+function roomDetail(room, roomId, pts, qualityThreshold) {
+  const b = roomBasics(room, roomId);
+  const qThreshold = Number(qualityThreshold);
+  const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
+  const buttonHtml = roomButtonsHtml(b.buttons, b.status);
+  const metrics = roomMetricsHtml(room);
+  const linksAll = topLinksViz(room, 12);
+
+  return `
+    <div class="detail-bar">
+      <button class="action ghost" data-action="close-room"><span class="action-icon">‹</span>Zur Übersicht</button>
+      <span class="detail-room-id mono">${esc(roomId)}</span>
+    </div>
+
+    <section class="card room-hero room-${esc(b.status.key)}">
+      ${roomHeaderHtml(b)}
+      <div class="detail-hero-grid">
+        <div class="detail-score">
+          ${scoreBlockHtml(b)}
+        </div>
+        <div class="detail-side">
+          ${captureProgress(room)}
+          <p class="guide">${esc(b.guide)}</p>
+          ${b.captureNote}
+          ${evidenceChips(room)}
+          ${b.metaBits ? `<p class="meta">${b.metaBits}</p>` : ""}
+        </div>
+      </div>
+      ${b.explanation ? `<details class="details" data-detail="${esc(roomId)}:explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono-line">${esc(b.explanation)}</p></details>` : ""}
+      ${buttonHtml ? `<div class="actions">${buttonHtml}</div>` : ""}
+    </section>
+
+    <div class="detail-grid">
+      <section class="card span-all">
+        <div class="chart-title-row">
+          <h2>Score-Verlauf</h2>
+          <button class="enlarge-btn" data-action="enlarge" data-modal="score" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+        </div>
+        ${scoreChart(pts, threshold, { w: 1100, h: 300, timeAxis: true })}
+        ${occupancyTimeline(pts)}
+      </section>
+
+      <section class="card">
+        <div class="chart-title-row">
+          <h2>Entscheidungsraum</h2>
+          <button class="enlarge-btn" data-action="enlarge" data-modal="decision" data-room="${esc(roomId)}" title="Vergrößern">⤢</button>
+        </div>
+        ${decisionMeter(room, { w: 640, h: 120 })}
+        ${metrics ? `<div class="metrics detail-metrics">${metrics}</div>` : ""}
+      </section>
+
+      <section class="card">
+        <h2>Netzwerk</h2>
+        ${networkGraph(room, b.label)}
+        ${linksAll}
+      </section>
+
+      ${calibrationCard(room)}
+
+      <section class="card">
+        <h2>Zuverlässigkeit</h2>
+        <div class="reliability-row">
+          <span class="reliability-label">Score</span>
+          ${reliabilityBar(b.reliability)}
+        </div>
+        ${reliabilityDetails(b.reliability, `${roomId}:reliability`)}
+      </section>
+    </div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1293,15 @@ class ThreadsensePanel extends HTMLElement {
     this._savingSettings = false;
     this._buffers = new Map();   // roomId -> { seeded, pts: [{t,v,l}] }
     this._qualityPts = [];      // global data-quality samples [{t,v}]
+    this._viewRoom = null;      // roomId of the open detail view, or null
+    this._modal = null;         // { kind: "score"|"decision", room: roomId }
+    // Esc closes the modal first, then leaves the room detail view. Bound on
+    // document so it also works when focus sits outside the shadow root.
+    this._onKeydown = (ev) => {
+      if (ev.key !== "Escape") return;
+      if (this._modal) { this._modal = null; this._render(); }
+      else if (this._viewRoom) { this._viewRoom = null; this._render(); }
+    };
   }
 
   set hass(hass) {
@@ -1056,6 +1314,7 @@ class ThreadsensePanel extends HTMLElement {
     // frontend does not reassign `hass`. Input values live in _settingsDraft
     // so the 5 s re-render does not wipe what the user is typing.
     this._timer = setInterval(() => this._render(), 5000);
+    document.addEventListener("keydown", this._onKeydown);
     if (this._listenersAttached) return;
     this._listenersAttached = true;
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
@@ -1066,6 +1325,7 @@ class ThreadsensePanel extends HTMLElement {
   disconnectedCallback() {
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
+    document.removeEventListener("keydown", this._onKeydown);
   }
 
   async _press(entityId) {
@@ -1109,18 +1369,46 @@ class ThreadsensePanel extends HTMLElement {
   }
 
   _onClick(ev) {
-    const btn = ev.target.closest("button[data-action]");
-    if (!btn) return;
+    const el = ev.target.closest("[data-action]");
+    if (!el) return;
+    const action = el.dataset.action;
+    // The backdrop covers the whole modal; only a click on the backdrop
+    // element itself may close — inner clicks bubble up to it as well.
+    if (action === "modal-backdrop") {
+      if (ev.target === el) { this._modal = null; this._render(); }
+      return;
+    }
+    if (action === "modal-close") {
+      this._modal = null;
+      this._render();
+      return;
+    }
+    if (action === "enlarge") {
+      this._modal = { kind: el.dataset.modal, room: el.dataset.room };
+      this._render();
+      return;
+    }
+    if (action === "open-room") {
+      this._viewRoom = el.dataset.room;
+      this._modal = null;
+      this._render();
+      return;
+    }
+    if (action === "close-room") {
+      this._viewRoom = null;
+      this._render();
+      return;
+    }
     const { away } = entitiesByRoom(this._hass);
-    if (btn.dataset.action === "press") {
-      const entityId = btn.dataset.entity;
-      if (entityId?.includes("reset") || btn.classList.contains("reset")) {
+    if (action === "press") {
+      const entityId = el.dataset.entity;
+      if (entityId?.includes("reset") || el.classList.contains("reset")) {
         if (!window.confirm("Modell wirklich zurücksetzen? Alle Kalibrierungen des Raums gehen verloren.")) return;
       }
       this._press(entityId);
-    } else if (btn.dataset.action === "away" && away) {
+    } else if (action === "away" && away) {
       this._toggleAway(away.entity_id, away.state !== "on");
-    } else if (btn.dataset.action === "save-settings") {
+    } else if (action === "save-settings") {
       this._saveSettings();
     }
   }
@@ -1243,6 +1531,29 @@ class ThreadsensePanel extends HTMLElement {
     }
   }
 
+  _modalHtml(rooms, qualityThreshold) {
+    if (!this._modal) return "";
+    const room = rooms.get(this._modal.room);
+    if (!room) { this._modal = null; return ""; }
+    const pts = this._buffers.get(this._modal.room)?.pts || [];
+    const q = Number(qualityThreshold);
+    const threshold = Number.isFinite(q) ? q * 100 : null;
+    const isScore = this._modal.kind === "score";
+    const title = isScore ? "Score-Verlauf" : "Entscheidungsraum";
+    const body = isScore
+      ? scoreChart(pts, threshold, { w: 1200, h: 340, timeAxis: true })
+      : decisionMeter(room, { w: 1000, h: 200 });
+    return `<div class="modal-backdrop" data-action="modal-backdrop">
+      <div class="modal" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="modal-head">
+          <h3>${esc(title)}</h3>
+          <button class="modal-close" data-action="modal-close" title="Schließen (Esc)">✕</button>
+        </div>
+        ${body}
+      </div>
+    </div>`;
+  }
+
   _render() {
     if (!this._hass) return;
     const ui = this._captureUiState();
@@ -1268,9 +1579,39 @@ class ThreadsensePanel extends HTMLElement {
       ? `${Number(quality.state).toFixed(0)}%` : null;
     const updatedAgo = timeAgo(quality?.last_updated);
 
-    const roomHtml = roomIds.map((id) =>
+    const detailRoom = this._viewRoom && rooms.has(this._viewRoom) ? this._viewRoom : null;
+    if (this._viewRoom && !detailRoom) this._viewRoom = null;
+    const roomHtml = detailRoom ? "" : roomIds.map((id) =>
       roomCard(this._hass, rooms.get(id), id, this._buffers.get(id)?.pts || [],
                qualityThreshold)).join("");
+
+    const pageHtml = detailRoom
+      ? roomDetail(rooms.get(detailRoom), detailRoom,
+          this._buffers.get(detailRoom)?.pts || [], qualityThreshold)
+      : `<header class="hero">
+        <div>
+          <h1>ThreadSense</h1>
+          <p class="sub">Bereichsbezogene Belegungs-Erkennung auf Basis bestehender Thread-Diagnosen — anonym, area-level, ohne Identität.</p>
+        </div>
+        <div class="hero-stats">
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
+          ${qualityPct ? `<span class="stat-chip muted">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
+          ${updatedAgo ? `<span class="stat-chip muted">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
+        </div>
+      </header>
+      <div class="grid">
+        <div class="rooms">
+          ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
+        </div>
+        <div class="overview">
+          ${awayCard(this._hass, away)}
+          ${qualityCard(quality, this._qualityPts)}
+          ${infoCard()}
+        </div>
+        ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings)}
+      </div>`;
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -1571,6 +1912,76 @@ class ThreadsensePanel extends HTMLElement {
         .field.check input { margin-top: 3px; accent-color: var(--ts-accent); width: 16px; height: 16px; }
         .meta-inline { font-size: 0.74rem; color: var(--secondary-text-color, #8a93a0); }
 
+        /* ---------- Detail view ---------- */
+        .detail-bar { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+        .detail-room-id { color: var(--secondary-text-color, #8a93a0); font-size: 0.8rem; }
+        .room-hero { margin-bottom: 16px; }
+        .room-hero.room-capturing { border-color: color-mix(in srgb, var(--ts-warn) 45%, var(--ts-border)); }
+        .detail-hero-grid { display: grid; gap: 18px; margin-top: 10px;
+          grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+        @media (max-width: 720px) { .detail-hero-grid { grid-template-columns: 1fr; } }
+        .detail-score { display: flex; justify-content: center; padding: 6px 0; }
+        .detail-score .gauge { width: 150px; }
+        .detail-score .score-big { font-size: 2.4rem; }
+        .detail-grid { display: grid; gap: 16px;
+          grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); }
+        .detail-grid .span-all { grid-column: 1 / -1; }
+        .chart-title-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+        .chart-title-row h2 { margin: 0; }
+        .enlarge-btn {
+          background: var(--ts-card-2); color: var(--secondary-text-color, #9aa4b0);
+          border: 1px solid var(--ts-border); border-radius: 8px;
+          width: 30px; height: 30px; font-size: 0.95rem; cursor: pointer; line-height: 1;
+          transition: color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+        }
+        .enlarge-btn:hover { color: var(--ts-accent); border-color: var(--ts-accent); transform: scale(1.06); }
+        .detail-metrics { margin-top: 14px; }
+        .cal-head { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+        .mono-line-inline { font-family: var(--code-font-family, ui-monospace, monospace);
+          font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0);
+          background: var(--ts-card-2); border-radius: 8px; padding: 6px 10px; margin: 8px 0 0; }
+        .action.open { border-style: dashed; }
+
+        /* ---------- Network graph ---------- */
+        .net { width: 100%; height: auto; display: block; }
+        .net-edge { stroke: var(--ts-accent); opacity: 0.4; stroke-linecap: round; }
+        .net-obs circle { fill: var(--ts-card); stroke: var(--ts-accent); stroke-width: 1.6; opacity: 0.95; }
+        .net-obs text { fill: var(--secondary-text-color, #9aa4b0); }
+        .net-label { font-size: 11px; }
+        .net-count { font-size: 10px; font-weight: 700; fill: var(--ts-accent); }
+        .net-room rect { fill: color-mix(in srgb, var(--ts-accent) 22%, var(--ts-card-2));
+          stroke: var(--ts-accent); stroke-width: 1.6; }
+        .net-room-label { font-size: 12px; font-weight: 700; fill: var(--primary-text-color, #e3e6ea); }
+        .net-room-sub { font-size: 10px; fill: var(--secondary-text-color, #9aa4b0); }
+        .net-note { font-size: 0.74rem; color: var(--secondary-text-color, #8a93a0); margin: 8px 2px 0; }
+
+        /* ---------- Modal (vergrößerte Grafiken) ---------- */
+        .modal-backdrop {
+          position: fixed; inset: 0; z-index: 100;
+          background: rgba(0, 0, 0, 0.55);
+          display: flex; align-items: center; justify-content: center;
+          padding: 24px; backdrop-filter: blur(2px);
+        }
+        .modal {
+          background: var(--ts-card); border: 1px solid var(--ts-border);
+          border-radius: var(--ts-radius); padding: 18px 20px;
+          width: min(1180px, 100%); max-height: calc(100vh - 48px);
+          overflow: auto; box-shadow: 0 18px 60px rgba(0,0,0,0.5);
+          animation: modal-in 0.18s ease;
+        }
+        @keyframes modal-in { from { opacity: 0; transform: translateY(10px) scale(0.98); } to { opacity: 1; transform: none; } }
+        .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+        .modal-head h3 { margin: 0; font-size: 1rem; }
+        .modal-close {
+          background: var(--ts-card-2); color: var(--secondary-text-color, #9aa4b0);
+          border: 1px solid var(--ts-border); border-radius: 8px;
+          width: 32px; height: 32px; font-size: 0.95rem; cursor: pointer; line-height: 1;
+        }
+        .modal-close:hover { color: var(--primary-text-color, #fff); border-color: var(--ts-accent); }
+        .modal .chart { height: auto; }
+        .modal .chart-tick { font-size: 12px; }
+        .modal .decision-meter { max-width: 1000px; }
+
         @media (max-width: 560px) {
           :host { padding: 14px 12px 48px; }
           .card { padding: 14px; }
@@ -1583,31 +1994,8 @@ class ThreadsensePanel extends HTMLElement {
         }
       </style>
 
-      <header class="hero">
-        <div>
-          <h1>ThreadSense</h1>
-          <p class="sub">Bereichsbezogene Belegungs-Erkennung auf Basis bestehender Thread-Diagnosen — anonym, area-level, ohne Identität.</p>
-        </div>
-        <div class="hero-stats">
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
-          <span class="stat-chip"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
-          ${qualityPct ? `<span class="stat-chip muted">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
-          ${updatedAgo ? `<span class="stat-chip muted">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
-        </div>
-      </header>
-
-      <div class="grid">
-        <div class="rooms">
-          ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
-        </div>
-        <div class="overview">
-          ${awayCard(this._hass, away)}
-          ${qualityCard(quality, this._qualityPts)}
-          ${infoCard()}
-        </div>
-        ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings)}
-      </div>`;
+      ${pageHtml}
+      ${this._modalHtml(rooms, qualityThreshold)}`;
     this._restoreUiState(ui);
   }
 }

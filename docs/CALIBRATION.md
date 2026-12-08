@@ -148,13 +148,15 @@ Configured sources are home-presence entities (`person.*`, `device_tracker.*`), 
 | 5 | House absent for less than `away_min_duration` | `unknown`, `away_pending` |
 | 6 | House absent, pets present, room in `pet_access_rooms` | `unknown`, `pet_access` |
 | 7 | House absent | `empty`, `house_away` |
-| 8 | Room activity sensor `on` | `occupied_active`, `room_active` |
+| 8 | Room activity sensor `on`, or `off` within `activity_hold` (90 s) | `occupied_active`, `room_active` |
 | 9 | Room quiet-occupancy source active | `occupied_quiet`, `room_quiet_source` |
 | 10 | Room armed (closed doors + prior motion, wasp-in-a-box) | `occupied_quiet`, `closed_room_motion` |
 | 11 | Otherwise, including unknown rooms | `unknown`, `no_evidence` |
 
 A contradicted absence (any motion while away) invalidates pending empty windows and blocks that source for `source_block` (24 h); a confirmed return validates them.
 The wasp-in-a-box rule arms a room only when motion occurs while all its doors are closed, and a door opening followed by any house motion confirms quiet occupancy.
+An activity sensor that drops out stays `occupied_active` for `activity_hold` (90 s) so brief dropouts do not fragment occupied windows below `min_window_occupied`; the hold also suspends the activity-`off` transition guard during its window, but never other guards (presence, alarm, doors).
+Because the hold is shorter than `min_window_occupied`, an isolated motion pulse still cannot form a committable window — only repeated motion keeps the label alive long enough to learn from.
 
 ### Quarantine buffer
 

@@ -273,6 +273,70 @@ def test_transition_guard_after_activity_off():
     assert decision.reason == "transition_guard"
 
 
+def test_activity_hold_keeps_room_occupied_after_off():
+    # Default tuning: 10 min guard, 90 s hold. Inside the hold the
+    # off-transition guard is suspended so the label survives the dropout.
+    labeler = CalibrationLabeler(_sources())
+    _home(labeler, T0 - timedelta(hours=1))
+    labeler.observe("binary_sensor.kitchen_motion", "on", T0)
+    off_at = T0 + timedelta(seconds=30)
+    labeler.observe("binary_sensor.kitchen_motion", "off", off_at)
+    inside = off_at + timedelta(seconds=60)
+    assert labeler.label("kitchen", inside) == \
+        LabelDecision(OCCUPIED_ACTIVE, "room_active")
+
+
+def test_activity_hold_expires_into_transition_guard():
+    tuning = LabelerTuning(transition_guard=timedelta(minutes=10))
+    labeler = CalibrationLabeler(_sources(), tuning)
+    _home(labeler, T0 - timedelta(hours=1))
+    labeler.observe("binary_sensor.kitchen_motion", "on", T0)
+    off_at = T0 + timedelta(seconds=30)
+    labeler.observe("binary_sensor.kitchen_motion", "off", off_at)
+    inside = off_at + timedelta(seconds=89)
+    assert labeler.label("kitchen", inside).label == OCCUPIED_ACTIVE
+    # Past the hold the regular guard still applies until its own expiry.
+    after = off_at + timedelta(seconds=90)
+    assert labeler.label("kitchen", after).reason == "transition_guard"
+
+
+def test_activity_hold_does_not_leak_to_other_rooms():
+    tuning = LabelerTuning(transition_guard=timedelta(0))
+    labeler = CalibrationLabeler(_sources(), tuning)
+    _home(labeler, T0 - timedelta(hours=1))
+    labeler.observe("binary_sensor.kitchen_motion", "on", T0)
+    off_at = T0 + timedelta(seconds=30)
+    labeler.observe("binary_sensor.kitchen_motion", "off", off_at)
+    decision = labeler.label("bedroom", off_at + timedelta(seconds=30))
+    assert decision == LabelDecision(UNKNOWN, "no_evidence")
+
+
+def test_activity_hold_does_not_bypass_other_guards():
+    tuning = LabelerTuning(transition_guard=timedelta(minutes=10))
+    labeler = CalibrationLabeler(_sources(), tuning)
+    _home(labeler, T0 - timedelta(hours=1))
+    labeler.observe("binary_sensor.kitchen_motion", "on", T0)
+    off_at = T0 + timedelta(seconds=30)
+    labeler.observe("binary_sensor.kitchen_motion", "off", off_at)
+    # A presence change during the hold re-arms the guard for every room.
+    change = off_at + timedelta(seconds=10)
+    labeler.observe("person.a", "not_home", change)
+    decision = labeler.label("kitchen", change + timedelta(seconds=30))
+    assert decision.reason == "transition_guard"
+
+
+def test_activity_hold_zero_disables_hold():
+    tuning = LabelerTuning(transition_guard=timedelta(0),
+                           activity_hold=timedelta(0))
+    labeler = CalibrationLabeler(_sources(), tuning)
+    _home(labeler, T0 - timedelta(hours=1))
+    labeler.observe("binary_sensor.kitchen_motion", "on", T0)
+    off_at = T0 + timedelta(seconds=30)
+    labeler.observe("binary_sensor.kitchen_motion", "off", off_at)
+    assert labeler.label("kitchen", off_at + timedelta(seconds=1)) == \
+        LabelDecision(UNKNOWN, "no_evidence")
+
+
 def test_away_pending_until_min_duration():
     tuning = LabelerTuning(away_min_duration=timedelta(minutes=20),
                            transition_guard=timedelta(0))

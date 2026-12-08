@@ -54,6 +54,11 @@ class LabelerTuning:
     away_min_duration: timedelta = timedelta(minutes=20)
     source_block: timedelta = timedelta(hours=24)
     exit_confirm_window: timedelta = timedelta(minutes=5)
+    # How long a room stays ``occupied_active`` after its activity sensor
+    # last reported ``off``. Kept well below ``min_window_occupied`` (3 min)
+    # so a single motion pulse alone can never form a committable window;
+    # only repeated motion keeps the label alive long enough to learn from.
+    activity_hold: timedelta = timedelta(seconds=90)
 
 
 @dataclass(frozen=True)
@@ -137,6 +142,9 @@ class CalibrationLabeler:
         self._alarm_changed_at: datetime | None = None
         self._door_changed_at: dict[str, datetime] = {}
         self._activity_off_at: dict[str, datetime] = {}
+        # room -> deadline until which the last activity ``off`` still
+        # counts as occupied (see LabelerTuning.activity_hold).
+        self._activity_hold_until: dict[str, datetime] = {}
         # Wasp-in-a-box: armed rooms (closed doors + inside motion) and
         # remembered door exits awaiting a follow-up motion confirmation.
         self._armed: set[str] = set()
@@ -186,6 +194,7 @@ class CalibrationLabeler:
             self._door_changed_at[room] = at
         elif kind == "activity" and room is not None and _norm(state) == _ACTIVITY_OFF:
             self._activity_off_at[room] = at
+            self._activity_hold_until[room] = at + self._tuning.activity_hold
 
         # Contradiction: motion inside the house while absence is declared.
         if (away_after and self._away_since is not None
@@ -215,11 +224,18 @@ class CalibrationLabeler:
         for room, label, start, end in self._manual:
             if room == room_id and start <= at < end:
                 return LabelDecision(label, "manual")
-        # 2. Transition guard after relevant state changes.
+        # 2. Transition guard after relevant state changes. An activity
+        # ``off`` inside its hold window is exempt: the hold exists precisely
+        # to keep labelling the room occupied across that transition.
         guard = self._tuning.transition_guard
+        activity_off = self._activity_off_at.get(room_id)
+        hold_until = self._activity_hold_until.get(room_id)
+        if (activity_off is not None and hold_until is not None
+                and at < hold_until):
+            activity_off = None
         candidates = [t for t in (self._presence_changed_at, self._alarm_changed_at,
                                   self._door_changed_at.get(room_id),
-                                  self._activity_off_at.get(room_id))
+                                  activity_off)
                       if t is not None]
         if any(timedelta(0) <= at - t < guard for t in candidates):
             return LabelDecision(UNKNOWN, "transition_guard")
@@ -240,6 +256,11 @@ class CalibrationLabeler:
         for entity_id in self._sources.room_activity.get(room_id, ()):
             if _norm(self._states.get(entity_id)) == _ACTIVITY_ON:
                 return LabelDecision(OCCUPIED_ACTIVE, "room_active")
+        if hold_until is not None and at < hold_until:
+            # The sensor dropped out less than ``activity_hold`` ago: recent
+            # motion still counts as active occupancy so brief dropouts do
+            # not fragment occupied windows below ``min_window_occupied``.
+            return LabelDecision(OCCUPIED_ACTIVE, "room_active")
         for entity_id in self._sources.room_quiet_occupied.get(room_id, ()):
             if _norm(self._states.get(entity_id)) in _QUIET_ACTIVE_STATES:
                 return LabelDecision(OCCUPIED_QUIET, "room_quiet_source")
@@ -279,6 +300,9 @@ class CalibrationLabeler:
         self._away_contradicted = False
         self._blocked_until = None
         self._pending_exits.clear()
+        # Seeded "off" states are snapshots, not observed motion endings;
+        # they must not fabricate an occupancy hold.
+        self._activity_hold_until.clear()
 
     # -- internals ----------------------------------------------------------
 
