@@ -5,6 +5,11 @@
  * sensor.threadsense_*_{state,score,calibration}, the per-room button.*
  * commissioning controls and the away-mode switch — so it works without any
  * backend changes and stays honest about what the model can and cannot know.
+ *
+ * On top of the entity state it keeps a small client-side ring buffer per
+ * room (score + label samples) to draw longer trend charts and an occupancy
+ * timeline than the 20-point `history` attribute alone allows. Nothing is
+ * persisted; buffers live only for the lifetime of the panel element.
  */
 
 const LABELS = {
@@ -13,9 +18,22 @@ const LABELS = {
   occupied: "Wahrscheinlich belegt",
 };
 
+const LABEL_SHORT = {
+  unknown: "unbekannt",
+  clear: "frei",
+  occupied: "belegt",
+};
+
+// Semantic colors for the three honest states. CSS variables on :host allow
+// theme overrides; the fallbacks match Home Assistant's light/dark palettes.
+const LABEL_VARS = {
+  clear: "var(--ts-clear, #43a047)",
+  occupied: "var(--ts-occupied, #fb8c00)",
+  unknown: "var(--ts-unknown, #90a4ae)",
+};
+
 const CONFIDENCE = {
   heuristic: "heuristische Schätzung",
-  model_v2_heuristic: "heuristische Schätzung",  // Legacy format
   low: "niedrig — begrenzte Link-Abdeckung",
   unavailable: "nicht verfügbar",
 };
@@ -38,182 +56,35 @@ const CAPTURE_KIND_GUIDE = {
   occupied: "Eine Person sollte sich während der gesamten Aufzeichnung im Raum aufhalten und zwischen verschiedenen Stellen wechseln — auch Sitzen ist okay, aber Bewegung verbessert die Messung.",
 };
 
-// Reliability scoring based on calibration status
-function reliabilityScore(room) {
-  const cal = room.calibration?.attributes || {};
-  const st = room.stateSensor?.attributes || {};
-  const modelState = cal.model_state || st.model_state || "learning";
-  const baseline = cal.baseline_samples ?? st.baseline_samples ?? 0;
-  const minBaseline = cal.min_baseline ?? st.min_baseline ?? 30;
-  const occupied = cal.occupied_samples ?? st.occupied_samples ?? 0;
-  const hasOccupiedRef = cal.occupied_reference ?? st.occupied_reference ?? false;
-  const evalData = cal.eval || st.eval || {};
-  const referenceStatus = evalData.occupied_reference_status;
-  const separation = evalData.reference_separation;
+const CAPTURE_RESULT = {
+  recalibration_required: "Neuberechnung erforderlich",
+  capture_finished_partial_coverage: "Aufzeichnung beendet — nur Teilabdeckung",
+  capture_finished_with_warning: "Aufzeichnung beendet (mit Warnung)",
+  capture_finished: "Aufzeichnung abgeschlossen",
+  capture_aborted: "Aufzeichnung abgebrochen",
+  capture_started: "Aufzeichnung gestartet",
+  model_reset: "Modell zurückgesetzt",
+};
 
-  let score = 0;
-  let maxScore = 100;
-  let factors = [];
+const EVIDENCE_MAP = {
+  no_intra_room_links: "keine raum-internen Links — nur Grenz-Signale",
+  weak_link_corroboration: "wenige Links bestätigen die Änderung",
+  no_usable_signal_features: "keine verwertbaren Link-Messungen",
+  no_links_assigned: "keine Links zugeordnet",
+  stale_no_eligible_samples: "zu lange keine frische Daten",
+  baseline_incomplete: "Baseline unvollständig",
+  capture_in_progress: "Kalibrierung läuft",
+  occupied_reference: "Belegt-Referenz aktiv",
+  weak_reference_separation: "schwache Trennung leer/belegt",
+  inverted_occupied_reference: "invertierte Belegt-Referenz",
+  inverted_occupied_reference_ignored: "invertierte Belegt-Referenz ignoriert",
+  occupied_label_suppressed_no_reference: "Belegt-Label unterdrückt (keine Referenz)",
+  no_score_headroom: "kein Bewertungs-Spielraum",
+};
 
-  // Baseline completeness (40 points)
-  if (baseline >= minBaseline) {
-    score += 40;
-    factors.push({ label: "Baseline vollständig", points: 40, max: 40 });
-  } else if (baseline > 0) {
-    const ratio = baseline / minBaseline;
-    const points = Math.round(40 * ratio);
-    score += points;
-    factors.push({ label: `Baseline ${baseline}/${minBaseline}`, points, max: 40 });
-  } else {
-    factors.push({ label: "Keine Baseline", points: 0, max: 40 });
-  }
-
-  // Occupied reference (30 points)
-  if (hasOccupiedRef && occupied >= minBaseline) {
-    score += 30;
-    factors.push({ label: "Belegt-Referenz vorhanden", points: 30, max: 30 });
-  } else if (hasOccupiedRef) {
-    const ratio = occupied / minBaseline;
-    const points = Math.round(30 * ratio);
-    score += points;
-    factors.push({ label: `Belegt-Referenz ${occupied}/${minBaseline}`, points, max: 30 });
-  } else {
-    factors.push({ label: "Keine Belegt-Referenz", points: 0, max: 30 });
-  }
-
-  // Reference quality (20 points)
-  if (referenceStatus === "usable" && separation >= 2.0) {
-    score += 20;
-    factors.push({ label: "Gute Referenz-Trennung", points: 20, max: 20 });
-  } else if (referenceStatus === "weak") {
-    score += 10;
-    factors.push({ label: "Schwache Referenz-Trennung", points: 10, max: 20 });
-  } else if (referenceStatus === "inverted") {
-    score += 0;
-    factors.push({ label: "Invertierte Referenz", points: 0, max: 20 });
-  } else {
-    factors.push({ label: "Keine Referenz-Evaluierung", points: 0, max: 20 });
-  }
-
-  // Model state (10 points)
-  if (modelState === "ready") {
-    score += 10;
-    factors.push({ label: "Modell bereit", points: 10, max: 10 });
-  } else if (modelState === "stale") {
-    score += 5;
-    factors.push({ label: "Modell veraltet", points: 5, max: 10 });
-  } else {
-    factors.push({ label: "Modell nicht bereit", points: 0, max: 10 });
-  }
-
-  // Quality warnings penalty
-  const hasWarning = cal.capture_quality_warning || st.capture_quality_warning;
-  if (hasWarning) {
-    score = Math.max(0, score - 15);
-    factors.push({ label: "Qualitätswarnung", points: -15, max: 0 });
-  }
-
-  return {
-    score: Math.min(100, Math.max(0, score)),
-    maxScore,
-    factors,
-    level: score >= 80 ? "excellent" : score >= 60 ? "good" : score >= 40 ? "fair" : score >= 20 ? "poor" : "unreliable",
-    label: score >= 80 ? "Hoch zuverlässig" : score >= 60 ? "Zuverlässig" : score >= 40 ? "Mäßig" : score >= 20 ? "Unzuverlässig" : "Sehr unzuverlässig"
-  };
-}
-
-function reliabilityBadge(reliability) {
-  const colors = {
-    excellent: "var(--success-color, #43a047)",
-    good: "var(--success-color, #66bb6a)",
-    fair: "var(--warning-color, #ef6c00)",
-    poor: "var(--warning-color, #ff9800)",
-    unreliable: "var(--error-color, #c62828)"
-  };
-  return `<span class="badge" style="background: ${colors[reliability.level]};">${esc(reliability.label)}</span>`;
-}
-
-function reliabilityBar(reliability) {
-  const percentage = (reliability.score / reliability.maxScore) * 100;
-  const color = reliability.level === "excellent" || reliability.level === "good" ? "var(--success-color, #43a047)" :
-                reliability.level === "fair" || reliability.level === "poor" ? "var(--warning-color, #ef6c00)" :
-                "var(--error-color, #c62828)";
-  return `<div class="reliability-bar">
-    <div class="reliability-fill" style="width: ${percentage}%; background: ${color};"></div>
-    <span class="reliability-text">${reliability.score}%</span>
-  </div>`;
-}
-
-function reliabilityDetails(reliability, detailKey) {
-  return `<details class="reliability-details"${detailKey ? ` data-detail="${esc(detailKey)}"` : ""}>
-    <summary>Zuverlässigkeits-Analyse</summary>
-    <div class="reliability-factors">
-      ${reliability.factors.map(f => `
-        <div class="factor ${f.points < 0 ? 'negative' : ''}">
-          <span class="factor-label">${esc(f.label)}</span>
-          <span class="factor-points">${f.points > 0 ? '+' : ''}${f.points}/${f.max}</span>
-        </div>
-      `).join('')}
-    </div>
-  </details>`;
-}
-
-// Simple sparkline graph for score history
-function scoreSparkline(room) {
-  const scoreSensor = room.scoreSensor;
-  if (!scoreSensor || !scoreSensor.attributes?.history) return "";
-
-  const history = scoreSensor.attributes.history.slice(-20); // Last 20 points
-  if (history.length < 2) return "";
-
-  const width = 120;
-  const height = 30;
-  const padding = 2;
-
-  // History is now a simple array of numbers
-  const values = history.filter(v => v !== null && v !== undefined && !isNaN(v));
-  if (values.length < 2) return "";
-
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min || 1;
-
-  const points = values.map((v, i) => {
-    const x = padding + (i / (values.length - 1)) * (width - 2 * padding);
-    const y = height - padding - ((v - min) / range) * (height - 2 * padding);
-    return `${x},${y}`;
-  }).join(' ');
-
-  return `<svg class="sparkline" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-    <polyline points="${points}" fill="none" stroke="var(--primary-color, #03a9f4)" stroke-width="1.5"/>
-  </svg>`;
-}
-
-// Gauge chart for current score
-function scoreGauge(scoreValue) {
-  if (scoreValue === null) return "";
-
-  const percentage = scoreValue;
-  const radius = 40;
-  const circumference = 2 * Math.PI * radius;
-  const strokeDasharray = circumference;
-  const strokeDashoffset = circumference - (percentage / 100) * circumference;
-
-  const color = percentage >= 70 ? "var(--error-color, #c62828)" :
-                percentage >= 50 ? "var(--warning-color, #ef6c00)" :
-                percentage >= 30 ? "var(--warning-color, #ff9800)" :
-                "var(--success-color, #43a047)";
-
-  return `<div class="gauge-container">
-    <svg class="gauge" width="100" height="100" viewBox="0 0 100 100">
-      <circle cx="50" cy="50" r="${radius}" fill="none" stroke="var(--divider-color, #333)" stroke-width="8"/>
-      <circle cx="50" cy="50" r="${radius}" fill="none" stroke="${color}" stroke-width="8"
-              stroke-dasharray="${strokeDasharray}" stroke-dashoffset="${strokeDashoffset}"
-              stroke-linecap="round" transform="rotate(-90 50 50)"/>
-      <text x="50" y="50" text-anchor="middle" dy=".3em" class="gauge-text">${percentage.toFixed(0)}%</text>
-    </svg>
-  </div>`;
-}
+// ---------------------------------------------------------------------------
+// Small formatting helpers
+// ---------------------------------------------------------------------------
 
 function esc(value) {
   return String(value ?? "")
@@ -234,6 +105,29 @@ function fmtMinutes(seconds) {
   const m = Math.round(seconds / 60);
   return m >= 60 ? `${Math.floor(m / 60)} Std. ${m % 60} Min.` : `${m} Min.`;
 }
+
+function fmtNum(value, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "–";
+  return Number(value).toFixed(digits);
+}
+
+function timeAgo(iso) {
+  if (!iso) return "";
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return "";
+  const s = Math.max(0, Math.round((Date.now() - then) / 1000));
+  if (s < 10) return "gerade eben";
+  if (s < 60) return `vor ${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `vor ${m} Min.`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `vor ${h} Std.`;
+  return `vor ${Math.floor(h / 24)} Tagen`;
+}
+
+// ---------------------------------------------------------------------------
+// Entity discovery (unchanged contract)
+// ---------------------------------------------------------------------------
 
 function entitiesByRoom(hass) {
   const rooms = new Map();
@@ -278,6 +172,28 @@ function roomLabel(room, fallback) {
   return stripped || fallback;
 }
 
+function roomPresenceLabel(room) {
+  const st = room.stateSensor;
+  if (st && ["occupied", "clear", "unknown"].includes(st.state)) return st.state;
+  const l = room.scoreSensor?.attributes?.label;
+  return ["occupied", "clear", "unknown"].includes(l) ? l : "unknown";
+}
+
+function roomScoreValue(room) {
+  const score = room.scoreSensor;
+  const raw = score?.state;
+  if (raw === null || raw === undefined || raw === "unknown" || raw === "unavailable") {
+    const p = room.stateSensor?.attributes?.probability;
+    return typeof p === "number" ? p * 100 : null;
+  }
+  const v = Number(raw);
+  return Number.isFinite(v) ? v : null;
+}
+
+// ---------------------------------------------------------------------------
+// Room status / guides (kept semantics, restyled output)
+// ---------------------------------------------------------------------------
+
 function roomStatus(room) {
   const cal = room.calibration?.attributes || {};
   const st = room.stateSensor?.attributes || {};
@@ -306,17 +222,37 @@ function roomStatus(room) {
   return { key: "needs_calibration" };
 }
 
+// Lower sorts first: rooms that need attention surface at the top.
+const STATUS_ORDER = {
+  capturing: 0,
+  needs_empty: 1,
+  needs_calibration: 2,
+  recalibrate: 3,
+  stale: 4,
+  calibrated: 5,
+};
+
 function statusBadge(status) {
   const map = {
-    capturing: ["Kalibrierung läuft", "warn"],
-    calibrated: ["Kalibriert", "ok"],
-    needs_empty: ["Kalibrierung unvollständig", "warn"],
-    needs_calibration: ["Kalibrierung erforderlich", "warn"],
-    recalibrate: ["Neuberechnung nötig", "warn"],
-    stale: ["Veraltet", "error"],
+    capturing: ["Kalibrierung läuft", "warn", "live"],
+    calibrated: ["Kalibriert", "ok", ""],
+    needs_empty: ["Kalibrierung unvollständig", "warn", ""],
+    needs_calibration: ["Kalibrierung erforderlich", "warn", ""],
+    recalibrate: ["Neuberechnung nötig", "warn", ""],
+    stale: ["Veraltet", "error", ""],
   };
-  const [text, tone] = map[status.key] || ["Unbekannt", ""];
-  return `<span class="badge ${tone}">${esc(text)}</span>`;
+  const [text, tone, extra] = map[status.key] || ["Unbekannt", "", ""];
+  return `<span class="badge ${tone} ${extra}">${esc(text)}</span>`;
+}
+
+function presenceBadge(label) {
+  const map = {
+    occupied: ["Belegt", "occupied"],
+    clear: ["Frei", "clear"],
+    unknown: ["Unbekannt", "unknown"],
+  };
+  const [text, cls] = map[label] || map.unknown;
+  return `<span class="badge presence ${cls}">${esc(text)}</span>`;
 }
 
 function statusGuide(room, status) {
@@ -370,111 +306,466 @@ function statusGuide(room, status) {
   }
 }
 
-function evidenceText(room) {
+// ---------------------------------------------------------------------------
+// Reliability scoring (unchanged algorithm, restyled markup)
+// ---------------------------------------------------------------------------
+
+function reliabilityScore(room) {
+  const cal = room.calibration?.attributes || {};
   const st = room.stateSensor?.attributes || {};
-  const flags = (st.evidence || []).filter((e) => typeof e === "string");
-  const map = {
-    no_intra_room_links: "keine raum-internen Links — nur Grenz-Signale",
-    weak_link_corroboration: "wenige Links bestätigen die Änderung",
-    no_usable_signal_features: "keine verwertbaren Link-Messungen",
-    no_links_assigned: "keine Links zugeordnet",
-    stale_no_eligible_samples: "zu lange keine frischen Daten",
-    baseline_incomplete: "Baseline unvollständig",
-    capture_in_progress: "Kalibrierung läuft",
-    occupied_reference: "Belegt-Referenz aktiv",
-    weak_reference_separation: "schwache Trennung leer/belegt",
-    inverted_occupied_reference: "invertierte Belegt-Referenz",
-    inverted_occupied_reference_ignored: "invertierte Belegt-Referenz ignoriert",
-    occupied_label_suppressed_no_reference: "Belegt-Label unterdrückt (keine Referenz)",
-    no_score_headroom: "kein Bewertungs-Spielraum",
-    model_state_ready: "",
-    model_state_learning: "",
-    model_state_capturing: "",
-    model_state_stale: "",
+  const modelState = cal.model_state || st.model_state || "learning";
+  const baseline = cal.baseline_samples ?? st.baseline_samples ?? 0;
+  const minBaseline = cal.min_baseline ?? st.min_baseline ?? 30;
+  const occupied = cal.occupied_samples ?? st.occupied_samples ?? 0;
+  const hasOccupiedRef = cal.occupied_reference ?? st.occupied_reference ?? false;
+  const evalData = cal.eval || st.eval || {};
+  const referenceStatus = evalData.occupied_reference_status;
+  const separation = evalData.reference_separation;
+
+  let score = 0;
+  const factors = [];
+
+  if (baseline >= minBaseline) {
+    score += 40;
+    factors.push({ label: "Baseline vollständig", points: 40, max: 40 });
+  } else if (baseline > 0) {
+    const points = Math.round(40 * (baseline / minBaseline));
+    score += points;
+    factors.push({ label: `Baseline ${baseline}/${minBaseline}`, points, max: 40 });
+  } else {
+    factors.push({ label: "Keine Baseline", points: 0, max: 40 });
+  }
+
+  if (hasOccupiedRef && occupied >= minBaseline) {
+    score += 30;
+    factors.push({ label: "Belegt-Referenz vorhanden", points: 30, max: 30 });
+  } else if (hasOccupiedRef) {
+    const points = Math.round(30 * (occupied / minBaseline));
+    score += points;
+    factors.push({ label: `Belegt-Referenz ${occupied}/${minBaseline}`, points, max: 30 });
+  } else {
+    factors.push({ label: "Keine Belegt-Referenz", points: 0, max: 30 });
+  }
+
+  if (referenceStatus === "usable" && separation >= 2.0) {
+    score += 20;
+    factors.push({ label: "Gute Referenz-Trennung", points: 20, max: 20 });
+  } else if (referenceStatus === "weak") {
+    score += 10;
+    factors.push({ label: "Schwache Referenz-Trennung", points: 10, max: 20 });
+  } else if (referenceStatus === "inverted") {
+    factors.push({ label: "Invertierte Referenz", points: 0, max: 20 });
+  } else {
+    factors.push({ label: "Keine Referenz-Evaluierung", points: 0, max: 20 });
+  }
+
+  if (modelState === "ready") {
+    score += 10;
+    factors.push({ label: "Modell bereit", points: 10, max: 10 });
+  } else if (modelState === "stale") {
+    score += 5;
+    factors.push({ label: "Modell veraltet", points: 5, max: 10 });
+  } else {
+    factors.push({ label: "Modell nicht bereit", points: 0, max: 10 });
+  }
+
+  const hasWarning = cal.capture_quality_warning || st.capture_quality_warning;
+  if (hasWarning) {
+    score = Math.max(0, score - 15);
+    factors.push({ label: "Qualitätswarnung", points: -15, max: 0 });
+  }
+
+  return {
+    score: Math.min(100, Math.max(0, score)),
+    factors,
+    level: score >= 80 ? "excellent" : score >= 60 ? "good" : score >= 40 ? "fair" : score >= 20 ? "poor" : "unreliable",
+    label: score >= 80 ? "Hoch zuverlässig" : score >= 60 ? "Zuverlässig" : score >= 40 ? "Mäßig" : score >= 20 ? "Unzuverlässig" : "Sehr unzuverlässig"
   };
-  return flags
-    .map((f) => map[f])
-    .filter(Boolean)
-    .join("; ");
+}
+
+function reliabilityBadge(reliability) {
+  return `<span class="badge rel-${esc(reliability.level)}" title="Zuverlässigkeits-Score">${esc(reliability.label)}</span>`;
+}
+
+function reliabilityBar(reliability) {
+  const percentage = reliability.score;
+  const cls = reliability.level === "excellent" || reliability.level === "good" ? "good"
+    : reliability.level === "fair" || reliability.level === "poor" ? "warn" : "bad";
+  return `<div class="reliability" title="Zuverlässigkeit: ${percentage}/100">
+    <div class="reliability-track"><div class="reliability-fill ${cls}" style="width:${percentage}%"></div></div>
+    <span class="reliability-text num">${percentage}</span>
+  </div>`;
+}
+
+function reliabilityDetails(reliability, detailKey) {
+  return `<details class="details" data-detail="${esc(detailKey)}">
+    <summary>Zuverlässigkeits-Faktoren</summary>
+    <div class="factor-list">
+      ${reliability.factors.map((f) => `
+        <div class="factor ${f.points < 0 ? "neg" : ""}">
+          <span>${esc(f.label)}</span>
+          <span class="num">${f.points > 0 ? "+" : ""}${f.points}/${f.max}</span>
+        </div>`).join("")}
+    </div>
+  </details>`;
+}
+
+// ---------------------------------------------------------------------------
+// Charts and data trends (client-side ring buffer per room)
+// ---------------------------------------------------------------------------
+
+const BUFFER_MAX = 120;      // ~10 min at the default 5 s scan interval
+const SAMPLE_MIN_GAP_MS = 2500;
+
+function isNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+// Builds {t, v, l} samples for one room. Seeds once from the sensor's own
+// 20-point history attribute, then appends live samples throttled to avoid
+// duplicate points when `hass` updates faster than the scan interval.
+function sampleRoom(buf, room, now) {
+  const st = room.stateSensor?.attributes || {};
+  const score = roomScoreValue(room);
+  const label = roomPresenceLabel(room);
+
+  if (!buf.seeded) {
+    buf.seeded = true;
+    const hist = room.scoreSensor?.attributes?.history;
+    if (Array.isArray(hist)) {
+      const base = now - hist.length * SAMPLE_MIN_GAP_MS;
+      hist.forEach((v, i) => {
+        if (isNum(v)) buf.pts.push({ t: base + i * SAMPLE_MIN_GAP_MS, v, l: label });
+      });
+    }
+  }
+
+  const last = buf.pts[buf.pts.length - 1];
+  // Sub-second duplicate renders carry no information.
+  if (last && now - last.t < 500 && last.v === score && last.l === label) return;
+  const fresh = !last || now - last.t >= SAMPLE_MIN_GAP_MS;
+  const changed = !last || last.v !== score || last.l !== label;
+  if (!fresh && !changed) return;
+  buf.pts.push({ t: now, v: score, l: label });
+  if (buf.pts.length > BUFFER_MAX) buf.pts.splice(0, buf.pts.length - BUFFER_MAX);
+}
+
+function scoreChart(pts, threshold) {
+  const W = 640, H = 150, P = 10;
+  const numeric = pts.map((p, i) => ({ i, v: p.v })).filter((p) => isNum(p.v));
+  if (numeric.length < 2) {
+    return `<div class="chart-empty">Trend erscheint nach dem zweiten Messwert.</div>`;
+  }
+  let lo = Math.min(...numeric.map((p) => p.v));
+  let hi = Math.max(...numeric.map((p) => p.v));
+  if (isNum(threshold)) {
+    lo = Math.min(lo, threshold);
+    hi = Math.max(hi, threshold);
+  }
+  if (hi - lo < 8) { const mid = (hi + lo) / 2; lo = mid - 4; hi = mid + 4; }
+  const pad = (hi - lo) * 0.08;
+  lo -= pad; hi += pad;
+
+  const n = pts.length;
+  const x = (i) => P + (n === 1 ? 0 : (i / (n - 1)) * (W - 2 * P));
+  const y = (v) => H - P - ((v - lo) / (hi - lo)) * (H - 2 * P);
+
+  // Soft area under each contiguous run (gaps break the path).
+  let areaPath = "";
+  {
+    const runs = [];
+    let cur = [];
+    pts.forEach((p, i) => {
+      if (isNum(p.v)) cur.push({ i, v: p.v });
+      else if (cur.length) { runs.push(cur); cur = []; }
+    });
+    if (cur.length) runs.push(cur);
+    for (const run of runs) {
+      if (run.length < 2) continue;
+      const d = run.map((p, j) => `${j === 0 ? "M" : "L"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+      const lastI = run[run.length - 1].i;
+      areaPath += `${d} L${x(lastI).toFixed(1)},${H - P} L${x(run[0].i).toFixed(1)},${H - P} Z `;
+    }
+  }
+
+  // Segmented line colored by the presence label of each sample.
+  let lines = "";
+  let runLabel = null;
+  let run = [];
+  const flush = () => {
+    if (run.length >= 2) {
+      const d = run.map((p) => `${p.first ? "M" : "L"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+      lines += `<path class="chart-line seg-${esc(runLabel)}" d="${d}"/>`;
+    } else if (run.length === 1) {
+      const p = run[0];
+      lines += `<circle class="chart-dot seg-${esc(runLabel)}" cx="${x(p.i).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="2.5"/>`;
+    }
+    run = [];
+  };
+  pts.forEach((p, i) => {
+    const l = LABEL_VARS[p.l] ? p.l : "unknown";
+    if (!isNum(p.v)) { flush(); runLabel = null; return; }
+    if (l !== runLabel) { flush(); runLabel = l; }
+    run.push({ i, v: p.v, first: run.length === 0 });
+  });
+  flush();
+
+  // Horizontal grid + threshold.
+  const grid = [0, 0.5, 1].map((f) => {
+    const gy = P + f * (H - 2 * P);
+    const gv = hi - f * (hi - lo);
+    return `<line class="chart-grid" x1="${P}" y1="${gy.toFixed(1)}" x2="${W - P}" y2="${gy.toFixed(1)}"/>
+      <text class="chart-tick" x="${W - P - 4}" y="${(gy + 3).toFixed(1)}" text-anchor="end">${Math.round(gv)}</text>`;
+  }).join("");
+  const thresholdLine = isNum(threshold)
+    ? `<line class="chart-threshold" x1="${P}" y1="${y(threshold).toFixed(1)}" x2="${W - P}" y2="${y(threshold).toFixed(1)}"/>` : "";
+
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
+      aria-label="Score-Verlauf der letzten Minuten">
+    ${grid}${thresholdLine}
+    ${areaPath ? `<path class="chart-area" d="${areaPath}"/>` : ""}
+    <g>${lines}</g>
+  </svg>
+  <div class="chart-legend">
+    <span class="legend-item"><i class="dot seg-clear"></i>frei</span>
+    <span class="legend-item"><i class="dot seg-occupied"></i>belegt</span>
+    <span class="legend-item"><i class="dot seg-unknown"></i>unbekannt</span>
+    ${isNum(threshold) ? `<span class="legend-item threshold">Schwellwert ${Math.round(threshold)}%</span>` : ""}
+    <span class="legend-item muted num">${Math.round(lo)}–${Math.round(hi)}</span>
+  </div>`;
+}
+
+function occupancyTimeline(pts) {
+  if (pts.length < 2) return "";
+  // Collapse consecutive equal labels into runs.
+  const runs = [];
+  for (const p of pts) {
+    const l = LABEL_VARS[p.l] ? p.l : "unknown";
+    const last = runs[runs.length - 1];
+    if (last && last.l === l) last.n += 1;
+    else runs.push({ l, n: 1, t0: p.t, t1: p.t });
+    if (runs.length) runs[runs.length - 1].t1 = p.t;
+  }
+  const fmtT = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const bars = runs.map((r) =>
+    `<div class="tl-seg tl-${r.l}" style="flex:${r.n}" title="${esc(LABEL_SHORT[r.l] || r.l)} · ${fmtT(r.t0)}–${fmtT(r.t1)}"></div>`
+  ).join("");
+  return `<div class="timeline" aria-label="Belegungsverlauf">${bars}</div>
+    <div class="timeline-axis"><span>vor ${Math.max(1, Math.round((Date.now() - pts[0].t) / 60000))} Min.</span><span>jetzt</span></div>`;
+}
+
+function decisionMeter(room) {
+  const st = room.stateSensor?.attributes || {};
+  const ev = st.eval || {};
+  const value = ev.value;
+  const median = ev.baseline_median;
+  const boundary = ev.decision_boundary;
+  const spread = isNum(ev.baseline_spread) ? ev.baseline_spread : null;
+  if (!isNum(value) && !isNum(boundary)) return "";
+
+  const W = 320, H = 64, AX = 8, AW = W - 16, AY = 30;
+  const nums = [value, median, boundary].filter(isNum);
+  if (!nums.length) return "";
+  let lo = Math.min(...nums);
+  let hi = Math.max(...nums);
+  if (spread !== null && isNum(median)) {
+    lo = Math.min(lo, median - spread);
+    hi = Math.max(hi, median + spread);
+  }
+  if (hi - lo < 1e-6) { lo -= 0.5; hi += 0.5; }
+  const pad = (hi - lo) * 0.12;
+  lo -= pad; hi += pad;
+  const px = (v) => AX + ((v - lo) / (hi - lo)) * AW;
+
+  let inner = "";
+  if (isNum(median) && spread !== null) {
+    const x0 = px(median - spread), x1 = px(median + spread);
+    inner += `<rect class="dm-band" x="${x0.toFixed(1)}" y="${AY - 9}" width="${(x1 - x0).toFixed(1)}" height="18" rx="4"/>`;
+    inner += `<line class="dm-median" x1="${px(median).toFixed(1)}" y1="${AY - 13}" x2="${px(median).toFixed(1)}" y2="${AY + 13}"/>`;
+  }
+  if (isNum(boundary)) {
+    inner += `<line class="dm-boundary" x1="${px(boundary).toFixed(1)}" y1="${AY - 15}" x2="${px(boundary).toFixed(1)}" y2="${AY + 15}"/>`;
+  }
+  if (isNum(value)) {
+    inner += `<line class="dm-stem" x1="${px(value).toFixed(1)}" y1="${AY + 2}" x2="${px(value).toFixed(1)}" y2="${AY + 14}"/>
+      <circle class="dm-value" cx="${px(value).toFixed(1)}" cy="${AY - 4}" r="4"/>`;
+  }
+  inner += `<text class="dm-label" x="${AX}" y="${H - 6}">${lo.toFixed(2)}</text>
+    <text class="dm-label right" x="${W - AX}" y="${H - 6}">${hi.toFixed(2)}</text>`;
+
+  return `<div class="decision">
+    <div class="decision-head"><span>Entscheidungsraum</span>
+      <span class="legend-item"><i class="swatch band"></i>Baseline ± Streuung</span>
+      <span class="legend-item"><i class="swatch boundary"></i>Grenze</span>
+      <span class="legend-item"><i class="swatch value"></i>Messwert</span></div>
+    <svg class="decision-meter" viewBox="0 0 ${W} ${H}">${inner}</svg>
+  </div>`;
+}
+
+function topLinksViz(room) {
+  const links = (room.stateSensor?.attributes?.top_links || []).slice(0, 6);
+  if (!links.length) return "";
+  const max = Math.max(...links.map((l) => Math.abs(l.weight ?? l[1] ?? 0)), 1e-9);
+  const rows = links.map((l) => {
+    const id = String(l.link ?? l[0] ?? "?");
+    const w = l.weight ?? l[1] ?? 0;
+    const pct = Math.min(100, (Math.abs(w) / max) * 100);
+    return `<div class="link-row" title="${esc(id)}">
+      <span class="link-id mono">${esc(id.length > 22 ? `${id.slice(0, 21)}…` : id)}</span>
+      <span class="link-bar"><i style="width:${pct.toFixed(1)}%"></i></span>
+      <span class="link-w num">${fmtNum(w)}</span>
+    </div>`;
+  }).join("");
+  return `<div class="link-list">${rows}</div>`;
+}
+
+function captureProgress(room) {
+  const cal = room.calibration?.attributes || {};
+  const st = room.stateSensor?.attributes || {};
+  const src = { ...st, ...cal };
+  const elapsed = src.capture_elapsed_seconds;
+  const minSeconds = src.capture_min_seconds;
+  const covered = src.capture_links_covered;
+  const total = src.capture_links_total;
+  const samples = src.capture_samples;
+  if (elapsed === null || elapsed === undefined) return "";
+
+  const timePct = isNum(minSeconds) && minSeconds > 0
+    ? Math.min(100, (elapsed / minSeconds) * 100) : null;
+  const linkPct = isNum(covered) && isNum(total) && total > 0
+    ? Math.min(100, (covered / total) * 100) : null;
+
+  const bars = [];
+  if (timePct !== null) {
+    bars.push(`<div class="progress-row"><span>Zeit</span>
+      <span class="progress"><i style="width:${timePct.toFixed(1)}%"></i></span>
+      <span class="num">${fmtSeconds(elapsed)} / ${fmtMinutes(minSeconds)}</span></div>`);
+  }
+  if (linkPct !== null) {
+    bars.push(`<div class="progress-row"><span>Links</span>
+      <span class="progress"><i class="links" style="width:${linkPct.toFixed(1)}%"></i></span>
+      <span class="num">${covered}/${total}</span></div>`);
+  }
+  const meta = [];
+  if (isNum(samples)) meta.push(`Samples: ${samples}`);
+  const kind = src.capture_kind === "occupied" ? "belegt" : "leer";
+  return `<div class="capture">
+    <div class="capture-title">Aufzeichnung (${esc(kind)}) läuft</div>
+    ${bars.join("")}
+    ${meta.length ? `<div class="capture-meta num">${meta.join(" · ")}</div>` : ""}
+  </div>`;
+}
+
+function metricTile(label, value, sub = "") {
+  if (value === null || value === undefined || value === "") return "";
+  return `<div class="metric">
+    <span class="metric-label">${esc(label)}</span>
+    <span class="metric-value num">${esc(value)}</span>
+    ${sub ? `<span class="metric-sub">${esc(sub)}</span>` : ""}
+  </div>`;
+}
+
+function scoreGauge(scoreValue, labelText) {
+  if (scoreValue === null) return `<div class="gauge-fallback"><span class="score-num num">–</span></div>`;
+  const pct = Math.max(0, Math.min(100, scoreValue));
+  const r = 42;
+  const c = Math.PI * r; // half circumference
+  const offset = c * (1 - pct / 100);
+  const color = pct >= 70 ? "var(--ts-gauge-high, #c62828)"
+    : pct >= 50 ? "var(--ts-gauge-mid, #ef6c00)"
+    : pct >= 30 ? "var(--ts-gauge-low, #f9a825)"
+    : "var(--ts-gauge-ok, #43a047)";
+  const arc = `M 8 56 A ${r} ${r} 0 0 1 92 56`;
+  return `<div class="gauge-wrap">
+    <svg class="gauge" viewBox="0 0 100 62" role="img" aria-label="Score ${Math.round(pct)} Prozent">
+      <path class="gauge-track" d="${arc}"/>
+      <path class="gauge-fill" d="${arc}"
+        stroke="${color}" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"/>
+      <text class="gauge-num num" x="50" y="46">${Math.round(pct)}</text>
+      <text class="gauge-pct" x="50" y="57">%</text>
+    </svg>
+    <div class="gauge-label">${esc(labelText)}</div>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Room card
+// ---------------------------------------------------------------------------
+
+function evidenceChips(room) {
+  const st = room.stateSensor?.attributes || {};
+  const flags = (st.evidence || []).filter((e) => typeof e === "string" && EVIDENCE_MAP[e]);
+  if (!flags.length) return "";
+  return `<div class="chips">${flags.map((f) =>
+    `<span class="chip warn-chip" title="${esc(f)}">${esc(EVIDENCE_MAP[f])}</span>`).join("")}</div>`;
 }
 
 function decisionExplanation(room) {
   const st = room.stateSensor?.attributes || {};
-  const evalData = st.eval || {};
   const cal = room.calibration?.attributes || {};
-
+  const evalData = st.eval || {};
   if (!evalData.value && !cal.baseline_samples) return "";
 
   const parts = [];
-
-  // Current evaluation
-  if (evalData.value !== undefined) {
-    parts.push(`Aktueller Messwert: ${evalData.value.toFixed(3)}`);
-  }
-
-  // Baseline comparison
+  if (evalData.value !== undefined) parts.push(`Messwert: ${fmtNum(evalData.value, 3)}`);
   if (evalData.baseline_median !== undefined) {
-    parts.push(`Baseline-Median: ${evalData.baseline_median.toFixed(3)}`);
+    parts.push(`Baseline-Median: ${fmtNum(evalData.baseline_median, 3)}`);
     if (evalData.baseline_spread !== undefined) {
-      parts.push(`Baseline-Streuung: ±${evalData.baseline_spread.toFixed(3)}`);
+      parts.push(`Baseline-Streuung: ±${fmtNum(evalData.baseline_spread, 3)}`);
     }
   }
-
-  // Decision boundary
   if (evalData.decision_boundary !== undefined) {
-    parts.push(`Entscheidungsgrenze: ${evalData.decision_boundary.toFixed(3)}`);
+    parts.push(`Entscheidungsgrenze: ${fmtNum(evalData.decision_boundary, 3)}`);
   }
-
-  // Reference status
   if (evalData.occupied_reference_status) {
-    const statusMap = {
-      usable: "verwendbar",
-      weak: "schwach",
-      inverted: "invertiert",
-      missing: "fehlend"
-    };
+    const statusMap = { usable: "verwendbar", weak: "schwach", inverted: "invertiert", missing: "fehlend" };
     parts.push(`Referenz-Status: ${statusMap[evalData.occupied_reference_status] || evalData.occupied_reference_status}`);
   }
-
-  // Separation
   if (evalData.reference_separation !== undefined && evalData.reference_separation !== null) {
-    parts.push(`Referenz-Trennung: ${evalData.reference_separation.toFixed(2)}σ`);
+    parts.push(`Referenz-Trennung: ${fmtNum(evalData.reference_separation)}σ`);
   }
-
-  // Score logit
   if (evalData.score_logit !== undefined) {
-    parts.push(`Score-Logit: ${evalData.score_logit.toFixed(2)}`);
+    parts.push(`Score-Logit: ${fmtNum(evalData.score_logit)}`);
   }
-
-  // Candidate label
   if (evalData.candidate_label) {
-    const labelMap = { occupied: "belegt", clear: "frei", unknown: "unbekannt" };
-    parts.push(`Kandidaten-Label: ${labelMap[evalData.candidate_label] || evalData.candidate_label}`);
+    parts.push(`Kandidaten-Label: ${LABEL_SHORT[evalData.candidate_label] || evalData.candidate_label}`);
   }
-
-  // Link coverage
   if (evalData.baseline_links !== undefined || evalData.evidence_links !== undefined) {
     parts.push(`Links: ${evalData.evidence_links || 0}/${evalData.baseline_links || 0}`);
   }
-
   return parts.join(" · ");
 }
 
-function roomCard(hass, room, roomId) {
+function roomCard(hass, room, roomId, pts, qualityThreshold) {
   const label = roomId === "unassigned" ? "Nicht zugeordnete Links" : roomLabel(room, roomId);
   const status = roomStatus(room);
   const st = room.stateSensor?.attributes || {};
-  const score = room.scoreSensor;
-  const scoreValue = score?.state !== null && score?.state !== undefined && score.state !== "unknown" && score.state !== "unavailable"
-    ? Number(score.state) : null;
-  const labelText = LABELS[st.label] || st.label || LABELS.unknown;
-  const confidence = confidenceLabel(st.confidence);
-  const linkCount = st.link_count ?? 0;
-  const ev = evidenceText(room);
+  const cal = room.calibration?.attributes || {};
+  const scoreValue = roomScoreValue(room);
+  const presence = roomPresenceLabel(room);
+  const labelText = LABELS[st.label] || LABELS[presence] || LABELS.unknown;
+  const confidence = confidenceLabel(st.confidence ?? room.scoreSensor?.attributes?.confidence);
+  const linkCount = st.link_count ?? room.scoreSensor?.attributes?.link_count ?? 0;
+  const staleLinks = st.stale_links ?? 0;
+  const ev = st.eval || {};
   const reliability = reliabilityScore(room);
   const explanation = decisionExplanation(room);
-  const sparkline = scoreSparkline(room);
-  const gauge = scoreGauge(scoreValue);
+  const qThreshold = Number(qualityThreshold);
+  const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
+  const guide = roomId === "unassigned"
+    ? "Links, die keinem Raum zugeordnet werden konnten. Sie werden bewusst nicht kalibriert und nicht als Raum-Belegung gewertet."
+    : statusGuide(room, status);
+
+  // Status line under the title: calibration phrase + last change age.
+  const calState = room.calibration?.state;
+  const updated = timeAgo(room.stateSensor?.last_updated || room.calibration?.last_updated);
+  const subBits = [];
+  if (calState && !["unavailable", "unknown"].includes(calState)) subBits.push(esc(calState));
+  if (updated) subBits.push(`Aktualisiert ${updated}`);
+
+  const lastResult = CAPTURE_RESULT[cal.last_capture_result];
+  const captureNote = lastResult
+    ? `<div class="notice">${esc(lastResult)}</div>` : "";
 
   const buttons = (room.buttons || []).slice().sort((a, b) =>
     ["empty", "occupied", "abort", "weights", "reset"].indexOf(a.attributes.calibration)
@@ -489,71 +780,109 @@ function roomCard(hass, room, roomId) {
     const text = {
       empty: "Leeren Raum kalibrieren",
       occupied: "Belegte Kalibrierung (optional)",
-      abort: "Abbrechen",
+      abort: "Aufzeichnung abbrechen",
       weights: "Link-Gewichte anwenden",
       reset: "Modell zurücksetzen",
     }[kind] || kind;
     const title = kind === "weights" && !battrs.link_weights_pending
       ? "Erst beide Kalibrierungen (leer + belegt) abschließen"
       : "";
+    const icon = { empty: "◌", occupied: "●", abort: "■", weights: "⚖", reset: "↺" }[kind] || "";
     return `<button class="action ${kind}" data-action="press" data-entity="${esc(b.entity_id)}"
-      ${disabled ? "disabled" : ""} title="${esc(title)}">${esc(text)}</button>`;
+      ${disabled ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(text)}</button>`;
   }).join("");
 
-  const guide = roomId === "unassigned"
-    ? "Links, die keinem Raum zugeordnet werden konnten. Sie werden bewusst nicht kalibriert und nicht als Raum-Belegung gewertet."
-    : statusGuide(room, status);
+  const metrics = [
+    metricTile("Messwert", isNum(ev.value) ? fmtNum(ev.value, 3) : null,
+      isNum(ev.score_logit) ? `Logit ${fmtNum(ev.score_logit)}` : ""),
+    metricTile("Baseline-Median", isNum(ev.baseline_median) ? fmtNum(ev.baseline_median, 3) : null,
+      isNum(ev.baseline_spread) ? `±${fmtNum(ev.baseline_spread, 3)}` : ""),
+    metricTile("Entscheidungsgrenze", isNum(ev.decision_boundary) ? fmtNum(ev.decision_boundary, 3) : null),
+    metricTile("Links", linkCount ? `${linkCount}` : null,
+      staleLinks ? `${staleLinks} veraltet` : ""),
+    metricTile("Δt median", isNum(st.median_seconds_since_change)
+      ? fmtSeconds(st.median_seconds_since_change) : null, "Änderungsintervall"),
+    metricTile("Trennung", isNum(ev.reference_separation) ? `${fmtNum(ev.reference_separation)}σ` : null,
+      ev.occupied_reference_status ? `Referenz: ${({ usable: "verwendbar", weak: "schwach", inverted: "invertiert", missing: "fehlend" })[ev.occupied_reference_status] || ev.occupied_reference_status}` : ""),
+    metricTile("Baseline", isNum(cal.baseline_samples) || isNum(st.baseline_samples)
+      ? `${cal.baseline_samples ?? st.baseline_samples}${isNum(cal.min_baseline ?? st.min_baseline) ? `/${cal.min_baseline ?? st.min_baseline}` : ""}` : null, "leere Samples"),
+    metricTile("Belegt-Ref.", isNum(cal.occupied_samples) || isNum(st.occupied_samples)
+      ? `${cal.occupied_samples ?? st.occupied_samples}` : null, "belegte Samples"),
+  ].join("");
 
-  const scoreHtml = scoreValue !== null
-    ? `<div class="score-display">
-       ${gauge}
-       <div class="score-info">
-         <div class="score-num">${scoreValue.toFixed(0)}&nbsp;%</div>
-         <div class="score-label">${esc(labelText)}</div>
-         ${sparkline}
-       </div>
-     </div>`
-    : `<div class="score-display">
-       <div class="score-info">
-         <div class="score-label">${esc(labelText)}</div>
-       </div>
-     </div>`;
-
-  const details = [
-    linkCount ? `Links: ${linkCount}` : "",
-    st.stale_links ? `davon veraltet: ${st.stale_links}` : "",
-    st.median_seconds_since_change !== null && st.median_seconds_since_change !== undefined
-      ? `median. Änderungsintervall: ${fmtSeconds(st.median_seconds_since_change)}` : "",
+  const metaBits = [
     confidence ? `Konfidenz: ${esc(confidence)}` : "",
     st.last_reason ? `Grund: ${esc(st.last_reason)}` : "",
   ].filter(Boolean).join(" · ");
 
-  const topLinks = (st.top_links || []).slice(0, 5)
-    .map((l) => `${esc(String(l.link || l[0])).slice(0, 24)} (${(l.weight ?? l[1] ?? 0).toFixed(2)})`)
-    .join(", ");
-
-  return `<section class="card room">
+  return `<section class="card room room-${esc(status.key)}">
     <header class="room-head">
-      <h2>${esc(label)}</h2>
-      <div class="status-badges">
+      <div class="room-title">
+        <span class="presence-dot" style="background:${LABEL_VARS[presence] || LABEL_VARS.unknown}"></span>
+        <div>
+          <h2>${esc(label)}</h2>
+          ${subBits.length ? `<div class="room-sub">${subBits.join(" · ")}</div>` : ""}
+        </div>
+      </div>
+      <div class="badges">
+        ${presenceBadge(presence)}
         ${statusBadge(status)}
         ${reliabilityBadge(reliability)}
       </div>
     </header>
-    ${scoreHtml}
-    ${reliabilityBar(reliability)}
+
+    <div class="room-main">
+      <div class="score-block">
+        ${scoreGauge(scoreValue, labelText)}
+        <div class="score-side">
+          <div class="score-big num">${scoreValue !== null ? `${Math.round(scoreValue)}%` : "–"}</div>
+          <div class="score-sub">${esc(labelText)}</div>
+          <div class="score-conf">${esc(confidence)}</div>
+        </div>
+      </div>
+
+      <div class="viz-stack">
+        ${captureProgress(room)}
+        ${decisionMeter(room)}
+        <div class="chart-wrap">
+          <div class="chart-title">Score-Verlauf</div>
+          ${scoreChart(pts, threshold)}
+        </div>
+        ${occupancyTimeline(pts)}
+      </div>
+    </div>
+
+    ${metrics ? `<div class="metrics">${metrics}</div>` : ""}
+
+    <div class="reliability-row">
+      <span class="reliability-label">Zuverlässigkeit</span>
+      ${reliabilityBar(reliability)}
+    </div>
+
     <p class="guide">${esc(guide)}</p>
-    ${explanation ? `<details class="explanation" data-detail="${esc(roomId)}:explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono">${esc(explanation)}</p></details>` : ""}
-    ${ev ? `<p class="evidence">${esc(ev)}</p>` : ""}
-    <p class="meta">${esc(details)}</p>
-    ${topLinks ? `<details class="tech" data-detail="${esc(roomId)}:links"><summary>Stärkste Links</summary><p class="mono">${topLinks}</p></details>` : ""}
-    ${reliabilityDetails(reliability, `${roomId}:reliability`)}
-    <div class="actions">${buttonHtml}</div>
+    ${captureNote}
+    ${evidenceChips(room)}
+    ${metaBits ? `<p class="meta">${metaBits}</p>` : ""}
+
+    <details class="details" data-detail="${esc(roomId)}:tech">
+      <summary>Details & Links</summary>
+      <div class="details-body">
+        ${explanation ? `<p class="mono-line">${esc(explanation)}</p>` : ""}
+        ${topLinksViz(room)}
+        ${reliabilityDetails(reliability, `${roomId}:reliability`)}
+      </div>
+    </details>
+
+    ${buttonHtml ? `<div class="actions">${buttonHtml}</div>` : ""}
   </section>`;
 }
 
+// ---------------------------------------------------------------------------
+// Overview cards
+// ---------------------------------------------------------------------------
+
 function infoCard() {
-  return `<section class="card">
+  return `<section class="card info">
     <h2>Was bedeutet „belegt“?</h2>
     <ul>
       <li><strong>„Belegt“ heißt:</strong> Wahrscheinlich ist mindestens eine Person im Bereich. Es wird <em>niemals</em> erkannt, wer die Person ist, wie viele es sind oder was sie tut.</li>
@@ -565,17 +894,38 @@ function infoCard() {
   </section>`;
 }
 
-function qualityCard(quality) {
+function qualityCard(quality, qualityPts) {
   if (!quality) return "";
   const pct = quality.state !== "unknown" && quality.state !== "unavailable"
     ? `${Number(quality.state).toFixed(0)} %` : quality.state;
   const attrs = quality.attributes || {};
+  const spark = qualitySparkline(qualityPts);
   return `<section class="card">
     <h2>Datengrundlage</h2>
-    <p>Qualität: <strong>${esc(pct)}</strong> · Quelle: ${esc(attrs.source || "–")}</p>
-    ${attrs.status ? `<p>Status: ${esc(attrs.status)}${attrs.diagnostic ? ` — ${esc(attrs.diagnostic)}` : ""}</p>` : ""}
+    <div class="quality-head">
+      <span class="quality-value num">${esc(pct)}</span>
+      <div class="quality-meta">
+        <span>Quelle: <strong>${esc(attrs.source || "–")}</strong></span>
+        ${attrs.status ? `<span>Status: ${esc(attrs.status)}${attrs.diagnostic ? ` — ${esc(attrs.diagnostic)}` : ""}</span>` : ""}
+      </div>
+    </div>
+    ${spark}
     ${attrs.simulated ? `<p class="warn-text">Simulierte Daten sind aktiv — keine echten Messungen.</p>` : ""}
   </section>`;
+}
+
+function qualitySparkline(pts) {
+  const vals = pts.map((p) => p.v).filter(isNum);
+  if (vals.length < 2) return "";
+  const W = 300, H = 36, P = 3;
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const span = hi - lo || 1;
+  const d = vals.map((v, i) =>
+    `${i === 0 ? "M" : "L"}${(P + (i / (vals.length - 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((v - lo) / span) * (H - 2 * P)).toFixed(1)}`
+  ).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" aria-label="Datenqualität im Zeitverlauf">
+    <path d="${d}" fill="none" stroke="var(--ts-accent, #03a9f4)" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+  </svg>`;
 }
 
 function awayCard(hass, away) {
@@ -583,12 +933,18 @@ function awayCard(hass, away) {
   const on = away.state === "on";
   const attrs = away.attributes || {};
   const rooms = attrs.rooms_learning || 0;
-  return `<section class="card">
-    <h2>Away-Modus <span class="badge ${on ? "warn" : ""}">${on ? "aktiv" : "aus"}</span></h2>
+  return `<section class="card away">
+    <div class="away-head">
+      <h2>Away-Modus</h2>
+      <label class="switch">
+        <input type="checkbox" data-action="away-toggle" ${on ? "checked" : ""}>
+        <span class="slider"></span>
+      </label>
+    </div>
     <p>Schaltet das System in den deklarierten Leer-Modus: Alle Räume lernen ihren Leer-Zustand weiter, solange der Modus an ist.</p>
     <p class="guide">Nur einschalten, wenn wirklich <strong>kein</strong> überwachter Bereich belegt ist (z. B. alle Personen außer Haus). Beim Ausschalten normal weiterlaufen lassen.</p>
     ${rooms ? `<p class="meta">Räume im Leer-Lernmodus: ${rooms}</p>` : ""}
-    <button class="action" data-action="away">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
+    <button class="action ghost" data-action="away">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
   </section>`;
 }
 
@@ -668,10 +1024,14 @@ function settingsCard(quality, draft, status, saving) {
       </div>
     </div>
 
-    <div class="actions"><button class="action" data-action="save-settings" ${saving ? "disabled" : ""}>${saving ? "Speichern …" : "Speichern"}</button></div>
+    <div class="actions"><button class="action primary" data-action="save-settings" ${saving ? "disabled" : ""}>${saving ? "Speichern …" : "Speichern"}</button></div>
     ${statusHtml}
   </section>`;
 }
+
+// ---------------------------------------------------------------------------
+// Panel element
+// ---------------------------------------------------------------------------
 
 class ThreadsensePanel extends HTMLElement {
   constructor() {
@@ -682,6 +1042,8 @@ class ThreadsensePanel extends HTMLElement {
     this._settingsDraft = {};
     this._settingsStatus = null;
     this._savingSettings = false;
+    this._buffers = new Map();   // roomId -> { seeded, pts: [{t,v,l}] }
+    this._qualityPts = [];      // global data-quality samples [{t,v}]
   }
 
   set hass(hass) {
@@ -697,6 +1059,7 @@ class ThreadsensePanel extends HTMLElement {
     if (this._listenersAttached) return;
     this._listenersAttached = true;
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
+    this.shadowRoot.addEventListener("change", (ev) => this._onChange(ev));
     this.shadowRoot.addEventListener("input", (ev) => this._onInput(ev));
   }
 
@@ -734,6 +1097,15 @@ class ThreadsensePanel extends HTMLElement {
     this._settingsDraft[el.dataset.setting] =
       el.type === "checkbox" ? el.checked : el.value;
     this._settingsStatus = null;
+  }
+
+  _onChange(ev) {
+    // The away switch is a real checkbox now; route it through the same path
+    // as the button so both controls stay in sync after the next state update.
+    if (ev.target?.dataset?.action === "away-toggle") {
+      const { away } = entitiesByRoom(this._hass);
+      if (away) this._toggleAway(away.entity_id, ev.target.checked);
+    }
   }
 
   _onClick(ev) {
@@ -844,133 +1216,397 @@ class ThreadsensePanel extends HTMLElement {
     }
   }
 
+  _sampleAll(rooms, quality) {
+    const now = Date.now();
+    for (const [roomId, room] of rooms) {
+      let buf = this._buffers.get(roomId);
+      if (!buf) {
+        buf = { seeded: false, pts: [] };
+        this._buffers.set(roomId, buf);
+      }
+      sampleRoom(buf, room, now);
+    }
+    for (const roomId of [...this._buffers.keys()]) {
+      if (!rooms.has(roomId)) this._buffers.delete(roomId);
+    }
+    if (quality) {
+      const v = quality.state !== "unknown" && quality.state !== "unavailable"
+        ? Number(quality.state) : null;
+      const last = this._qualityPts[this._qualityPts.length - 1];
+      if ((!last || now - last.t >= SAMPLE_MIN_GAP_MS || last.v !== v)
+          && (!last || now - last.t >= 500)) {
+        this._qualityPts.push({ t: now, v: isNum(v) ? v : null });
+        if (this._qualityPts.length > BUFFER_MAX) {
+          this._qualityPts.splice(0, this._qualityPts.length - BUFFER_MAX);
+        }
+      }
+    }
+  }
+
   _render() {
     if (!this._hass) return;
     const ui = this._captureUiState();
     const { rooms, quality, away } = entitiesByRoom(this._hass);
-    const roomIds = [...rooms.keys()].sort((a, b) =>
-      roomLabel(rooms.get(a), a).localeCompare(roomLabel(rooms.get(b), b)));
+    const roomIds = [...rooms.keys()].sort((a, b) => {
+      const ra = rooms.get(a), rb = rooms.get(b);
+      const oa = STATUS_ORDER[roomStatus(ra).key] ?? 9;
+      const ob = STATUS_ORDER[roomStatus(rb).key] ?? 9;
+      if (oa !== ob) return oa - ob;
+      return roomLabel(ra, a).localeCompare(roomLabel(rb, b));
+    });
 
-    const roomHtml = roomIds.map((id) => roomCard(this._hass, rooms.get(id), id)).join("");
+    this._sampleAll(rooms, quality);
+    const qualityThreshold = quality?.attributes?.occupied_threshold;
+
+    const summary = { occupied: 0, clear: 0, unknown: 0 };
+    for (const id of roomIds) {
+      if (id === "unassigned") continue;
+      const p = roomPresenceLabel(rooms.get(id));
+      summary[p] = (summary[p] || 0) + 1;
+    }
+    const qualityPct = quality && quality.state !== "unknown" && quality.state !== "unavailable"
+      ? `${Number(quality.state).toFixed(0)}%` : null;
+    const updatedAgo = timeAgo(quality?.last_updated);
+
+    const roomHtml = roomIds.map((id) =>
+      roomCard(this._hass, rooms.get(id), id, this._buffers.get(id)?.pts || [],
+               qualityThreshold)).join("");
 
     this.shadowRoot.innerHTML = `
       <style>
-        :host { display: block; padding: 16px; max-width: 1200px; color: var(--primary-text-color, #ddd); }
-        h1 { font-size: 1.4rem; margin: 0 0 4px; }
-        .sub { color: var(--secondary-text-color, #999); margin-bottom: 16px; }
+        :host {
+          display: block; padding: 24px 20px 56px; max-width: 1360px; margin: 0 auto;
+          color: var(--primary-text-color, #e3e6ea);
+          --ts-clear: #43a047; --ts-occupied: #fb8c00; --ts-unknown: #90a4ae;
+          --ts-accent: var(--primary-color, #03a9f4);
+          --ts-card: var(--card-background-color, #1c2128);
+          --ts-card-2: var(--secondary-background-color, #161b22);
+          --ts-border: var(--divider-color, #333);
+          --ts-radius: var(--ha-card-border-radius, 16px);
+          --ts-good: var(--success-color, #43a047);
+          --ts-warn: var(--warning-color, #ef6c00);
+          --ts-bad: var(--error-color, #c62828);
+          font-variant-numeric: tabular-nums;
+        }
+        * { box-sizing: border-box; }
+        h1 { font-size: 1.5rem; margin: 0; letter-spacing: -0.01em; }
+        h2 { font-size: 1.02rem; margin: 0; }
+        h3 { font-size: 0.82rem; margin: 0 0 10px; text-transform: uppercase;
+             letter-spacing: 0.06em; color: var(--secondary-text-color, #9aa4b0); }
+        p { margin: 6px 0; line-height: 1.5; }
+        .num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum"; }
+        .mono { font-family: var(--code-font-family, ui-monospace, monospace); font-size: 0.8rem; }
+
+        /* ---------- Header ---------- */
+        .hero { display: flex; align-items: flex-end; justify-content: space-between;
+                gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+        .hero .sub { color: var(--secondary-text-color, #9aa4b0); margin: 4px 0 0; font-size: 0.92rem; }
+        .hero-stats { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+        .stat-chip { display: inline-flex; align-items: center; gap: 7px;
+          background: var(--ts-card); border: 1px solid var(--ts-border);
+          border-radius: 999px; padding: 6px 13px; font-size: 0.82rem; }
+        .stat-chip .dot { width: 9px; height: 9px; border-radius: 50%; }
+        .stat-chip strong { font-weight: 600; }
+        .stat-chip.muted { color: var(--secondary-text-color, #9aa4b0); }
+
         .grid { display: grid; gap: 16px; }
+        .rooms { display: grid; gap: 16px;
+          grid-template-columns: repeat(auto-fill, minmax(min(460px, 100%), 1fr)); }
+        .overview { display: grid; gap: 16px;
+          grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
+
+        /* ---------- Cards ---------- */
         .card {
-          background: var(--card-background-color, #1c2128);
-          border: 1px solid var(--divider-color, #333);
-          border-radius: var(--ha-card-border-radius, 12px);
-          padding: 16px;
+          background: var(--ts-card);
+          border: 1px solid var(--ts-border);
+          border-radius: var(--ts-radius);
+          padding: 18px;
+          transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
         }
-        .card h2 { font-size: 1.05rem; margin: 0 0 8px; }
-        .card h3 { font-size: 0.95rem; margin: 12px 0 8px; color: var(--primary-color, #03a9f4); }
-        .card ul { margin: 8px 0; padding-left: 20px; }
-        .card li { margin-bottom: 6px; }
-        .room-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-        .room-head h2 { margin: 0; }
-        .status-badges { display: flex; gap: 8px; align-items: center; }
-        .badge {
-          display: inline-block; padding: 2px 10px; border-radius: 999px;
-          font-size: 0.78rem; background: var(--badge-color, #444); color: #fff;
-        }
-        .badge.ok { background: var(--success-color, #43a047); }
-        .badge.warn { background: var(--warning-color, #ef6c00); }
-        .badge.error { background: var(--error-color, #c62828); }
-        .score-display { display: flex; align-items: center; gap: 16px; margin: 12px 0; }
-        .score-info { flex: 1; }
-        .score-num { font-size: 1.6rem; font-weight: 600; }
-        .score-label { font-size: 1rem; }
-        .gauge-container { flex-shrink: 0; }
-        .gauge { transform: rotate(-90deg); }
-        .gauge-text { font-size: 12px; font-weight: 600; fill: var(--primary-text-color, #ddd); }
-        .sparkline { margin-top: 4px; opacity: 0.8; }
-        .reliability-bar {
-          position: relative; height: 24px; background: var(--divider-color, #333);
-          border-radius: 12px; margin: 8px 0; overflow: hidden;
-        }
-        .reliability-fill {
-          height: 100%; border-radius: 12px; transition: width 0.3s ease;
-        }
-        .reliability-text {
-          position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-          font-size: 0.75rem; font-weight: 600; color: var(--primary-text-color, #fff);
-          text-shadow: 0 1px 2px rgba(0,0,0,0.5);
-        }
-        .reliability-details { margin-top: 8px; font-size: 0.85rem; }
-        .reliability-factors { margin-top: 8px; }
-        .factor {
-          display: flex; justify-content: space-between; padding: 4px 0;
-          border-bottom: 1px solid var(--divider-color, #333);
-        }
-        .factor.negative .factor-points { color: var(--error-color, #c62828); }
-        .factor-label { color: var(--secondary-text-color, #bbb); }
-        .factor-points { font-weight: 600; }
-        .guide { color: var(--secondary-text-color, #bbb); margin: 6px 0; }
-        .evidence { color: var(--warning-color, #ef6c00); font-size: 0.9rem; margin: 4px 0; }
-        .meta { color: var(--secondary-text-color, #999); font-size: 0.85rem; margin: 4px 0; }
-        .mono { font-family: var(--code-font-family, monospace); font-size: 0.8rem; word-break: break-all; }
-        .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+        .card:hover { border-color: color-mix(in srgb, var(--ts-accent) 35%, var(--ts-border)); }
+        .card h2 { display: flex; align-items: center; gap: 8px; }
+        .card ul { margin: 10px 0 0; padding-left: 20px; }
+        .card li { margin-bottom: 8px; line-height: 1.5; }
+
+        /* ---------- Badges & chips ---------- */
+        .badge { display: inline-flex; align-items: center; gap: 5px;
+          padding: 3px 11px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
+          background: var(--ts-card-2); color: var(--secondary-text-color, #9aa4b0);
+          border: 1px solid var(--ts-border); white-space: nowrap; }
+        .badge.ok, .badge.rel-excellent, .badge.rel-good { background: color-mix(in srgb, var(--ts-good) 18%, transparent); color: var(--ts-good); border-color: transparent; }
+        .badge.warn, .badge.rel-fair, .badge.rel-poor { background: color-mix(in srgb, var(--ts-warn) 16%, transparent); color: var(--ts-warn); border-color: transparent; }
+        .badge.error, .badge.rel-unreliable { background: color-mix(in srgb, var(--ts-bad) 16%, transparent); color: var(--ts-bad); border-color: transparent; }
+        .badge.live::before { content: ""; width: 7px; height: 7px; border-radius: 50%;
+          background: currentColor; animation: pulse 1.4s ease-in-out infinite; }
+        @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+        .badge.presence.occupied { background: color-mix(in srgb, var(--ts-occupied) 16%, transparent); color: var(--ts-occupied); border-color: transparent; }
+        .badge.presence.clear { background: color-mix(in srgb, var(--ts-clear) 16%, transparent); color: var(--ts-clear); border-color: transparent; }
+        .badge.presence.unknown { background: var(--ts-card-2); color: var(--secondary-text-color, #9aa4b0); }
+
+        .badges { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+        .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .chip { font-size: 0.74rem; padding: 3px 10px; border-radius: 999px;
+          background: var(--ts-card-2); border: 1px solid var(--ts-border); color: var(--secondary-text-color, #9aa4b0); }
+        .warn-chip { color: var(--ts-warn); border-color: color-mix(in srgb, var(--ts-warn) 40%, transparent); }
+
+        /* ---------- Room card layout ---------- */
+        .room-head { display: flex; align-items: flex-start; justify-content: space-between;
+          gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+        .room-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .presence-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+          box-shadow: 0 0 0 4px rgba(128,128,128,0.14); }
+        .room-sub { font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 2px; }
+        .room-capturing { border-color: color-mix(in srgb, var(--ts-warn) 45%, var(--ts-border)); }
+
+        .room-main { display: grid; gap: 16px;
+          grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+        @media (max-width: 640px) { .room-main { grid-template-columns: 1fr; } }
+
+        .score-block { display: flex; align-items: center; gap: 14px; }
+        .gauge { width: 108px; height: auto; display: block; }
+        .gauge-track { fill: none; stroke: var(--ts-border); stroke-width: 9; stroke-linecap: round; }
+        .gauge-fill { fill: none; stroke-width: 9; stroke-linecap: round;
+          transition: stroke-dashoffset 0.6s ease; }
+        .gauge-num { font-size: 21px; font-weight: 700; fill: var(--primary-text-color, #e3e6ea); text-anchor: middle; }
+        .gauge-pct { font-size: 10px; fill: var(--secondary-text-color, #9aa4b0); text-anchor: middle; }
+        .gauge-label { font-size: 0.78rem; color: var(--secondary-text-color, #9aa4b0);
+          text-align: center; margin-top: 2px; max-width: 108px; }
+        .gauge-wrap { display: flex; flex-direction: column; align-items: center; }
+        .gauge-fallback { width: 108px; text-align: center; }
+        .score-big { font-size: 1.9rem; font-weight: 700; line-height: 1; }
+        .score-sub { font-size: 0.95rem; font-weight: 600; margin-top: 4px; }
+        .score-conf { font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 2px; }
+
+        .viz-stack { display: grid; gap: 12px; min-width: 0; }
+
+        /* ---------- Charts ---------- */
+        .chart-wrap { background: var(--ts-card-2); border-radius: 12px; padding: 10px 12px 6px; }
+        .chart-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
+          color: var(--secondary-text-color, #9aa4b0); margin-bottom: 4px; }
+        .chart { width: 100%; height: auto; display: block; }
+        .chart-area { fill: var(--ts-accent); opacity: 0.08; }
+        .chart-grid { stroke: var(--ts-border); stroke-width: 1; opacity: 0.5; }
+        .chart-tick { font-size: 9px; fill: var(--secondary-text-color, #9aa4b0); }
+        .chart-line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+        .chart-dot { stroke: none; }
+        .seg-clear { stroke: var(--ts-clear); } .seg-occupied { stroke: var(--ts-occupied); }
+        .seg-unknown { stroke: var(--ts-unknown); }
+        .chart-threshold { stroke: var(--ts-warn); stroke-width: 1.2; stroke-dasharray: 5 4; opacity: 0.8; }
+        .chart-legend { display: flex; gap: 14px; flex-wrap: wrap; padding: 4px 2px 0;
+          font-size: 0.72rem; color: var(--secondary-text-color, #9aa4b0); }
+        .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+        .legend-item.muted { margin-left: auto; }
+        .legend-item.threshold { color: var(--ts-warn); }
+        .dot { width: 8px; height: 3px; border-radius: 2px; display: inline-block; }
+        .dot.seg-clear { background: var(--ts-clear); } .dot.seg-occupied { background: var(--ts-occupied); }
+        .dot.seg-unknown { background: var(--ts-unknown); }
+        .chart-empty { color: var(--secondary-text-color, #9aa4b0); font-size: 0.8rem; padding: 30px 0; text-align: center; }
+        .spark { width: 100%; height: auto; display: block; margin-top: 8px; }
+
+        /* Occupancy timeline */
+        .timeline { display: flex; gap: 2px; height: 12px; margin-top: 2px; }
+        .tl-seg { border-radius: 3px; min-width: 3px; opacity: 0.85; }
+        .tl-seg:hover { opacity: 1; }
+        .tl-clear { background: var(--ts-clear); }
+        .tl-occupied { background: var(--ts-occupied); }
+        .tl-unknown { background: var(--ts-unknown); }
+        .timeline-axis { display: flex; justify-content: space-between;
+          font-size: 0.68rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 3px; }
+
+        /* Decision meter */
+        .decision { background: var(--ts-card-2); border-radius: 12px; padding: 10px 12px 4px; }
+        .decision-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+          font-size: 0.72rem; color: var(--secondary-text-color, #9aa4b0); margin-bottom: 2px; }
+        .decision-head > span:first-child { text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.7rem; }
+        .decision-meter { width: 100%; height: auto; display: block; }
+        .dm-band { fill: color-mix(in srgb, var(--ts-accent) 18%, transparent); }
+        .dm-median { stroke: var(--ts-accent); stroke-width: 1.4; }
+        .dm-boundary { stroke: var(--ts-bad); stroke-width: 1.6; }
+        .dm-stem { stroke: var(--primary-text-color, #e3e6ea); stroke-width: 1; opacity: 0.6; }
+        .dm-value { fill: var(--primary-text-color, #e3e6ea); stroke: var(--ts-card-2); stroke-width: 1.5; }
+        .dm-label { font-size: 9px; fill: var(--secondary-text-color, #9aa4b0); }
+        .dm-label.right { text-anchor: end; }
+        .swatch { width: 10px; height: 8px; border-radius: 2px; display: inline-block; }
+        .swatch.band { background: color-mix(in srgb, var(--ts-accent) 40%, transparent); }
+        .swatch.boundary { background: var(--ts-bad); }
+        .swatch.value { background: var(--primary-text-color, #e3e6ea); border-radius: 50%; width: 8px; height: 8px; }
+
+        /* ---------- Metrics ---------- */
+        .metrics { display: grid; gap: 1px; margin-top: 14px;
+          grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+          background: var(--ts-border); border: 1px solid var(--ts-border); border-radius: 12px; overflow: hidden; }
+        .metric { background: var(--ts-card); padding: 10px 12px; display: flex;
+          flex-direction: column; gap: 2px; min-width: 0; }
+        .metric-label { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.05em;
+          color: var(--secondary-text-color, #9aa4b0); }
+        .metric-value { font-size: 0.95rem; font-weight: 600; }
+        .metric-sub { font-size: 0.7rem; color: var(--secondary-text-color, #9aa4b0); }
+
+        /* ---------- Reliability ---------- */
+        .reliability-row { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+        .reliability-label { font-size: 0.78rem; color: var(--secondary-text-color, #9aa4b0); flex-shrink: 0; }
+        .reliability { position: relative; flex: 1; height: 20px; }
+        .reliability-track { position: absolute; inset: 0; background: var(--ts-card-2);
+          border-radius: 999px; overflow: hidden; border: 1px solid var(--ts-border); }
+        .reliability-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+        .reliability-fill.good { background: linear-gradient(90deg, var(--ts-good), color-mix(in srgb, var(--ts-good) 70%, #fff)); }
+        .reliability-fill.warn { background: linear-gradient(90deg, var(--ts-warn), color-mix(in srgb, var(--ts-warn) 70%, #fff)); }
+        .reliability-fill.bad { background: linear-gradient(90deg, var(--ts-bad), color-mix(in srgb, var(--ts-bad) 70%, #fff)); }
+        .reliability-text { position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+          font-size: 0.72rem; font-weight: 700; color: var(--primary-text-color, #fff);
+          text-shadow: 0 1px 2px rgba(0,0,0,0.6); }
+
+        /* ---------- Text & details ---------- */
+        .guide { color: var(--secondary-text-color, #b9c0ca); font-size: 0.88rem; margin-top: 10px; }
+        .meta { color: var(--secondary-text-color, #8a93a0); font-size: 0.78rem; margin-top: 6px; }
+        .mono-line { font-family: var(--code-font-family, ui-monospace, monospace);
+          font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0);
+          background: var(--ts-card-2); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
+        .warn-text { color: var(--ts-warn); }
+        .notice { font-size: 0.8rem; color: var(--ts-accent); background: color-mix(in srgb, var(--ts-accent) 10%, transparent);
+          border: 1px solid color-mix(in srgb, var(--ts-accent) 30%, transparent);
+          border-radius: 8px; padding: 6px 10px; margin-top: 8px; }
+        .empty { color: var(--secondary-text-color, #9aa4b0); padding: 40px; text-align: center; }
+
+        details.details { margin-top: 10px; font-size: 0.85rem; }
+        details.details summary { cursor: pointer; color: var(--ts-accent); user-select: none;
+          font-size: 0.82rem; font-weight: 600; }
+        details.details summary:hover { text-decoration: underline; }
+        details.details summary::marker { color: var(--ts-accent); }
+        .details-body { margin-top: 8px; }
+
+        /* Top links */
+        .link-list { display: grid; gap: 5px; margin-top: 6px; }
+        .link-row { display: grid; grid-template-columns: minmax(90px, 1.2fr) 2fr auto;
+          align-items: center; gap: 10px; font-size: 0.76rem; }
+        .link-id { color: var(--secondary-text-color, #9aa4b0); overflow: hidden;
+          text-overflow: ellipsis; white-space: nowrap; }
+        .link-bar { height: 7px; background: var(--ts-card-2); border-radius: 4px; overflow: hidden; }
+        .link-bar i { display: block; height: 100%; border-radius: 4px;
+          background: linear-gradient(90deg, var(--ts-accent), color-mix(in srgb, var(--ts-accent) 60%, #fff)); }
+        .link-w { color: var(--secondary-text-color, #9aa4b0); min-width: 44px; text-align: right; }
+
+        /* Reliability factors */
+        .factor-list { margin-top: 6px; }
+        .factor { display: flex; justify-content: space-between; padding: 4px 0;
+          border-bottom: 1px solid var(--ts-border); font-size: 0.8rem; }
+        .factor span:first-child { color: var(--secondary-text-color, #b9c0ca); }
+        .factor .num { font-weight: 600; }
+        .factor.neg .num { color: var(--ts-bad); }
+
+        /* Capture progress */
+        .capture { background: color-mix(in srgb, var(--ts-warn) 8%, var(--ts-card-2));
+          border: 1px solid color-mix(in srgb, var(--ts-warn) 35%, transparent);
+          border-radius: 12px; padding: 10px 12px; }
+        .capture-title { font-size: 0.78rem; font-weight: 700; color: var(--ts-warn); margin-bottom: 6px; }
+        .progress-row { display: grid; grid-template-columns: 40px 1fr auto; align-items: center;
+          gap: 10px; font-size: 0.76rem; color: var(--secondary-text-color, #b9c0ca); margin: 4px 0; }
+        .progress { height: 8px; background: rgba(0,0,0,0.25); border-radius: 4px; overflow: hidden; }
+        .progress i { display: block; height: 100%; border-radius: 4px;
+          background: var(--ts-warn); transition: width 0.5s ease; }
+        .progress i.links { background: var(--ts-accent); }
+        .capture-meta { font-size: 0.72rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 4px; }
+
+        /* ---------- Actions ---------- */
+        .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
         .action {
-          background: var(--primary-color, #03a9f4); color: #fff; border: 0;
-          border-radius: var(--ha-button-border-radius, 8px); padding: 8px 14px;
-          font-size: 0.9rem; cursor: pointer; transition: all 0.2s;
+          display: inline-flex; align-items: center; gap: 7px;
+          background: var(--ts-card-2); color: var(--primary-text-color, #e3e6ea);
+          border: 1px solid var(--ts-border); border-radius: 10px;
+          padding: 8px 14px; font-size: 0.85rem; font-weight: 600; cursor: pointer;
+          transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease, border-color 0.15s ease;
         }
-        .action:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
+        .action:hover:not(:disabled) { transform: translateY(-1px);
+          border-color: var(--ts-accent); box-shadow: 0 3px 10px rgba(0,0,0,0.25); }
         .action:active:not(:disabled) { transform: translateY(0); }
-        .action.occupied, .action.weights { background: var(--warning-color, #ef6c00); }
-        .action.abort, .action.reset { background: var(--error-color, #c62828); }
-        .action:disabled { opacity: 0.45; cursor: default; }
-        details.tech, details.explanation, details.reliability-details {
-          margin-top: 8px; font-size: 0.85rem;
-        }
-        details.tech summary, details.explanation summary, details.reliability-details summary {
-          cursor: pointer; color: var(--primary-color, #03a9f4); user-select: none;
-        }
-        details.tech summary:hover, details.explanation summary:hover, details.reliability-details summary:hover {
-          text-decoration: underline;
-        }
-        .warn-text { color: var(--warning-color, #ef6c00); }
-        .empty { color: var(--secondary-text-color, #999); padding: 24px; text-align: center; }
-        .settings-grid {
-          display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
-          gap: 16px; margin: 16px 0;
-        }
-        .settings-section {
-          background: var(--secondary-background-color, #161b22);
-          border-radius: 8px; padding: 12px;
-        }
+        .action-icon { font-size: 0.8rem; opacity: 0.8; }
+        .action.primary { background: var(--ts-accent); border-color: transparent; color: #fff; }
+        .action.occupied { border-color: color-mix(in srgb, var(--ts-occupied) 55%, transparent); color: var(--ts-occupied); }
+        .action.occupied:hover:not(:disabled) { background: color-mix(in srgb, var(--ts-occupied) 14%, transparent); }
+        .action.weights { border-color: color-mix(in srgb, var(--ts-warn) 55%, transparent); color: var(--ts-warn); }
+        .action.weights:hover:not(:disabled) { background: color-mix(in srgb, var(--ts-warn) 12%, transparent); }
+        .action.abort, .action.reset { border-color: color-mix(in srgb, var(--ts-bad) 55%, transparent); color: var(--ts-bad); }
+        .action.abort:hover:not(:disabled), .action.reset:hover:not(:disabled) {
+          background: color-mix(in srgb, var(--ts-bad) 12%, transparent); }
+        .action.ghost { background: transparent; }
+        .action:disabled { opacity: 0.4; cursor: default; }
+        button:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus-visible {
+          outline: 2px solid var(--ts-accent); outline-offset: 2px; }
+
+        /* ---------- Away card ---------- */
+        .away-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+        .switch { position: relative; display: inline-block; width: 44px; height: 24px; flex-shrink: 0; }
+        .switch input { opacity: 0; width: 0; height: 0; }
+        .slider { position: absolute; inset: 0; cursor: pointer; border-radius: 999px;
+          background: var(--ts-card-2); border: 1px solid var(--ts-border); transition: 0.2s; }
+        .slider::before { content: ""; position: absolute; height: 16px; width: 16px;
+          left: 3px; top: 3px; border-radius: 50%; background: var(--secondary-text-color, #9aa4b0);
+          transition: 0.2s; }
+        .switch input:checked + .slider { background: color-mix(in srgb, var(--ts-warn) 35%, var(--ts-card-2));
+          border-color: var(--ts-warn); }
+        .switch input:checked + .slider::before { transform: translateX(20px); background: var(--ts-warn); }
+        .switch input:focus-visible + .slider { outline: 2px solid var(--ts-accent); outline-offset: 2px; }
+
+        /* ---------- Overview cards ---------- */
+        .quality-head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+        .quality-value { font-size: 1.7rem; font-weight: 700; }
+        .quality-meta { display: grid; gap: 2px; font-size: 0.82rem; color: var(--secondary-text-color, #9aa4b0); }
+        .info h2 { margin-bottom: 4px; }
+
+        /* ---------- Settings ---------- */
+        .settings-grid { display: grid; gap: 14px; margin: 14px 0;
+          grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
+        .settings-section { background: var(--ts-card-2); border-radius: 12px; padding: 14px; }
         .fields { display: grid; gap: 12px; }
-        .field > span { display: block; font-size: 0.85rem; color: var(--secondary-text-color, #bbb); margin-bottom: 4px; }
-        .field input[type="number"], .field input[type="text"], .field textarea {
-          width: 100%; box-sizing: border-box; padding: 8px; border-radius: 8px;
-          border: 1px solid var(--divider-color, #444);
-          background: var(--card-background-color, #111); color: inherit; font: inherit;
-        }
-        .field.check { display: flex; align-items: center; gap: 8px; }
-        .field.check > span { margin: 0; }
-        .meta-inline { font-size: 0.8rem; color: var(--secondary-text-color, #999); }
-        /* Sidebar widths (~300 px content): shrink the gauge and tighten
-           spacing so cards do not overflow or wrap awkwardly. */
+        .field > span { display: block; font-size: 0.78rem; color: var(--secondary-text-color, #b9c0ca); margin-bottom: 5px; }
+        .field input[type="number"], .field input[type="text"], .field input[type="password"], .field textarea {
+          width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 10px;
+          border: 1px solid var(--ts-border);
+          background: var(--ts-card); color: inherit; font: inherit; font-size: 0.9rem;
+          transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+        .field input:focus, .field textarea:focus { border-color: var(--ts-accent);
+          box-shadow: 0 0 0 3px color-mix(in srgb, var(--ts-accent) 20%, transparent); outline: none; }
+        .field.check { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; }
+        .field.check > span { margin: 0; line-height: 1.4; }
+        .field.check input { margin-top: 3px; accent-color: var(--ts-accent); width: 16px; height: 16px; }
+        .meta-inline { font-size: 0.74rem; color: var(--secondary-text-color, #8a93a0); }
+
         @media (max-width: 560px) {
-          :host { padding: 12px; }
-          .card { padding: 12px; }
-          .score-display { gap: 10px; }
-          .gauge { width: 72px; height: 72px; }
-          .score-num { font-size: 1.3rem; }
-          .reliability-bar { height: 20px; }
+          :host { padding: 14px 12px 48px; }
+          .card { padding: 14px; }
+          .score-big { font-size: 1.5rem; }
+          .gauge { width: 88px; }
+          .badges { justify-content: flex-start; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          *, *::before, *::after { animation: none !important; transition: none !important; }
         }
       </style>
-      <h1>ThreadSense</h1>
-      <p class="sub">Kalibrierung und Status der bereichsbezogenen Belegungs-Erkennung.</p>
+
+      <header class="hero">
+        <div>
+          <h1>ThreadSense</h1>
+          <p class="sub">Bereichsbezogene Belegungs-Erkennung auf Basis bestehender Thread-Diagnosen — anonym, area-level, ohne Identität.</p>
+        </div>
+        <div class="hero-stats">
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
+          <span class="stat-chip"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
+          ${qualityPct ? `<span class="stat-chip muted">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
+          ${updatedAgo ? `<span class="stat-chip muted">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
+        </div>
+      </header>
+
       <div class="grid">
-        ${infoCard()}
-        ${awayCard(this._hass, away)}
+        <div class="rooms">
+          ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
+        </div>
+        <div class="overview">
+          ${awayCard(this._hass, away)}
+          ${qualityCard(quality, this._qualityPts)}
+          ${infoCard()}
+        </div>
         ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings)}
-        ${qualityCard(quality)}
-        ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
       </div>`;
     this._restoreUiState(ui);
   }
