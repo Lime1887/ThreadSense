@@ -43,6 +43,8 @@ All features are computed only on new frames, only after the baseline is ready (
 - **enhancement** — one-sided positive deviation; ambiguous (constructive multipath) so deliberately weak.
 - **persistence** — fraction of the recent window spent beyond `PERSISTENCE_SIGMA` on the attenuation side; separates sustained presence from jitter.
 - **divergence** — `|lastRssi - averageRssi|` normalized per link against its own median/MAD; last-vs-average gap indicates recent link change.
+- **traffic** — frame-counter arrival rate (`delta_counter / delta_seconds` between successive new-frame observations, one sticky counter channel per link) as a one-sided robust deviation against the link's own rate history; Thread mesh traffic plausibly bursts when bodies move near the link.
+  `same`-counter polls are not stored, so quiet gaps surface as one honest low rate on the next advancing frame rather than diluting the cadence.
 
 Combination is Fisher-style: `-2 * sum(ln p_i)` mapped through a Wilson–Hilferty chi-square approximation, so no single moderately unusual feature dominates.
 Each link exposes all calibrated features on `LinkState.features` for provenance.
@@ -65,10 +67,13 @@ Sources: Wilson & Patwari, variance-based RTI <https://arxiv.org/pdf/0909.5417v2
 
 - The label, score, baseline percentile and `last_eval` are decided on the **median of the last `DECISION_WINDOW` (5) eligible raw aggregates**, so a single-poll spike cannot flip the label; baseline learning, occupied references, `adapt()` and the calibration buffer still see raw per-poll values, and the window is cleared on every recalibration path.
   `last_eval` exposes both `value` (decision median) and `raw_value` (latest poll).
+- **Honest labels:** an `occupied` candidate is suppressed to `unknown` when the calibration cannot support the claim — below score 0.8 with no occupied reference, below 0.9 with only a weakly separated one or a drift-suspect baseline (`occupied_label_suppressed_no_reference` / `occupied_label_suppressed_weak_reference` / `occupied_label_suppressed_baseline_drift` in `evidence`).
 - The empty state is modeled as **null-inflated**: the share of exact zeros `p0` plus the distribution of positive values; the score is a likelihood ratio between empty and occupied references when both exist, else an exceedance probability under the empty distribution.
   `likelihood_empty`/`likelihood_occupied` are exposed so downstream fusion (e.g. area occupancy detection) can use the sensor as a Bayesian input.
 - Link weights come from per-path **AUC** (Mann–Whitney between empty and occupied captures), not MAD on mostly-zero data.
 - The inverted-reference margin is an additive offset in robust units, not a multiplicative fudge factor.
+- The decision threshold shifts the boundary in robust units; with `threshold=None` (the `auto_threshold` option, on by default) the boundary is instead a precision-weighted midpoint between the empty baseline center and the occupied reference center — derived per room from its own captures.
+  Without a usable occupied reference auto degrades to the fixed 0.55 behavior, and a per-room `rooms.<id>.threshold` override always wins.
 - Hysteresis is asymmetric: `on_polls` fast turn-on, `off_hold_seconds` slow turn-off; `hysteresis_polls` is still accepted on load for older persisted models.
 - `adapt()` admits only in-band samples and sizes its band from the **anchor** baseline spread, not the running (self-truncating) one; a drift bound (`MAX_BASELINE_DRIFT_ABS`/`BASELINE_DRIFT_SIGMAS`) flags `baseline_drift_suspect` instead of absorbing occupancy.
 - Any change to score semantics bumps `MODEL_VERSION`; `from_dict` then returns a recalibrating model (`model_version_changed_recalibrate`) so stale baselines are discarded deliberately.

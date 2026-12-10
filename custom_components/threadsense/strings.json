@@ -64,6 +64,7 @@
           "scan_interval": "Scan interval (seconds)",
           "occupied_threshold": "Occupied threshold (0.3-0.9)",
           "auto_baseline": "Auto baseline capture (commissioning shortcut)",
+          "auto_threshold": "Automatic decision threshold (derive from references)",
           "adaptive_baseline": "Adaptive baseline (continuous drift tracking)",
           "record_raw": "Raw data recording (debug export)",
           "away_entity": "Away entity (optional)"
@@ -76,6 +77,7 @@
           "scan_interval": "Poll interval in seconds (2-3600). Matter table refreshes are additionally capped at once per minute per node.",
           "occupied_threshold": "Score threshold for 'occupied' (0.3-0.9). Lower = more sensitive.",
           "auto_baseline": "Automatically capture empty baselines once enough evidence exists. Only while rooms are empty.",
+          "auto_threshold": "Derive each room's occupied/clear decision boundary from its own empty and occupied references instead of the fixed occupied_threshold. A per-room threshold override still wins; falls back to the fixed value until both references exist.",
           "adaptive_baseline": "Keep refining each room's empty baseline from in-band samples while calibrated, so slow environmental drift does not accumulate. Out-of-band signals (likely occupancy) are never absorbed.",
           "away_entity": "Entity that declares 'home empty'. For person/device_tracker any valid state other than 'home' counts as absence (not_home, zone names like 'Arbeit'); for switch/input_boolean helpers 'on' declares absence. Binary sensors are not accepted — 'off' only means no detection. The absence must persist ~30 s before away mode switches on. Leave empty for manual-only control.",
           "record_raw": "Buffers raw per-link RF measurements in memory (bounded ring buffer) for the threadsense.export_raw_samples debug export. Local only, nothing is transmitted; disable when the capture is done."

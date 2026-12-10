@@ -22,9 +22,11 @@ Data-level rules implemented here (see docs/signal_model.md):
   is accepted via ``baseline_shift_accepted`` (heuristic — see comment).
 - Features are attenuation (one-sided shadowing), motion (short-window
   spread), enhancement (ambiguous positive deviation, weak), divergence
-  (last-vs-average RSSI gap, per-link normalized) and persistence
-  (one-sided). Each is calibrated against the link's own empty
-  distribution before combination (Fisher-style product of p-values).
+  (last-vs-average RSSI gap, per-link normalized), persistence
+  (one-sided) and traffic (frame-counter arrival rate — mesh traffic
+  bursts plausibly correlate with nearby motion). Each is calibrated
+  against the link's own empty distribution before combination
+  (Fisher-style product of p-values).
 """
 from __future__ import annotations
 
@@ -117,6 +119,22 @@ PERSISTENCE_SIGMA = 2.0
 DIVERGENCE_MIN_SAMPLES = 5
 DIVERGENCE_SCALE_MAD = 4.0
 DIVERGENCE_FLOOR_DB = 1.0
+# Traffic feature: the neighbor row's frame counters advance once per
+# received frame, so delta_counter/delta_seconds between successive
+# *new*-frame observations is a received-frame arrival rate. Thread mesh
+# traffic plausibly bursts when bodies move near the link. Rates are
+# robustly normalized (median/MAD) against the link's own rate history —
+# steady cadence is the empty baseline, bursts are positive deviations —
+# and share the attenuation deviation floor/scale for the raw mapping.
+# 'same'-counter polls are not stored: they would inject one ~0 rate per
+# poll interval and drown the received-frame cadence being measured; a
+# quiet gap instead surfaces as one low rate on the next advancing frame.
+TRAFFIC_RATE_WINDOW = 60
+TRAFFIC_MIN_SAMPLES = 8
+# The robust scale never drops below this fraction of the larger of the
+# median/latest rate, so a perfectly periodic counter (MAD = 0) cannot
+# turn quantisation-level jitter into a saturated feature.
+TRAFFIC_SCALE_FRACTION = 0.1
 # Room aggregation (infer_shadow_occupancy): the score is the mean of the
 # top-AGGREGATION_TOP_K weighted raw evidences, scaled by a corroboration
 # factor that rewards agreement across links (fraction of total weight
@@ -239,7 +257,7 @@ class LinkTuning:
     validation scripts can sweep floors, windows and scales, and can
     ablate individual features via ``disabled_features`` (names match the
     keys of ``LinkState.features``: attenuation, motion, persistence,
-    enhancement, divergence).
+    enhancement, divergence, traffic).
     """
     baseline_window: int = 60
     history_window: int = 12
@@ -266,6 +284,8 @@ class LinkTuning:
     divergence_min_samples: int = DIVERGENCE_MIN_SAMPLES
     divergence_scale_mad: float = DIVERGENCE_SCALE_MAD
     divergence_floor_db: float = DIVERGENCE_FLOOR_DB
+    traffic_rate_window: int = TRAFFIC_RATE_WINDOW
+    traffic_min_samples: int = TRAFFIC_MIN_SAMPLES
     disabled_features: frozenset[str] = frozenset()
 
 
@@ -306,6 +326,9 @@ class LinkProcessor:
     _counters: dict[str, dict[str, int]] = field(init=False, repr=False, compare=False)
     _empty_features: dict[str, dict[str, deque[float]]] = field(init=False, repr=False, compare=False)
     _divergence_samples: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
+    _counter_samples: dict[str, deque] = field(init=False, repr=False, compare=False)
+    _traffic_rates: dict[str, deque[float]] = field(init=False, repr=False, compare=False)
+    _counter_channels: dict[str, str] = field(init=False, repr=False, compare=False)
     _shift_since: dict[str, datetime] = field(init=False, repr=False, compare=False)
     _last_purge: datetime | None = field(init=False, repr=False, compare=False)
     _tuning: LinkTuning = field(init=False, repr=False, compare=False)
@@ -335,6 +358,11 @@ class LinkProcessor:
         self._counters = {}
         self._empty_features = {}
         self._divergence_samples = defaultdict(lambda: deque(maxlen=t.empty_feature_window))
+        # (stamp, counter) observations for the traffic rate; only the
+        # previous observation is needed, so a depth of 2 suffices.
+        self._counter_samples = defaultdict(lambda: deque(maxlen=2))
+        self._traffic_rates = defaultdict(lambda: deque(maxlen=t.traffic_rate_window))
+        self._counter_channels = {}
         self._shift_since = {}
         self._last_purge = None
         self._evidence = {}
@@ -342,7 +370,8 @@ class LinkProcessor:
     def forget(self, link_id: str) -> None:
         for store in (self._baseline, self._history, self._diffs, self._empty_features,
                       self._divergence_samples, self._counters, self._shift_since,
-                      self._units, self._topology):
+                      self._units, self._topology, self._counter_samples,
+                      self._traffic_rates, self._counter_channels):
             store.pop(link_id, None)
         self._timestamps.pop(link_id, None)
         self._last_seen.pop(link_id, None)
@@ -438,6 +467,64 @@ class LinkProcessor:
             return "rssi_last", rssi
         return None, None
 
+    def _traffic_counter(self, link: str, meta: dict[str, Any]) -> int | None:
+        """Counter value for the traffic feature on the link's chosen channel.
+
+        One channel per link, picked like ``_unit_and_value`` prefers a
+        measurement: ``link_frame_counter`` (frames the device received
+        from that neighbor) wins over ``mle_frame_counter``. The choice is
+        sticky — switching channels would mix two counters' cadences into
+        one rate history — so a link that stops reporting its chosen
+        channel yields no observation rather than silently switching.
+        """
+        channel = self._counter_channels.get(link)
+        if channel is None:
+            for candidate in ("link_frame_counter", "mle_frame_counter"):
+                if _frame_counter_value(meta.get(candidate)) is not None:
+                    channel = candidate
+                    break
+            if channel is None:
+                return None
+            self._counter_channels[link] = channel
+        return _frame_counter_value(meta.get(channel))
+
+    def _observe_traffic(self, link: str, meta: dict[str, Any],
+                         stamp: datetime, freshness: str) -> None:
+        """Store a counter observation and append its arrival rate.
+
+        Only polls that prove a *new* frame (or the first observation after
+        a counter reset, where the stores were just cleared) contribute:
+        'same'-counter polls would append one ~0 rate per poll interval and
+        drown the received-frame cadence this feature measures. The rate
+        is ``delta_counter / delta_seconds`` against the previous stored
+        observation, so a quiet gap surfaces as one low rate on the next
+        advancing frame — the intended baseline — while bursts produce
+        high rates. A counter that goes backwards without the freshness
+        check flagging a reset restarts the cadence instead of emitting a
+        bogus rate.
+        """
+        if freshness == "same":
+            return
+        counter = self._traffic_counter(link, meta)
+        if counter is None:
+            return
+        samples = self._counter_samples[link]
+        previous = samples[-1] if samples else None
+        if previous is not None:
+            prev_stamp, prev_counter = previous
+            if counter == prev_counter:
+                # Freshness was proven by the age fallback, not this
+                # channel: no frames were counted here, so neither a rate
+                # nor a new cadence anchor is produced.
+                return
+            dt = (stamp - prev_stamp).total_seconds()
+            if counter < prev_counter or dt <= 0:
+                samples.clear()
+                self._traffic_rates[link].clear()
+            else:
+                self._traffic_rates[link].append((counter - prev_counter) / dt)
+        samples.append((stamp, counter))
+
     def _sigma_noise(self, link: str, params: _UnitParams) -> float:
         t = self._tuning
         floor = t.unit_noise_floor if t.unit_noise_floor is not None else params.noise_floor
@@ -483,6 +570,22 @@ class LinkProcessor:
                 mad = MAD_SCALE * (median(abs(s - med) for s in samples) or 0.0)
                 denom = max(t.divergence_scale_mad * mad, t.divergence_floor_db)
                 raws["divergence"] = _clip01((gap - med) / denom)
+        rates = list(self._traffic_rates.get(link, ()))
+        if rates and len(rates) >= t.traffic_min_samples:
+            latest_rate = rates[-1]
+            center_rate = median(rates)
+            mad = median(abs(r - center_rate) for r in rates) or 0.0
+            # One-sided positive deviation of the newest interval's rate
+            # against the link's own rate distribution, mapped through the
+            # shared deviation floor/scale like attenuation. The scale
+            # floor (fraction of the rate level itself) keeps a perfectly
+            # periodic counter — MAD = 0 — from saturating on jitter.
+            denom = max(MAD_SCALE * mad,
+                        TRAFFIC_SCALE_FRACTION * max(center_rate, latest_rate),
+                        1e-9)
+            z = max(0.0, (latest_rate - center_rate) / denom)
+            raws["traffic"] = _clip01((z - t.deviation_floor)
+                                      / (t.deviation_scale - t.deviation_floor))
         for name in t.disabled_features:
             raws.pop(name, None)
         return raws
@@ -569,6 +672,17 @@ class LinkProcessor:
 
         # --- freshness: only newly received frames may produce features ---
         freshness = self._counter_freshness(link, meta, stamp, previous_seen)
+        if freshness == "reset":
+            flags.append("counter_reset")
+            self._history[link].clear()
+            self._diffs[link].clear()
+            self._evidence.pop(link, None)
+            self._counter_samples.pop(link, None)
+            self._traffic_rates.pop(link, None)
+        # Frame-counter cadence feeds the traffic feature; runs before the
+        # 'same' early return is irrelevant ('same' polls are skipped
+        # inside) but must run after the reset clears above.
+        self._observe_traffic(link, meta, stamp, freshness)
         if freshness == "same":
             flags.append("no_new_frame")
             state = self._state(link)
@@ -586,11 +700,6 @@ class LinkProcessor:
                              None, quality, feature, stamp,
                              tuple(dict.fromkeys([*flags, "carried_evidence"])),
                              features=features, feature_at=feature_at)
-        if freshness == "reset":
-            flags.append("counter_reset")
-            self._history[link].clear()
-            self._diffs[link].clear()
-            self._evidence.pop(link, None)
 
         if quality < 0.5:
             flags.extend(("high_link_error_rate", "low_data_quality"))
@@ -611,6 +720,9 @@ class LinkProcessor:
             diffs.clear()
             self._empty_features.pop(link, None)
             self._divergence_samples.pop(link, None)
+            self._counter_samples.pop(link, None)
+            self._traffic_rates.pop(link, None)
+            self._counter_channels.pop(link, None)
             self._evidence.pop(link, None)
             flags.append("signal_unit_changed")
         self._units[link] = unit
@@ -623,6 +735,9 @@ class LinkProcessor:
                 diffs.clear()
                 self._empty_features.pop(link, None)
                 self._divergence_samples.pop(link, None)
+                self._counter_samples.pop(link, None)
+                self._traffic_rates.pop(link, None)
+                self._counter_channels.pop(link, None)
                 self._evidence.pop(link, None)
                 flags.append("topology_changed")
                 self._topology[link] = signature

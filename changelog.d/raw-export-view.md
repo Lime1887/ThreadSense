@@ -1,0 +1,1 @@
+- Fix the raw-export download: export files are now also served through a dedicated `HomeAssistantView` route, so downloads keep working on Home Assistant releases where the static-path registration API changed or is unavailable.

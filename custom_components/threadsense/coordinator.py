@@ -43,6 +43,7 @@ from .config_flow import valid_feed_url
 from .const import (
     CONF_ADAPTIVE_BASELINE,
     CONF_AUTO_BASELINE,
+    CONF_AUTO_THRESHOLD,
     CONF_AWAY_ENTITY,
     CONF_CALIBRATION_SOURCES,
     CONF_DIAGNOSTICS_URL,
@@ -304,7 +305,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         cfg = raw.get(room_id) or raw.get(normalize_room_id(room_id)) or {}
         return cfg if isinstance(cfg, dict) else {}
 
-    def _room_threshold(self, room_id: str) -> float:
+    def _room_threshold(self, room_id: str) -> float | None:
+        # A per-room ``threshold`` in the room config always wins; without
+        # it the global option applies, which may itself be automatic.
         raw = self._room_config(room_id).get("threshold")
         if raw is None:
             return self._occupied_threshold()
@@ -333,9 +336,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         token = entry_value(self.entry, CONF_FEED_TOKEN, "")
         return token.strip() if isinstance(token, str) else ""
 
-    def _occupied_threshold(self) -> float:
+    def _occupied_threshold(self) -> float | None:
+        # ``auto_threshold`` (default on) derives the decision boundary per
+        # room from its own empty/occupied references; ``None`` is the
+        # model's automatic mode. A numeric ``occupied_threshold`` option
+        # is ignored while auto is on — per-room overrides still win.
+        if self._auto_threshold():
+            return None
         raw = entry_value(self.entry, CONF_OCCUPIED_THRESHOLD, 0.55)
         return self._finite_threshold(raw)
+
+    def _auto_threshold(self) -> bool:
+        return bool(entry_value(self.entry, CONF_AUTO_THRESHOLD, True))
 
     def _auto_baseline(self) -> bool:
         return bool(entry_value(self.entry, CONF_AUTO_BASELINE, False))
@@ -1591,6 +1603,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "model_version": MODEL_VERSION,
             "options": {
                 "occupied_threshold": self._occupied_threshold(),
+                "auto_threshold": self._auto_threshold(),
                 "scan_interval": self._scan_interval(self.entry),
                 "auto_baseline": self._auto_baseline(),
                 "adaptive_baseline": self._adaptive_baseline(),
@@ -2472,6 +2485,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # be tied back to the exact configuration that produced it.
             "options": {
                 "occupied_threshold": self._occupied_threshold(),
+                "auto_threshold": self._auto_threshold(),
                 "scan_interval": self._scan_interval(self.entry),
                 "auto_baseline": self._auto_baseline(),
                 "adaptive_baseline": self._adaptive_baseline(),

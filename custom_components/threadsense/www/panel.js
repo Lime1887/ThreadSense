@@ -1244,6 +1244,7 @@ function settingsCard(quality, draft, status, saving, exporting) {
   const val = (key, fallback = "") =>
     (draft[key] !== undefined ? draft[key] : (attrs[key] ?? fallback));
   const threshold = val("occupied_threshold", "0.55");
+  const autoThreshold = Boolean(val("auto_threshold", true));
   const interval = val("scan_interval", "5");
   const autoBaseline = Boolean(val("auto_baseline", false));
   const adaptiveBaseline = Boolean(val("adaptive_baseline", false));
@@ -1273,6 +1274,8 @@ function settingsCard(quality, draft, status, saving, exporting) {
           <label class="field"><span>Abfrageintervall (Sekunden, 2–3600)</span>
             <input type="number" min="2" max="3600" step="1" inputmode="numeric"
               data-setting="scan_interval" value="${esc(interval)}"></label>
+          <label class="field check"><input type="checkbox" data-setting="auto_threshold" ${autoThreshold ? "checked" : ""}>
+            <span>Automatischer Threshold <span class="meta-inline">(Grenze aus Leer-/Belegt-Referenz ableiten)</span></span></label>
         </div>
       </div>
 
@@ -1486,6 +1489,7 @@ class ThreadsensePanel extends HTMLElement {
     const isFeed = quality?.attributes?.source === "thread_neighbor_feed";
     const payload = {
       occupied_threshold: threshold,
+      auto_threshold: Boolean(this._settingValue("auto_threshold", true)),
       scan_interval: interval,
       auto_baseline: Boolean(this._settingValue("auto_baseline", false)),
       adaptive_baseline: Boolean(this._settingValue("adaptive_baseline", false)),

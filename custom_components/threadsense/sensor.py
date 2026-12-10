@@ -11,8 +11,9 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
-from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AWAY_ENTITY,
-                    CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN, CONF_LINK_ROOMS,
+from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AUTO_THRESHOLD,
+                    CONF_AWAY_ENTITY, CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN,
+                    CONF_LINK_ROOMS,
                     CONF_OCCUPIED_THRESHOLD, CONF_RECORD_RAW, CONF_ROOM_AREAS,
                     CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN)
 from .core.model import capture_status
@@ -124,6 +125,7 @@ class ThreadSenseQualitySensor(ThreadSenseBase):
                 "occupied_threshold": entry_value(self._entry, CONF_OCCUPIED_THRESHOLD, 0.55),
                 "scan_interval": entry_value(self._entry, CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
                 "auto_baseline": bool(entry_value(self._entry, CONF_AUTO_BASELINE, False)),
+                "auto_threshold": bool(entry_value(self._entry, CONF_AUTO_THRESHOLD, True)),
                 "adaptive_baseline": bool(entry_value(self._entry, CONF_ADAPTIVE_BASELINE, False)),
                 "away_entity": entry_value(self._entry, CONF_AWAY_ENTITY, "") or "",
                 "diagnostics_url": entry_value(self._entry, CONF_DIAGNOSTICS_URL, "") or "",

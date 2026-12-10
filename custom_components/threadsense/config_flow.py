@@ -16,6 +16,7 @@ from .areas import matter_device_area_ids
 from .const import (
     CONF_ADAPTIVE_BASELINE,
     CONF_AUTO_BASELINE,
+    CONF_AUTO_THRESHOLD,
     CONF_AWAY_ENTITY,
     CONF_CALIBRATION_SOURCES,
     CONF_DIAGNOSTICS_URL,
@@ -399,6 +400,8 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
             _scan_interval_key(self._value(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)): _SCAN_INTERVAL_VALUE,
             _opt(CONF_OCCUPIED_THRESHOLD, default=self._value(CONF_OCCUPIED_THRESHOLD, 0.55)): _OCCUPIED_THRESHOLD_VALUE,
             _opt(CONF_AUTO_BASELINE, default=bool(self._value(CONF_AUTO_BASELINE, False))): bool,
+            _opt(CONF_AUTO_THRESHOLD,
+                 default=bool(self._value(CONF_AUTO_THRESHOLD, True))): bool,
             _opt(CONF_ADAPTIVE_BASELINE,
                  default=bool(self._value(CONF_ADAPTIVE_BASELINE, False))): bool,
             _opt(CONF_RECORD_RAW,

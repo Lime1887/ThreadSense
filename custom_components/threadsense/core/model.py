@@ -23,6 +23,14 @@ DEFAULT_BASELINE_WINDOW = 120
 # Baseline capture, learn_*/adapt and the calibration buffer keep receiving
 # raw per-poll values; the window is cleared on every recalibration path.
 DECISION_WINDOW = 5
+# Honest-label bars: an occupied claim needs a reference the capture can
+# actually support. Without an occupied reference moderate scores are
+# suppressed below 0.8; with only a *weak* separation the bar rises to 0.9
+# because the reference cannot reliably tell occupied from empty. This is a
+# decision-layer rule only — scores and learned references are unchanged,
+# so persisted v13 calibrations stay valid.
+SUPPRESSED_SCORE_NO_REFERENCE = 0.8
+SUPPRESSED_SCORE_WEAK_REFERENCE = 0.9
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
 DEFAULT_STALE_AFTER = 10
@@ -162,7 +170,9 @@ class RoomPresenceModel:
     baseline_window: int = DEFAULT_BASELINE_WINDOW
     min_baseline: int = DEFAULT_MIN_BASELINE
     quality_gate: float = DEFAULT_QUALITY_GATE
-    threshold: float = 0.55
+    # ``None`` selects the automatic boundary: derived per room from the
+    # empty/occupied references inside ``_score`` instead of a fixed value.
+    threshold: float | None = 0.55
     stale_after: int = DEFAULT_STALE_AFTER
     on_polls: int = DEFAULT_ON_POLLS
     off_hold_seconds: float = DEFAULT_OFF_HOLD_SECONDS
@@ -215,9 +225,10 @@ class RoomPresenceModel:
         if self.min_baseline > self.baseline_window:
             raise ValueError("min_baseline cannot exceed baseline_window")
         self.quality_gate = _number(self.quality_gate, "quality_gate")
-        self.threshold = _number(self.threshold, "threshold")
-        if not 0 < self.threshold < 1:
-            raise ValueError("threshold must be strictly between 0 and 1")
+        if self.threshold is not None:
+            self.threshold = _number(self.threshold, "threshold")
+            if not 0 < self.threshold < 1:
+                raise ValueError("threshold must be strictly between 0 and 1")
         self._baseline = deque(maxlen=self.baseline_window)
         self._occupied = deque(maxlen=self.baseline_window)
         self._decision_window = deque(maxlen=DECISION_WINDOW)
@@ -747,9 +758,23 @@ class RoomPresenceModel:
             evidence.append("weak_reference_separation")
         # The configured threshold shifts the decision boundary in robust
         # units, preserving its meaning now that the score is a likelihood.
-        threshold_logit = _logit(self.threshold)
-        boundary = max(center + MIN_EFFECT,
-                       boundary + scale * (threshold_logit - _logit(0.55)))
+        # ``threshold=None`` selects the automatic boundary: a
+        # precision-weighted midpoint between the empty baseline center and
+        # the occupied reference center, clamped so it never drops to the
+        # empty side or rises above the occupied median. Without a usable
+        # occupied reference auto degrades to the fixed 0.55 behaviour
+        # (zero logit shift).
+        if self.threshold is None:
+            if reference == "usable" and occupied_center is not None:
+                _, mad_occupied = _stats(self._occupied)
+                scale_occupied = max(MIN_SCORE_SCALE, MAD_SCALE * mad_occupied)
+                auto_boundary = (center / scale
+                                 + occupied_center / scale_occupied) / (1 / scale + 1 / scale_occupied)
+                boundary = min(max(center + MIN_EFFECT, auto_boundary), occupied_center)
+        else:
+            threshold_logit = _logit(self.threshold)
+            boundary = max(center + MIN_EFFECT,
+                           boundary + scale * (threshold_logit - _logit(0.55)))
         if boundary > 1:
             evidence.append("no_score_headroom")
 
@@ -769,17 +794,31 @@ class RoomPresenceModel:
             score = lr / (1.0 + lr)
         else:
             score = 1.0 - exceedance
-        # Safeguard: rooms without occupied reference should be cautious about "occupied" labels.
-        # Only suppress moderate scores (<0.8) to avoid false positives; allow high scores to pass.
-        no_occupied_ref = reference == "missing"
+        # Safeguard: rooms without a *usable* occupied reference should be
+        # cautious about "occupied" labels — the capture cannot prove the
+        # room was distinguishable. Missing references suppress moderate
+        # scores (<0.8); weak separations demand an even higher bar (<0.9)
+        # because overlapping references cannot reliably separate the
+        # hypotheses. A drift-suspect baseline is equally untrusted: the
+        # empty level may have absorbed occupancy, so moderate occupied
+        # claims are suppressed the same way. Only very strong evidence
+        # still reports occupied.
+        suppress_below = (SUPPRESSED_SCORE_NO_REFERENCE if reference == "missing"
+                          else SUPPRESSED_SCORE_WEAK_REFERENCE
+                          if reference == "weak" or self._baseline_drift_suspect
+                          else None)
+        suppress_flag = ("occupied_label_suppressed_no_reference"
+                         if reference == "missing"
+                         else "occupied_label_suppressed_baseline_drift"
+                         if self._baseline_drift_suspect and reference != "missing"
+                         else "occupied_label_suppressed_weak_reference")
         rank = _rank(self._baseline, decision_value)
         margin = decision_value - boundary
         candidate = "occupied" if margin >= 0 else "clear"
-        # Apply safeguard: suppress "occupied" label for rooms without occupied reference
-        # only for moderate scores. High scores (>0.8) indicate strong evidence and should pass.
-        if no_occupied_ref and candidate == "occupied" and score < 0.8:
+        if (suppress_below is not None and candidate == "occupied"
+                and score < suppress_below):
             candidate = "unknown"
-            evidence.append("occupied_label_suppressed_no_reference")
+            evidence.append(suppress_flag)
         if boundary > 1:
             self._reset_label()
             label = "unknown"
@@ -876,9 +915,14 @@ class RoomPresenceModel:
             except ValueError:
                 return default
 
-        def number(key: str, default: float) -> float:
+        def number(key: str, default: float):
+            raw = data.get(key, default)
+            # ``None`` is the automatic threshold: it round-trips as-is
+            # instead of falling back to the numeric default.
+            if key == "threshold" and raw is None:
+                return None
             try:
-                value = _number(data.get(key, default), key)
+                value = _number(raw, key)
             except ValueError:
                 return default
             return default if key == "threshold" and not 0 < value < 1 else value

@@ -32,6 +32,12 @@ set_options:
           max: 0.9
           mode: box
           step: 0.05
+    auto_threshold:
+      name: Auto threshold
+      description: Derive each room's decision boundary from its own empty/occupied references instead of the fixed occupied_threshold (default on). A per-room threshold override still wins.
+      required: false
+      selector:
+        boolean:
     scan_interval:
       name: Scan interval (seconds)
       description: Poll interval for Thread diagnostics, 2-3600 seconds.

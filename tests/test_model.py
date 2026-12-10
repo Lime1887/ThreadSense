@@ -819,6 +819,72 @@ def test_missing_occupied_reference_suppresses_occupied_label():
         assert out["label"] == "occupied"
 
 
+def test_weak_occupied_reference_suppresses_moderate_occupied_label():
+    """A weakly separated occupied reference cannot earn 'occupied'
+    for moderate scores — the capture never proved the room distinguishable."""
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    # Occupied capture that barely differs from empty -> weak separation.
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.42, eligible=True)
+    m.complete_capture()
+    assert m._reference()[2] == "weak"
+
+    # A moderate elevation stays honest: suppressed to unknown.
+    out = m.update(0.5, eligible=True)
+    assert out["label"] == "unknown"
+    assert "occupied_label_suppressed_weak_reference" in out["evidence"]
+    assert "occupied_label_suppressed_no_reference" not in out["evidence"]
+
+    # Very strong evidence still reports occupied (score >= 0.9 bar).
+    out = m.update(0.9, eligible=True)
+    assert out["probability"] is not None and out["probability"] >= 0.9
+    assert out["label"] == "occupied"
+
+
+def test_drift_suspect_baseline_suppresses_moderate_occupied_label():
+    """A drift-suspect empty baseline cannot earn 'occupied' for moderate
+    scores even with a usable occupied reference — the empty side of the
+    likelihood may have absorbed occupancy."""
+    m = RoomPresenceModel(room_id="r", min_baseline=5, threshold=0.55)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.6, eligible=True)
+    m.complete_capture()
+    assert m._reference()[2] == "usable"
+
+    # Sanity: without the suspect flag a just-above-boundary poll earns
+    # occupied with a moderate score (fresh label adopts first candidate).
+    out = m.update(0.502, eligible=True)
+    assert out["label"] == "occupied"
+    assert out["probability"] is not None and out["probability"] < 0.9
+    m._baseline_drift_suspect = True
+    # With the suspect flag the same moderate evidence is suppressed.
+    suppressed = None
+    for _ in range(5):
+        out = m.update(0.502, eligible=True)
+        if "occupied_label_suppressed_baseline_drift" in out["evidence"]:
+            suppressed = out
+            break
+    assert suppressed is not None
+    assert suppressed["label"] == "unknown"
+    # Strong evidence inside the occupied reference still reports
+    # occupied once the decision window's median turns over.
+    out = None
+    for _ in range(5):
+        out = m.update(0.6, eligible=True)
+    assert out["probability"] is not None and out["probability"] >= 0.9
+    assert out["label"] == "occupied"
+
+
 def test_capture_status_includes_quality_warning():
     """capture_status should surface quality warnings to users."""
     from custom_components.threadsense.core.model import capture_status

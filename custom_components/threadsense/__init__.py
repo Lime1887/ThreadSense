@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from .const import (
     CONF_ADAPTIVE_BASELINE,
     CONF_AUTO_BASELINE,
+    CONF_AUTO_THRESHOLD,
     CONF_AWAY_ENTITY,
     CONF_DIAGNOSTICS_URL,
     CONF_FEED_TOKEN,
@@ -56,6 +57,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Optional(CONF_SCAN_INTERVAL): vol.All(
                 vol.Coerce(int), vol.Range(min=2, max=3600)),
             vol.Optional(CONF_AUTO_BASELINE): bool,
+            vol.Optional(CONF_AUTO_THRESHOLD): bool,
             vol.Optional(CONF_ADAPTIVE_BASELINE): bool,
             vol.Optional(CONF_AWAY_ENTITY): vol.All(str, vol.Length(max=255)),
             vol.Optional(CONF_DIAGNOSTICS_URL): vol.All(str, vol.Length(max=2048)),
@@ -164,13 +166,47 @@ async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
     return {"files": files}
 
 
+async def _async_register_export_view(hass: HomeAssistant) -> None:
+    """Serve export JSONL files through a view — works on every HA release.
+
+    ``hass.http.register_view`` has been stable for years, unlike the
+    static-path helpers whose signatures changed across releases. The view
+    is unauthenticated on purpose: same exposure as ``/local/`` static
+    paths (LAN-reachable debug data). The filename is strictly validated
+    so only ``threadsense_raw_*.jsonl`` files inside the export directory
+    can be read — no path traversal.
+    """
+    from aiohttp import web
+    from homeassistant.helpers.http import KEY_HASS, HomeAssistantView
+
+    class RawExportView(HomeAssistantView):
+        requires_auth = False
+        name = "threadsense_raw_export"
+        url = f"{EXPORT_URL_BASE}/{{filename}}"
+
+        async def get(self, request: web.Request, filename: str):
+            if (not filename.startswith("threadsense_raw_")
+                    or not filename.endswith(".jsonl")):
+                raise web.HTTPNotFound
+            directory = Path(
+                request.app[KEY_HASS].config.path(EXPORT_DIR_NAME))
+            path = directory / filename
+            if not path.is_file():
+                raise web.HTTPNotFound
+            return web.FileResponse(path, chunk_size=65536)
+
+        head = get
+
+    hass.http.register_view(RawExportView)
+
+
 async def _async_register_panel(hass: HomeAssistant) -> None:
     """Register the sidebar calibration panel; failure must not break setup."""
     try:
-        # Dedicated export directory served at EXPORT_URL_BASE so the panel's
-        # download button works even when no ``www`` directory exists. Like
-        # ``/local/`` these paths are reachable on the LAN — exports are
-        # debug data and rotated, but still worth deleting when done.
+        # Dedicated export directory. Downloads go through a dedicated
+        # HomeAssistantView (stable API across HA releases) — the static-path
+        # registration is kept as an additional route where the API exists,
+        # but must not be the only way files are served.
         export_dir = hass.config.path(EXPORT_DIR_NAME)
         os.makedirs(export_dir, exist_ok=True)
         try:
@@ -178,12 +214,17 @@ async def _async_register_panel(hass: HomeAssistant) -> None:
             await hass.http.async_register_static_paths(
                 [StaticPathConfig(EXPORT_URL_BASE, export_dir,
                                   cache_headers=False)])
-        except AttributeError:
-            # ``async_register_static_paths`` is newer; older releases only
-            # have the blocking ``register_static_path`` (deprecated but
-            # functional until it is removed).
-            hass.http.register_static_path(
-                EXPORT_URL_BASE, export_dir, cache_headers=False)
+        except Exception:
+            try:
+                # ``register_static_path`` is the older blocking API;
+                # deprecated but still present on some releases.
+                hass.http.register_static_path(
+                    EXPORT_URL_BASE, export_dir, cache_headers=False)
+            except Exception:
+                _LOGGER.debug("static export path unavailable; "
+                              "view route still serves downloads",
+                              exc_info=True)
+        await _async_register_export_view(hass)
     except Exception:
         _LOGGER.warning("ThreadSense export path registration failed",
                         exc_info=True)

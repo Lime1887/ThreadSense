@@ -64,6 +64,7 @@
           "scan_interval": "Scan-Intervall (Sekunden)",
           "occupied_threshold": "Belegt-Schwelle (0,3-0,9)",
           "auto_baseline": "Auto-Baseline-Capture (Inbetriebnahme-Kürzel)",
+          "auto_threshold": "Automatischer Entscheidungsschwellenwert (aus Referenzen ableiten)",
           "adaptive_baseline": "Adaptive Baseline (kontinuierliches Drift-Tracking)",
           "record_raw": "Rohdatenaufzeichnung (Debug-Export)",
           "away_entity": "Abwesenheits-Entität (optional)"
@@ -76,6 +77,7 @@
           "scan_interval": "Abfrageintervall in Sekunden (2-3600). Matter-Tabellenaktualisierungen sind zusätzlich auf einmal pro Minute pro Knoten begrenzt.",
           "occupied_threshold": "Score-Schwelle für ‚belegt‘ (0,3-0,9). Niedriger = empfindlicher.",
           "auto_baseline": "Erfasst automatisch Leer-Baselines, sobald genügend Evidenz vorliegt. Nur solange Räume leer sind.",
+          "auto_threshold": "Leitet die Belegt-/Leer-Entscheidungsgrenze jedes Raums aus dessen eigenen Leer- und Belegt-Referenzen ab statt aus dem festen occupied_threshold. Ein pro Raum gesetzter Schwellenwert hat weiterhin Vorrang; bis beide Referenzen vorliegen, greift der feste Wert.",
           "adaptive_baseline": "Verfeinert die Leer-Baseline jedes Raums kontinuierlich aus In-Band-Samples im kalibrierten Zustand, damit langsame Umweltdrift sich nicht ansammelt. Außerhalb des Bands liegende Signale (wahrscheinliche Anwesenheit) werden nie absorbiert.",
           "away_entity": "Entität, die ‚Haus leer' meldet. Für person/device_tracker zählt jeder gültige Zustand außer ‚home' als Abwesenheit (not_home, Zonennamen wie ‚Arbeit'); für switch/input_boolean-Helfer meldet ‚ein' die Abwesenheit. Binärsensoren werden nicht akzeptiert — ‚aus' bedeutet nur keine Erkennung. Die Abwesenheit muss ~30 s anhalten, bevor der Abwesenheitsmodus aktiviert wird. Leer lassen für nur manuelle Steuerung.",
           "record_raw": "Puffert rohe Per-Link-HF-Messungen im Arbeitsspeicher (begrenzter Ringpuffer) für den threadsense.export_raw_samples-Debug-Export. Nur lokal, nichts wird übertragen; nach Abschluss der Aufnahme deaktivieren."
