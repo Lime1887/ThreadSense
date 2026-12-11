@@ -147,6 +147,8 @@ Every room behaves like its own configurable presence sensor:
   Per-room threshold overrides from earlier versions are still honored if present in the config entry.
 - Per room there are five buttons: **Capture empty baseline** (room empty), **Capture occupied baseline** (someone present), **Abort capture**, **Reset model** and **Apply link weights** (disabled until paired captures produced a weight proposal).
   Two-point calibration gives the model both reference distributions; with only the empty baseline it falls back to deviation scoring.
+- Next to them sit the instant **Jetzt belegt** / **Jetzt frei** buttons (also the `threadsense.teach_room` service): declare the room's *current* state and the model commits the last ~15 minutes of already-collected eligible samples as that reference immediately — trusted like a capture but without the timed session.
+  Use them only while the room really is in the declared state; fewer than 10 usable recent samples are rejected, and a running capture session blocks teaching until it finishes.
 - A capture is a **measurement session**, not a single button press: pressing a capture button starts a timed session (minimum 10 minutes, maximum 60) during which the room must stay in the declared state — keep it empty for *empty*, and move around inside it for *occupied*.
   The session only commits once at least 80% of the room's links have reported a fresh diagnostics change during the session, proving the devices were actually heard; after 60 minutes it commits anyway and is flagged `partial_coverage` in diagnostics.
   Session progress (`capture_elapsed_seconds`, `capture_links_covered`/`capture_links_total`, `capture_samples`) is visible in sensor attributes, button attributes and diagnostics (`room_models`).

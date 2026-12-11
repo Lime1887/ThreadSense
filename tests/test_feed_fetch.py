@@ -68,6 +68,9 @@ def _feed_coordinator(tmp_path, monkeypatch, responses, entry_data=None):
 
     monkeypatch.setattr(coordinator_module, "async_get_clientsession",
                         lambda hass: SimpleNamespace(get=get))
+    # Keep export files out of the real integration www tree during tests.
+    monkeypatch.setattr(coordinator_module, "EXPORT_DIR",
+                        tmp_path / "exports")
     data = {"source": "thread_neighbor_feed",
             "diagnostics_url": "http://feed.local/feed.json",
             "scan_interval": 5, "occupied_threshold": 0.55}
@@ -224,8 +227,10 @@ async def test_raw_export_uses_dedicated_download_url(tmp_path, monkeypatch):
                                      entry_data={"record_raw": True})
     await coordinator._async_update_data()
     result = await coordinator.async_export_raw_samples()
-    assert result["url"] and result["url"].startswith("/threadsense_exports/threadsense_raw_")
-    assert result["path"].startswith(str(tmp_path / "threadsense_exports"))
+    # Served through the same static route as panel.js — the only HTTP path
+    # guaranteed present on every HA release.
+    assert result["url"].startswith("/threadsense_static/exports/threadsense_raw_")
+    assert result["path"].startswith(str(tmp_path / "exports"))
 
 
 async def test_churning_link_ids_do_not_grow_state_without_bound(tmp_path, monkeypatch):

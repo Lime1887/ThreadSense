@@ -1055,17 +1055,19 @@ async def test_away_switch_off_silences_entity_until_presence_returns(tmp_path):
     assert coordinator.away_mode is True
 
 
-async def test_raw_export_rotates_old_files(tmp_path):
+async def test_raw_export_rotates_old_files(tmp_path, monkeypatch):
     """Only the newest few per-entry exports survive; other entries untouched."""
     import os
 
+    import custom_components.threadsense.coordinator as coordinator_module
     from custom_components.threadsense.coordinator import RAW_EXPORT_KEEP_FILES
 
     hass = HomeAssistant(str(tmp_path))
     coordinator = _coordinator(hass, _entry(entry_id="rot1"))
     other = _coordinator(hass, _entry(entry_id="rot2"))
-    config_dir = os.path.join(str(tmp_path), "threadsense_exports")
+    config_dir = os.path.join(str(tmp_path), "exports")
     os.makedirs(config_dir, exist_ok=True)
+    monkeypatch.setattr(coordinator_module, "EXPORT_DIR", config_dir)
 
     def _touch(name, mtime):
         path = os.path.join(config_dir, name)

@@ -8,6 +8,7 @@ import math
 import os
 import time
 from collections import deque
+from pathlib import Path
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, ClassVar
@@ -117,9 +118,13 @@ MODEL_SAVE_INTERVAL = 30.0
 # so it cannot grow without limit; at ~200 links per poll this covers roughly
 # one to two hours of Matter polling.
 RAW_EXPORT_MAX_RECORDS = 100_000
-# Exported JSONL files accumulate in www//config otherwise; raw traces are
-# transient by default, so only the newest few exports per entry are kept.
+# Exported JSONL files accumulate otherwise; raw traces are transient by
+# default, so only the newest few exports per entry are kept.
 RAW_EXPORT_KEEP_FILES = 5
+# Exports live inside the integration's ``www`` tree so they are served by
+# the same static route as ``panel.js`` — the only HTTP path that exists on
+# every HA release. A module-level path keeps tests free to redirect it.
+EXPORT_DIR = Path(__file__).resolve().parent / "www" / EXPORT_DIR_NAME
 # The away entity must report an absence state continuously for this long
 # before it may switch away mode on. Brief tracker flaps (GPS drift,
 # reconnects, zone handovers) then cannot toggle baseline learning; a
@@ -161,6 +166,10 @@ NODE_IDENTITY_RETRY_SECONDS = 300.0
 CAPTURE_MIN_SECONDS = 600.0
 CAPTURE_MAX_SECONDS = 3600.0
 CAPTURE_MIN_LINK_COVERAGE = 0.8
+# Instant teach (``teach_room``): how far back eligible samples may be
+# committed as a user-declared reference, and how many are kept per room.
+TEACH_WINDOW = timedelta(minutes=15)
+TEACH_HISTORY_MAX = 240
 # During an active capture session the per-node diagnostics refresh runs
 # faster so sleepy devices are more likely to be heard inside the session
 # window; normal operation stays conservative to protect battery devices.
@@ -287,6 +296,9 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._committed_windows: dict[str, deque[CommittedWindow]] = {}
         self._calibration_manual: dict[str, bool] = {}
         self._calibration_auto: dict[str, bool] = {}
+        # Recent eligible (value, link_evidence) samples per room for the
+        # instant teach path; bounded so memory stays flat.
+        self._room_recent: dict[str, deque] = {}
 
     # -- configuration -------------------------------------------------------
 
@@ -910,8 +922,45 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     def reset_room_model(self, room_id: str) -> None:
         self._model_for(room_id).reset()
+        self._room_recent.pop(normalize_room_id(room_id), None)
         self._models_dirty = True
         self._schedule_model_save()
+
+    def teach_room(self, room_id: str, kind: str) -> bool:
+        """Instant user-declared calibration: commit recent samples now.
+
+        ``kind`` is ``"empty"`` or ``"occupied"`` — the user asserts the
+        room's *current* state and the model replaces that reference with
+        the last ``TEACH_WINDOW`` of eligible samples, bypassing the
+        quarantine delay because the declaration is explicit ground
+        truth (same trust level as a capture, without the timed session).
+        """
+        room_id = normalize_room_id(room_id)
+        model = self.room_models.get(room_id)
+        if (room_id == UNASSIGNED_ROOM or model is None
+                or model.state == "capturing"):
+            self._notify_capture(
+                room_id, "teach rejected",
+                "teach needs a calibrated room that is not capturing")
+            return False
+        now = dt_util.utcnow()
+        cutoff = now - TEACH_WINDOW
+        history = self._room_recent.get(room_id)
+        samples = [(value, links) for at, value, links in (history or ())
+                   if at >= cutoff]
+        committed = model.teach(kind, samples)
+        if not committed:
+            self._notify_capture(
+                room_id, "teach rejected",
+                f"not enough recent samples — keep the room {kind} and retry")
+            return False
+        self._calibration_manual[room_id] = True
+        self._models_dirty = True
+        self._schedule_model_save()
+        self._notify_capture(
+            room_id, f"taught {kind}",
+            f"{committed} recent samples committed as the {kind} reference")
+        return True
 
     def apply_pending_link_weights(self, room_id: str) -> bool:
         """Explicitly adopt the room's proposed per-link evidence weights.
@@ -1406,6 +1455,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     except Exception:
                         _LOGGER.debug("calibration sample failed for %s",
                                       room_id, exc_info=True)
+                    if sample_eligible and value is not None:
+                        history = self._room_recent.setdefault(
+                            room_id, deque(maxlen=TEACH_HISTORY_MAX))
+                        history.append((
+                            dt_util.utcnow(), value,
+                            raw.link_evidence if raw else ()))
                 previous_label = self._last_room_labels.get(room_id)
                 if previous_label is not None and previous_label != out["label"]:
                     _LOGGER.info(
@@ -1578,11 +1633,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     async def async_export_raw_samples(self) -> dict:
         """Write buffered raw samples as JSONL and return location info.
 
-        The file always lands in ``<config>/threadsense_exports/`` — a
-        dedicated directory served at ``EXPORT_URL_BASE`` — so the sidebar
-        panel's download button works with or without a ``www`` directory.
-        Like ``/local/`` the URL is reachable on the LAN without login;
-        delete exports when the analysis is done. The first line is a
+        The file always lands in ``www/exports/`` inside the integration —
+        served read-only at ``EXPORT_URL_BASE`` via the same static route
+        as ``panel.js``, the only HTTP path guaranteed on every HA
+        release. Like ``/local/`` the URL is reachable on the LAN without
+        login; delete exports when the analysis is done. The first line is a
         ``_meta`` object with the model version, options and room mapping
         needed to replay the data offline; every following line is one
         record — raw link samples have no ``kind`` field, while ``ctx``
@@ -1591,7 +1646,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         """
         stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
         filename = f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl"
-        directory = self.hass.config.path(EXPORT_DIR_NAME)
+        directory = os.fspath(EXPORT_DIR)
         os.makedirs(directory, exist_ok=True)
         url_path = f"{EXPORT_URL_BASE}/{filename}"
         path = os.path.join(directory, filename)

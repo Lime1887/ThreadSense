@@ -7,7 +7,6 @@ deferred into the setup functions.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,8 +22,6 @@ from .const import (
     CONF_RECORD_RAW,
     CONF_SCAN_INTERVAL,
     DOMAIN,
-    EXPORT_DIR_NAME,
-    EXPORT_URL_BASE,
 )
 
 if TYPE_CHECKING:
@@ -80,6 +77,17 @@ def _async_register_services(hass: HomeAssistant) -> None:
             DOMAIN, "mark_room_occupied",
             lambda call: _async_mark_room(hass, call, "occupied_active"),
             schema=mark_schema)
+        # Instant teach: the user declares the room's current state and the
+        # model commits the last ~15 min of eligible samples as that
+        # reference right away (trusted like a capture, no timed session).
+        teach_schema = vol.Schema({
+            vol.Required("room_id"): vol.All(str, vol.Length(min=1, max=255)),
+            vol.Required("label"): vol.In(["empty", "occupied"]),
+        })
+        hass.services.async_register(
+            DOMAIN, "teach_room",
+            lambda call: _async_teach_room(hass, call),
+            schema=teach_schema)
         hass.services.async_register(DOMAIN, "set_options", _async_set_options,
                                      schema=schema)
         hass.services.async_register(
@@ -146,6 +154,18 @@ async def _async_mark_room(hass: HomeAssistant, call, label: str) -> None:
                             exc_info=True)
 
 
+async def _async_teach_room(hass: HomeAssistant, call) -> None:
+    """Commit the room's recent samples as a user-declared reference."""
+    room_id = str(call.data["room_id"]).strip()
+    kind = str(call.data["label"])
+    for coordinator in hass.data.get(DOMAIN, {}).values():
+        try:
+            coordinator.teach_room(room_id, kind)
+        except Exception:
+            _LOGGER.warning("ThreadSense teach_room failed for entry",
+                            exc_info=True)
+
+
 async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
     """Write each entry's buffered raw samples to a local JSONL file.
 
@@ -166,68 +186,8 @@ async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
     return {"files": files}
 
 
-async def _async_register_export_view(hass: HomeAssistant) -> None:
-    """Serve export JSONL files through a view — works on every HA release.
-
-    ``hass.http.register_view`` has been stable for years, unlike the
-    static-path helpers whose signatures changed across releases. The view
-    is unauthenticated on purpose: same exposure as ``/local/`` static
-    paths (LAN-reachable debug data). The filename is strictly validated
-    so only ``threadsense_raw_*.jsonl`` files inside the export directory
-    can be read — no path traversal.
-    """
-    from aiohttp import web
-    from homeassistant.helpers.http import KEY_HASS, HomeAssistantView
-
-    class RawExportView(HomeAssistantView):
-        requires_auth = False
-        name = "threadsense_raw_export"
-        url = f"{EXPORT_URL_BASE}/{{filename}}"
-
-        async def get(self, request: web.Request, filename: str):
-            if (not filename.startswith("threadsense_raw_")
-                    or not filename.endswith(".jsonl")):
-                raise web.HTTPNotFound
-            directory = Path(
-                request.app[KEY_HASS].config.path(EXPORT_DIR_NAME))
-            path = directory / filename
-            if not path.is_file():
-                raise web.HTTPNotFound
-            return web.FileResponse(path, chunk_size=65536)
-
-        head = get
-
-    hass.http.register_view(RawExportView)
-
-
 async def _async_register_panel(hass: HomeAssistant) -> None:
     """Register the sidebar calibration panel; failure must not break setup."""
-    try:
-        # Dedicated export directory. Downloads go through a dedicated
-        # HomeAssistantView (stable API across HA releases) — the static-path
-        # registration is kept as an additional route where the API exists,
-        # but must not be the only way files are served.
-        export_dir = hass.config.path(EXPORT_DIR_NAME)
-        os.makedirs(export_dir, exist_ok=True)
-        try:
-            from homeassistant.components.http import StaticPathConfig
-            await hass.http.async_register_static_paths(
-                [StaticPathConfig(EXPORT_URL_BASE, export_dir,
-                                  cache_headers=False)])
-        except Exception:
-            try:
-                # ``register_static_path`` is the older blocking API;
-                # deprecated but still present on some releases.
-                hass.http.register_static_path(
-                    EXPORT_URL_BASE, export_dir, cache_headers=False)
-            except Exception:
-                _LOGGER.debug("static export path unavailable; "
-                              "view route still serves downloads",
-                              exc_info=True)
-        await _async_register_export_view(hass)
-    except Exception:
-        _LOGGER.warning("ThreadSense export path registration failed",
-                        exc_info=True)
     try:
         www = Path(__file__).resolve().parent / "www"
         panel_js = www / "panel.js"

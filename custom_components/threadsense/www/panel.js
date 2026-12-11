@@ -950,6 +950,24 @@ function roomButtonsHtml(buttons, status) {
   }).join("");
 }
 
+const TEACH_INFO = {
+  empty: "Sofort-Kalibrierung: die letzten ~15 Minuten werden als Leer-Referenz übernommen. Der Raum muss in diesem Zeitraum wirklich leer gewesen sein.",
+  occupied: "Sofort-Kalibrierung: die letzten ~15 Minuten werden als Belegt-Referenz übernommen. Jemand muss sich in diesem Zeitraum im Raum bewegt haben.",
+};
+
+function teachButtonsHtml(roomId, status) {
+  const capturing = status.key === "capturing";
+  const mk = (kind, label, icon) => {
+    const title = capturing
+      ? "Während einer laufenden Aufzeichnung nicht verfügbar."
+      : TEACH_INFO[kind];
+    return `<button class="action teach-${kind}" data-action="teach"
+      data-room="${esc(roomId)}" data-label="${kind}"
+      ${capturing ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(label)}</button>`;
+  };
+  return mk("occupied", "Jetzt belegt", "●") + mk("empty", "Jetzt frei", "◌");
+}
+
 function roomMetricsHtml(room) {
   const st = room.stateSensor?.attributes || {};
   const cal = room.calibration?.attributes || {};
@@ -1037,6 +1055,7 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     <div class="actions">
       <button class="action ghost open" data-action="open-room" data-room="${esc(roomId)}"
         title="Vollständige Raumansicht öffnen: großes Diagramm, Netzwerk-Graph, Kalibrierungsdetails"><span class="action-icon">›</span>Raum-Details</button>
+      ${teachButtonsHtml(roomId, b.status)}
       ${buttonHtml}
     </div>
   </section>`;
@@ -1123,7 +1142,7 @@ function roomDetail(room, roomId, pts, qualityThreshold) {
         </div>
       </div>
       ${b.explanation ? `<details class="details" data-detail="${esc(roomId)}:explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono-line">${esc(b.explanation)}</p></details>` : ""}
-      ${buttonHtml ? `<div class="actions">${buttonHtml}</div>` : ""}
+      <div class="actions">${teachButtonsHtml(roomId, b.status)}${buttonHtml}</div>
     </section>
 
     <div class="detail-grid">
@@ -1291,7 +1310,7 @@ function settingsCard(quality, draft, status, saving, exporting) {
           <div class="field"><span>Rohdaten-Export</span>
             <button class="action" data-action="export-raw" ${exporting ? "disabled" : ""}
               title="Schreibt den Rohdatenpuffer als JSONL und lädt die Datei herunter">${exporting ? "Export läuft …" : "Rohdaten herunterladen"}</button>
-            <p class="meta">Enthält die gepufferten Link-Messungen (max. 100.000 Datensätze, nur im Arbeitsspeicher). Die JSONL bleibt auf dem HA-Host unter /threadsense_exports/ — nach der Auswertung löschen.</p></div>
+            <p class="meta">Enthält die gepufferten Link-Messungen (max. 100.000 Datensätze, nur im Arbeitsspeicher). Die JSONL bleibt auf dem HA-Host unter www/exports/ — nach der Auswertung löschen.</p></div>
         </div>
       </div>
 
@@ -1387,6 +1406,16 @@ class ThreadsensePanel extends HTMLElement {
     }
   }
 
+  async _teach(roomId, label) {
+    try {
+      await this._hass.callService("threadsense", "teach_room",
+        { room_id: roomId, label });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn("ThreadSense panel: teach failed", roomId, label, err);
+    }
+  }
+
   async _toggleAway(entityId, turnOn) {
     try {
       await this._hass.callService("switch", turnOn ? "turn_on" : "turn_off",
@@ -1458,6 +1487,8 @@ class ThreadsensePanel extends HTMLElement {
       this._press(entityId);
     } else if (action === "away" && away) {
       this._toggleAway(away.entity_id, away.state !== "on");
+    } else if (action === "teach") {
+      this._teach(el.dataset.room, el.dataset.label);
     } else if (action === "save-settings") {
       this._saveSettings();
     } else if (action === "export-raw") {

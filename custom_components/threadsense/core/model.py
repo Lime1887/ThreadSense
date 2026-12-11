@@ -31,6 +31,11 @@ DECISION_WINDOW = 5
 # so persisted v13 calibrations stay valid.
 SUPPRESSED_SCORE_NO_REFERENCE = 0.8
 SUPPRESSED_SCORE_WEAK_REFERENCE = 0.9
+# Instant teach (``teach``): a user-declared "occupied now" / "empty now"
+# commits the room's recent eligible samples straight into the reference,
+# like a capture but without the timed session. Fewer than this many
+# usable samples is not enough evidence to replace a reference.
+TEACH_MIN_SAMPLES = 10
 DEFAULT_MIN_BASELINE = 30
 DEFAULT_QUALITY_GATE = 0.5
 DEFAULT_STALE_AFTER = 10
@@ -499,6 +504,58 @@ class RoomPresenceModel:
         self._occupied_kinds.append(kind)
         self._link_samples_into(self._link_occupied, link_evidence)
         return True
+
+    def teach(self, kind: str,
+              samples: Iterable[tuple[float | None,
+                                      Iterable[tuple[str, float]] | None]]
+              ) -> int:
+        """Commit a user-declared instant calibration from recent samples.
+
+        ``kind`` is ``"empty"`` or ``"occupied"``; ``samples`` are
+        ``(value, link_evidence)`` pairs collected while the room was in
+        the declared state. Like an explicit capture, the declaration is
+        trusted ground truth: the reference is *replaced* (not appended
+        to), the drift anchor is reset and a suspect flag cleared — this
+        is the fast path for everyday recalibration. Returns the number
+        of samples committed, or 0 when too few usable samples were
+        supplied or a capture session owns the room.
+        """
+        if kind not in ("empty", "occupied"):
+            raise ValueError("kind must be 'empty' or 'occupied'")
+        if self.state == "capturing":
+            return 0
+        values: list[float] = []
+        links: dict[str, deque[float]] = {}
+        for value, pairs in samples:
+            sample = _unit(value)
+            if sample is None:
+                continue
+            values.append(sample)
+            self._link_samples_into(links, pairs)
+            if len(values) >= self.baseline_window:
+                break
+        if len(values) < TEACH_MIN_SAMPLES:
+            return 0
+        reference = deque(values, maxlen=self.baseline_window)
+        if kind == "empty":
+            self._baseline = reference
+            self._link_empty = links
+            self._baseline_links = len(links)
+            # Same trusted-anchor semantics as a fresh empty capture.
+            self._baseline_anchor = _stats(reference)
+            self._baseline_drift_suspect = False
+            self._away_outlier_streak = 0
+        else:
+            self._occupied = reference
+            self._link_occupied = links
+            self._occupied_kinds = deque(
+                ("active",) * len(reference), maxlen=self.baseline_window)
+        self._clear_session()
+        self._reset_label()
+        self._ineligible_streak = 0
+        self.state = "ready" if self.baseline_ready else "learning"
+        self.last_reason = f"taught_{kind}"
+        return len(values)
 
     def note_committed_window(self, label: str) -> None:
         """Record one committed self-calibration window for link proposals.

@@ -93,8 +93,29 @@ set_options:
         multiline: true
 export_raw_samples:
   name: Export raw samples
-  description: Write the buffered raw diagnostics samples to a JSONL file in the dedicated threadsense_exports directory (served at /threadsense_exports/ for download, e.g. via the sidebar panel button) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
+  description: Write the buffered raw diagnostics samples to a JSONL file inside the integration's www/exports directory (served at /threadsense_static/exports/ for download, e.g. via the sidebar panel button) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
   fields: {}
+teach_room:
+  name: Teach room state
+  description: Instant user-declared calibration. Declares the room's current state and commits the last ~15 minutes of eligible samples as that reference immediately — trusted like a capture but without the timed session. Use only while the room really is in the declared state.
+  fields:
+    room_id:
+      name: Room
+      description: Room id as shown in ThreadSense entities (e.g. kitchen).
+      required: true
+      selector:
+        text:
+    label:
+      name: State
+      description: The room's current state to learn as reference.
+      required: true
+      selector:
+        select:
+          options:
+            - value: "empty"
+              label: Empty
+            - value: "occupied"
+              label: Occupied
 mark_room_occupied:
   name: Mark room occupied
   description: Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.

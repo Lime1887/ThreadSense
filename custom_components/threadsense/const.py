@@ -13,12 +13,12 @@ CONF_AUTO_BASELINE = "auto_baseline"
 CONF_ADAPTIVE_BASELINE = "adaptive_baseline"
 CONF_AWAY_ENTITY = "away_entity"
 CONF_CALIBRATION_SOURCES = "calibration_sources"
-# Raw-export downloads: JSONL files are written to ``<config>/<EXPORT_DIR_NAME>``
-# and served read-only at ``EXPORT_URL_BASE`` through the same static-path
-# mechanism as the sidebar panel, so the panel's download button works without
-# requiring a ``www`` directory.
-EXPORT_DIR_NAME = "threadsense_exports"
-EXPORT_URL_BASE = "/threadsense_exports"
+# Raw-export downloads: JSONL files are written to ``www/<EXPORT_DIR_NAME>/``
+# inside the integration and served read-only at ``EXPORT_URL_BASE`` through
+# the same static route as ``panel.js`` — the only HTTP path guaranteed to
+# exist on every HA release, so the panel's download button always works.
+EXPORT_DIR_NAME = "exports"
+EXPORT_URL_BASE = "/threadsense_static/exports"
 DEFAULT_SCAN_INTERVAL = 5
 MIN_SCAN_INTERVAL = 2
 MAX_SCAN_INTERVAL = 3600

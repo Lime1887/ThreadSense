@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 *.py[cod]
 *.DS_Store
+
+# Runtime raw-export files (www/exports is served read-only)
+custom_components/threadsense/www/exports/
