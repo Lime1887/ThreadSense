@@ -1,1 +1,0 @@
-- Fix the raw-export download for good: export JSONL files are now written into the integration's `www/exports/` directory and served through the same static route as `panel.js` (`/threadsense_static/exports/`), the only HTTP path guaranteed present on every Home Assistant release — the dedicated `/threadsense_exports` static/view registration is gone.

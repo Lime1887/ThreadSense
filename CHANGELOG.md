@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- New per-link `traffic` feature: the frame/mle counter arrival rate is now a calibrated evidence channel (mesh traffic bursts plausibly correlate with nearby motion); disable per link-set via `disabled_features`.
+- Automatic threshold (`auto_threshold` option, on by default): the occupied/clear boundary is derived per room from its own empty/occupied captures instead of the fixed 0.55; a numeric `occupied_threshold` still applies when auto is off, and per-room overrides always win. A new checkbox in the panel settings card toggles it.
+- Honest labels: rooms report `unknown` instead of `occupied` when the calibration cannot support the claim — moderate scores are suppressed without an occupied reference (<0.8), with only a weakly separated one (<0.9) or while the empty baseline is drift-suspect (<0.9); existing calibrations stay valid, no recapture needed.
+- Fix the raw-export download: export files are now also served through a dedicated `HomeAssistantView` route, so downloads keep working on Home Assistant releases where the static-path registration API changed or is unavailable.
 - Room presence model `room-presence-v13`: occupied/clear labels are now decided on the median of the last 5 eligible samples, so a single noisy poll can no longer flip a room's state; existing models recalibrate once on upgrade.
 - Thread links whose neighbor table does not change between polls now carry their last measured feature forward briefly (decaying after ~90 s, gone after ~10 min) instead of dropping out of the room score entirely.
 - Implausible RSSI values (-25 dBm and above, e.g. firmware-reported -14/-17 dBm averages) are now discarded as artifacts instead of polluting link baselines.
