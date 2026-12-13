@@ -190,6 +190,12 @@ Every room behaves like its own configurable presence sensor:
   Trend data comes from a client-side ring buffer in the panel (~30 minutes at the default scan interval) seeded once from the score sensor's `history` attribute — nothing is persisted.
   Rooms that need attention (running capture, missing calibration) sort above calibrated ones.
   Settings are organized into logical sections (Detection, Baseline learning, Context, Room mapping).
+- **Lovelace dashboard cards:** the same `www/` static route also serves `card.js`, which registers three custom cards — add it once as a Lovelace resource (`url: /threadsense_static/card.js`, `type: module`) and pick the card type in the card picker.
+  `threadsense-summary` shows the occupied/clear/unknown counts, the data quality and one status row per room.
+  `threadsense-room` shows a single room (config `room`: room id or any ThreadSense entity id) with presence badge, score bar, calibration status and optional action buttons (`actions`, `teach`, `show_score`).
+  `threadsense-calibration` is the commissioning view for one room: status, plain-language instruction, empty/occupied reference progress, live capture progress and all capture/teach buttons.
+  The cards read the same entities as the sidebar and call the same services; model reset still requires confirmation.
+  Like the panel they report area-level presence only — never identity.
 - **Eligibility gates:** only fresh, sufficiently high-quality samples train or score the model; stale/low-quality input freezes learning and eventually marks the room `stale` (honest `unknown`, recovers automatically).
   Links missing from consecutive feed polls are dropped after a short grace period instead of contributing stale evidence.
 - The **Away mode** switch is the everyday counterpart of the capture buttons: while it is on, every room keeps extending its empty baseline from fresh, eligible samples instead of only scoring against the frozen reference.

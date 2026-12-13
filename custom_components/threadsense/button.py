@@ -67,12 +67,19 @@ class ThreadSenseBaselineButton(CoordinatorEntity, ButtonEntity):
         return bool(model is not None and model.pending_link_weights)
 
     async def async_press(self) -> None:
+        from homeassistant.exceptions import HomeAssistantError
+
         if self._kind == "reset":
             self.coordinator.reset_room_model(self._room_id)
         elif self._kind == "abort":
             self.coordinator.abort_room_capture(self._room_id)
         elif self._kind == "weights":
-            self.coordinator.apply_pending_link_weights(self._room_id)
+            # apply_pending_link_weights returns False on rejection (no
+            # proposal, capture running); surface that as a real error so
+            # the press does not look silently successful.
+            if not self.coordinator.apply_pending_link_weights(self._room_id):
+                raise HomeAssistantError(
+                    "link weights rejected: no pending proposal or capture running")
         else:
             self.coordinator.request_baseline_capture(self._room_id, self._kind)
 

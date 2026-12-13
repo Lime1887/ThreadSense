@@ -155,15 +155,34 @@ async def _async_mark_room(hass: HomeAssistant, call, label: str) -> None:
 
 
 async def _async_teach_room(hass: HomeAssistant, call) -> None:
-    """Commit the room's recent samples as a user-declared reference."""
-    room_id = str(call.data["room_id"]).strip()
+    """Commit the room's recent samples as a user-declared reference.
+
+    ``teach_room`` returns ``False`` on rejection (too few samples, capture
+    running, room unknown); that must surface as a service error so callers
+    get an honest confirmation instead of a silent success.
+    """
+    from homeassistant.exceptions import ServiceValidationError
+
+    from .core.rooms import normalize_room_id
+
+    room_id = normalize_room_id(str(call.data["room_id"]).strip())
     kind = str(call.data["label"])
+    accepted = False
     for coordinator in hass.data.get(DOMAIN, {}).values():
+        # Only entries that actually know the room may answer; calling
+        # teach_room on the others would log a spurious rejection.
+        if room_id not in getattr(coordinator, "room_models", {}):
+            continue
         try:
-            coordinator.teach_room(room_id, kind)
+            if coordinator.teach_room(room_id, kind):
+                accepted = True
         except Exception:
             _LOGGER.warning("ThreadSense teach_room failed for entry",
                             exc_info=True)
+    if not accepted:
+        raise ServiceValidationError(
+            "teach rejected: not enough recent samples, unknown room, "
+            "or a capture is running (see the ThreadSense notification)")
 
 
 async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:

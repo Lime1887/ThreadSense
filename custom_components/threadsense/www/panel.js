@@ -66,6 +66,21 @@ const CAPTURE_RESULT = {
   model_reset: "Modell zurückgesetzt",
 };
 
+const ACTION_TEXT = {
+  empty: "Leeren Raum kalibrieren",
+  occupied: "Belegte Kalibrierung (optional)",
+  abort: "Aufzeichnung abbrechen",
+  weights: "Link-Gewichte anwenden",
+  reset: "Modell zurücksetzen",
+};
+
+const TEACH_TEXT = {
+  occupied: "Jetzt belegt",
+  empty: "Jetzt frei",
+};
+
+const TOAST_ICON = { ok: "✓", error: "✕", warn: "!", info: "→" };
+
 const EVIDENCE_MAP = {
   no_intra_room_links: "keine raum-internen Links — nur Grenz-Signale",
   weak_link_corroboration: "wenige Links bestätigen die Änderung",
@@ -109,6 +124,15 @@ function fmtMinutes(seconds) {
 function fmtNum(value, digits = 2) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "–";
   return Number(value).toFixed(digits);
+}
+
+function fmtClock(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function actionErrorText(err) {
+  const msg = err?.message || err?.error?.message || String(err || "unbekannter Fehler");
+  return String(msg).slice(0, 160);
 }
 
 function timeAgo(iso) {
@@ -924,28 +948,35 @@ const ACTION_INFO = {
   reset: "Setzt alle gelernten Kalibrierungen und Referenzen des Raums zurück. Muss mit „Ja“ bestätigt werden.",
 };
 
-function roomButtonsHtml(buttons, status) {
+// Pending service calls get a visible busy state: the button is disabled
+// and its tooltip shows how long the request has been in flight. The state
+// is part of the rendered HTML so the 5 s refresh keeps it in sync.
+function pendingAttrs(pending, key) {
+  const p = pending instanceof Map ? pending.get(key) : null;
+  if (!p) return { cls: "", disabled: false, title: "" };
+  const secs = Math.max(0, Math.round((Date.now() - p.since) / 1000));
+  return { cls: " pending", disabled: true,
+           title: `Anfrage läuft seit ${secs} s` };
+}
+
+function roomButtonsHtml(buttons, status, pending) {
   return buttons.map((b) => {
     const kind = b.attributes.calibration;
     const battrs = b.attributes || {};
-    const disabled = b.state === "unavailable"
+    const pend = pendingAttrs(pending, `press:${b.entity_id}`);
+    const disabled = pend.disabled || b.state === "unavailable"
       || (kind === "abort" && status.key !== "capturing")
       || (kind === "weights" && !battrs.link_weights_pending);
-    const text = {
-      empty: "Leeren Raum kalibrieren",
-      occupied: "Belegte Kalibrierung (optional)",
-      abort: "Aufzeichnung abbrechen",
-      weights: "Link-Gewichte anwenden",
-      reset: "Modell zurücksetzen",
-    }[kind] || kind;
+    const text = ACTION_TEXT[kind] || kind;
     const baseTitle = ACTION_INFO[kind] || "";
-    const title = kind === "weights" && !battrs.link_weights_pending
+    const info = kind === "weights" && !battrs.link_weights_pending
       ? "Erst beide Kalibrierungen (leer + belegt) abschließen — erst dann liegt ein Gewichtungs-Vorschlag vor."
       : kind === "abort" && status.key !== "capturing"
         ? "Nur während einer laufenden Aufzeichnung aktiv."
         : baseTitle;
+    const title = pend.title ? `${info} — ${pend.title}` : info;
     const icon = { empty: "◌", occupied: "●", abort: "■", weights: "⚖", reset: "↺" }[kind] || "";
-    return `<button class="action ${kind}" data-action="press" data-entity="${esc(b.entity_id)}"
+    return `<button class="action ${kind}${pend.cls}" data-action="press" data-entity="${esc(b.entity_id)}"
       ${disabled ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(text)}</button>`;
   }).join("");
 }
@@ -955,17 +986,19 @@ const TEACH_INFO = {
   occupied: "Sofort-Kalibrierung: die letzten ~15 Minuten werden als Belegt-Referenz übernommen. Jemand muss sich in diesem Zeitraum im Raum bewegt haben.",
 };
 
-function teachButtonsHtml(roomId, status) {
+function teachButtonsHtml(roomId, status, pending) {
   const capturing = status.key === "capturing";
   const mk = (kind, label, icon) => {
-    const title = capturing
+    const pend = pendingAttrs(pending, `teach:${roomId}:${kind}`);
+    const info = capturing
       ? "Während einer laufenden Aufzeichnung nicht verfügbar."
       : TEACH_INFO[kind];
-    return `<button class="action teach-${kind}" data-action="teach"
+    const title = pend.title ? `${info} — ${pend.title}` : info;
+    return `<button class="action teach-${kind}${pend.cls}" data-action="teach"
       data-room="${esc(roomId)}" data-label="${kind}"
-      ${capturing ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(label)}</button>`;
+      ${capturing || pend.disabled ? "disabled" : ""} title="${esc(title)}"><span class="action-icon">${icon}</span>${esc(label)}</button>`;
   };
-  return mk("occupied", "Jetzt belegt", "●") + mk("empty", "Jetzt frei", "◌");
+  return mk("occupied", TEACH_TEXT.occupied, "●") + mk("empty", TEACH_TEXT.empty, "◌");
 }
 
 function roomMetricsHtml(room) {
@@ -1004,11 +1037,11 @@ function scoreBlockHtml(b) {
   </div>`;
 }
 
-function roomCard(hass, room, roomId, pts, qualityThreshold) {
+function roomCard(hass, room, roomId, pts, qualityThreshold, pending) {
   const b = roomBasics(room, roomId);
   const qThreshold = Number(qualityThreshold);
   const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
-  const buttonHtml = roomButtonsHtml(b.buttons, b.status);
+  const buttonHtml = roomButtonsHtml(b.buttons, b.status, pending);
   const metrics = roomMetricsHtml(room);
 
   return `<section class="card room room-${esc(b.status.key)}">
@@ -1055,7 +1088,7 @@ function roomCard(hass, room, roomId, pts, qualityThreshold) {
     <div class="actions">
       <button class="action ghost open" data-action="open-room" data-room="${esc(roomId)}"
         title="Vollständige Raumansicht öffnen: großes Diagramm, Netzwerk-Graph, Kalibrierungsdetails"><span class="action-icon">›</span>Raum-Details</button>
-      ${teachButtonsHtml(roomId, b.status)}
+      ${teachButtonsHtml(roomId, b.status, pending)}
       ${buttonHtml}
     </div>
   </section>`;
@@ -1113,11 +1146,11 @@ function modelTone(modelState) {
   return { ready: "ok", capturing: "warn live", stale: "error" }[modelState] || "";
 }
 
-function roomDetail(room, roomId, pts, qualityThreshold) {
+function roomDetail(room, roomId, pts, qualityThreshold, pending) {
   const b = roomBasics(room, roomId);
   const qThreshold = Number(qualityThreshold);
   const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
-  const buttonHtml = roomButtonsHtml(b.buttons, b.status);
+  const buttonHtml = roomButtonsHtml(b.buttons, b.status, pending);
   const metrics = roomMetricsHtml(room);
   const linksAll = topLinksViz(room, 12);
 
@@ -1142,7 +1175,7 @@ function roomDetail(room, roomId, pts, qualityThreshold) {
         </div>
       </div>
       ${b.explanation ? `<details class="details" data-detail="${esc(roomId)}:explanation"><summary>Entscheidungs-Erklärung</summary><p class="mono-line">${esc(b.explanation)}</p></details>` : ""}
-      <div class="actions">${teachButtonsHtml(roomId, b.status)}${buttonHtml}</div>
+      <div class="actions">${teachButtonsHtml(roomId, b.status, pending)}${buttonHtml}</div>
     </section>
 
     <div class="detail-grid">
@@ -1236,16 +1269,21 @@ function qualitySparkline(pts) {
   </svg>`;
 }
 
-function awayCard(hass, away) {
+function awayCard(hass, away, pending) {
   if (!away) return "";
   const on = away.state === "on";
   const attrs = away.attributes || {};
   const rooms = attrs.rooms_learning || 0;
+  const pend = pendingAttrs(pending, "away");
+  const switchInfo = "Deklarierter Leer-Modus: Solange aktiv, lernen alle Räume ihren Leer-Zustand aus frischen Daten weiter. Nur bei wirklich leerem Zuhause einschalten.";
+  const btnInfo = `Away-Modus ${on ? "ausschalten" : "einschalten"} — deklariert alle Bereiche als leer, damit die Baselines weiterlernern`;
+  const withPend = (info) => (pend.title ? `${info} — ${pend.title}` : info);
   return `<section class="card away">
     <div class="away-head">
       <h2>Away-Modus</h2>
-      <label class="switch" title="Deklarierter Leer-Modus: Solange aktiv, lernen alle Räume ihren Leer-Zustand aus frischen Daten weiter. Nur bei wirklich leerem Zuhause einschalten.">
+      <label class="switch${pend.cls}" title="${esc(withPend(switchInfo))}">
         <input type="checkbox" data-action="away-toggle" ${on ? "checked" : ""}
+          ${pend.disabled ? "disabled" : ""}
           aria-label="Away-Modus umschalten">
         <span class="slider"></span>
       </label>
@@ -1253,8 +1291,9 @@ function awayCard(hass, away) {
     <p>Schaltet das System in den deklarierten Leer-Modus: Alle Räume lernen ihren Leer-Zustand weiter, solange der Modus an ist.</p>
     <p class="guide">Nur einschalten, wenn wirklich <strong>kein</strong> überwachter Bereich belegt ist (z. B. alle Personen außer Haus). Beim Ausschalten normal weiterlaufen lassen.</p>
     ${rooms ? `<p class="meta">Räume im Leer-Lernmodus: ${rooms}</p>` : ""}
-    <button class="action ghost" data-action="away"
-      title="Away-Modus ${on ? "ausschalten" : "einschalten"} — deklariert alle Bereiche als leer, damit die Baselines weiterlernern">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
+    <button class="action ghost${pend.cls}" data-action="away"
+      ${pend.disabled ? "disabled" : ""}
+      title="${esc(withPend(btnInfo))}">${on ? "Away-Modus ausschalten" : "Away-Modus einschalten"}</button>
   </section>`;
 }
 
@@ -1347,6 +1386,46 @@ function settingsCard(quality, draft, status, saving, exporting) {
   </section>`;
 }
 
+// Action feedback toasts. They live in element state (not the DOM) so the
+// periodic re-render cannot wipe them; expired entries are filtered out on
+// each render and the 5 s timer removes them without extra scheduling.
+function toastsHtml(toasts) {
+  if (!toasts.length) return "";
+  const items = toasts.map((t) => `
+    <div class="toast ${esc(t.kind)}" role="status">
+      <span class="toast-icon" aria-hidden="true">${TOAST_ICON[t.kind] || TOAST_ICON.info}</span>
+      <div class="toast-body">
+        <strong>${esc(t.title)}</strong>
+        ${t.text ? `<span>${esc(t.text)}</span>` : ""}
+      </div>
+      <button class="toast-close" data-action="toast-close" data-toast="${t.id}"
+        title="Hinweis schließen" aria-label="Hinweis schließen">✕</button>
+    </div>`).join("");
+  return `<div class="toasts" aria-live="polite">${items}</div>`;
+}
+
+// Stable CSS selector for the focused element, so a re-render can hand
+// keyboard focus back to the same control (buttons, teach actions, the
+// away switch, settings inputs, open <summary> elements).
+function uiFocusSelector(el) {
+  if (!el || !el.dataset) return null;
+  const escSel = (v) => (window.CSS && CSS.escape ? CSS.escape(String(v)) : String(v));
+  if (el.dataset.setting !== undefined) {
+    return `[data-setting="${escSel(el.dataset.setting)}"]`;
+  }
+  if (el.tagName === "SUMMARY") {
+    const d = el.closest("details[data-detail]");
+    if (d) return `details[data-detail="${escSel(d.dataset.detail)}"] > summary`;
+  }
+  const attrs = [];
+  for (const name of ["action", "room", "entity", "label", "modal", "toast"]) {
+    const v = el.dataset[name];
+    if (v !== undefined) attrs.push(`[data-${name}="${escSel(v)}"]`);
+  }
+  if (!attrs.length) return null;
+  return `${el.tagName.toLowerCase()}${attrs.join("")}`;
+}
+
 // ---------------------------------------------------------------------------
 // Panel element
 // ---------------------------------------------------------------------------
@@ -1364,6 +1443,11 @@ class ThreadsensePanel extends HTMLElement {
     this._qualityPts = [];      // global data-quality samples [{t,v}]
     this._viewRoom = null;      // roomId of the open detail view, or null
     this._modal = null;         // { kind: "score"|"decision", room: roomId }
+    this._toasts = [];          // action feedback [{id,kind,title,text,ts,ttl}]
+    this._toastSeq = 0;
+    this._pending = new Map();  // actionKey -> { label, since } in-flight service calls
+    this._renderTimer = null;   // debounce for hass-driven renders
+    this._lastHtml = null;      // last rendered shadow DOM; identical HTML is not re-applied
     // Esc closes the modal first, then leaves the room detail view. Bound on
     // document so it also works when focus sits outside the shadow root.
     this._onKeydown = (ev) => {
@@ -1375,7 +1459,13 @@ class ThreadsensePanel extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    this._render();
+    // Coalesce bursts of state updates into a single render; the 5 s
+    // interval still refreshes progress timers and expiring toasts.
+    if (this._renderTimer) return;
+    this._renderTimer = setTimeout(() => {
+      this._renderTimer = null;
+      this._render();
+    }, 400);
   }
 
   connectedCallback() {
@@ -1394,35 +1484,87 @@ class ThreadsensePanel extends HTMLElement {
   disconnectedCallback() {
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
+    if (this._renderTimer) clearTimeout(this._renderTimer);
+    this._renderTimer = null;
     document.removeEventListener("keydown", this._onKeydown);
   }
 
+  // Toast feedback: every user action gets "sent -> confirmed/failed"
+  // with timestamps, so it is visible whether Home Assistant actually
+  // accepted the request — not just that the click happened.
+  _notify(kind, title, text = "", ttl = 9000) {
+    this._toastSeq += 1;
+    this._toasts.unshift({ id: this._toastSeq, kind, title, text, ts: Date.now(), ttl });
+    if (this._toasts.length > 4) this._toasts.splice(4);
+    this._render();
+  }
+
   async _press(entityId) {
+    const key = `press:${entityId}`;
+    if (!this._hass || this._pending.has(key)) return;
+    const attrs = this._hass.states[entityId]?.attributes || {};
+    const label = ACTION_TEXT[attrs.calibration] || attrs.friendly_name || "Aktion";
+    const sent = Date.now();
+    this._pending.set(key, { label, since: sent });
+    this._notify("info", label, `Anfrage gesendet · ${fmtClock(sent)}`);
     try {
       await this._hass.callService("button", "press", { entity_id: entityId });
+      this._notify("ok", `${label} — bestätigt`,
+        `Gesendet ${fmtClock(sent)} · bestätigt ${fmtClock(Date.now())}`);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: button press failed", entityId, err);
+      this._notify("error", `${label} fehlgeschlagen`, actionErrorText(err));
+    } finally {
+      this._pending.delete(key);
+      this._render();
     }
   }
 
   async _teach(roomId, label) {
+    const key = `teach:${roomId}:${label}`;
+    if (!this._hass || this._pending.has(key)) return;
+    const { rooms } = entitiesByRoom(this._hass);
+    const roomName = roomLabel(rooms.get(roomId) || {}, roomId);
+    const text = TEACH_TEXT[label] || label;
+    const title = `${text} — ${roomName}`;
+    const sent = Date.now();
+    this._pending.set(key, { label: title, since: sent });
+    this._notify("info", title, `Anfrage gesendet · ${fmtClock(sent)}`);
     try {
       await this._hass.callService("threadsense", "teach_room",
         { room_id: roomId, label });
+      this._notify("ok", `${title} — bestätigt`,
+        `Gesendet ${fmtClock(sent)} · bestätigt ${fmtClock(Date.now())}`);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: teach failed", roomId, label, err);
+      this._notify("error", `${title} fehlgeschlagen`, actionErrorText(err));
+    } finally {
+      this._pending.delete(key);
+      this._render();
     }
   }
 
   async _toggleAway(entityId, turnOn) {
+    const key = "away";
+    if (!this._hass || this._pending.has(key)) return;
+    const label = turnOn ? "Away-Modus einschalten" : "Away-Modus ausschalten";
+    const sent = Date.now();
+    this._pending.set(key, { label, since: sent });
+    this._notify("info", label, `Anfrage gesendet · ${fmtClock(sent)}`);
     try {
       await this._hass.callService("switch", turnOn ? "turn_on" : "turn_off",
         { entity_id: entityId });
+      this._notify("ok", `${label} — bestätigt`,
+        `Gesendet ${fmtClock(sent)} · bestätigt ${fmtClock(Date.now())}`);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: away switch failed", entityId, err);
+      this._notify("error", `${label} fehlgeschlagen`, actionErrorText(err));
+    } finally {
+      this._pending.delete(key);
+      this._render();
     }
   }
 
@@ -1451,6 +1593,11 @@ class ThreadsensePanel extends HTMLElement {
     const el = ev.target.closest("[data-action]");
     if (!el) return;
     const action = el.dataset.action;
+    if (action === "toast-close") {
+      this._toasts = this._toasts.filter((t) => t.id !== Number(el.dataset.toast));
+      this._render();
+      return;
+    }
     // The backdrop covers the whole modal; only a click on the backdrop
     // element itself may close — inner clicks bubble up to it as well.
     if (action === "modal-backdrop") {
@@ -1603,21 +1750,27 @@ class ThreadsensePanel extends HTMLElement {
     }
   }
 
-  // The panel re-renders its whole shadow DOM every 5 s. Without this,
-  // every refresh would collapse open <details> sections and drop the
-  // keyboard focus/caret out of the settings inputs — which is what made
-  // the sidebar view look like it "folded up" on its own.
+  // The panel re-renders its whole shadow DOM. Without this, every refresh
+  // would collapse open <details> sections, drop keyboard focus and reset
+  // scroll positions — which is what made the sidebar view look like it
+  // "folded up" on its own. Focus is restored via a stable selector so it
+  // works for buttons and switches, not only settings inputs.
   _captureUiState() {
     const open = new Set();
     this.shadowRoot.querySelectorAll("details[data-detail][open]")
       .forEach((d) => open.add(d.dataset.detail));
     const active = this.shadowRoot.activeElement;
     let focus = null;
-    if (active && active.dataset && active.dataset.setting !== undefined) {
-      focus = { key: active.dataset.setting,
-                start: active.selectionStart, end: active.selectionEnd };
+    if (active) {
+      const sel = uiFocusSelector(active);
+      if (sel) {
+        focus = { sel,
+                  start: typeof active.selectionStart === "number" ? active.selectionStart : null,
+                  end: typeof active.selectionEnd === "number" ? active.selectionEnd : null };
+      }
     }
-    return { open, focus };
+    const modal = this.shadowRoot.querySelector(".modal");
+    return { open, focus, modalScroll: modal ? modal.scrollTop : 0 };
   }
 
   _restoreUiState(ui) {
@@ -1626,12 +1779,16 @@ class ThreadsensePanel extends HTMLElement {
       if (ui.open.has(d.dataset.detail)) d.open = true;
     });
     if (ui.focus) {
-      const el = this.shadowRoot.querySelector(`[data-setting="${ui.focus.key}"]`);
+      const el = this.shadowRoot.querySelector(ui.focus.sel);
       if (el) {
         el.focus({ preventScroll: true });
-        try { el.setSelectionRange(ui.focus.start, ui.focus.end); } catch { /* not selectable */ }
+        if (ui.focus.start !== null && ui.focus.end !== null && el.setSelectionRange) {
+          try { el.setSelectionRange(ui.focus.start, ui.focus.end); } catch { /* not selectable */ }
+        }
       }
     }
+    const modal = this.shadowRoot.querySelector(".modal");
+    if (modal && ui.modalScroll) modal.scrollTop = ui.modalScroll;
   }
 
   _sampleAll(rooms, quality) {
@@ -1711,13 +1868,14 @@ class ThreadsensePanel extends HTMLElement {
 
     const detailRoom = this._viewRoom && rooms.has(this._viewRoom) ? this._viewRoom : null;
     if (this._viewRoom && !detailRoom) this._viewRoom = null;
+    const pending = this._pending;
     const roomHtml = detailRoom ? "" : roomIds.map((id) =>
       roomCard(this._hass, rooms.get(id), id, this._buffers.get(id)?.pts || [],
-               qualityThreshold)).join("");
+               qualityThreshold, pending)).join("");
 
     const pageHtml = detailRoom
       ? roomDetail(rooms.get(detailRoom), detailRoom,
-          this._buffers.get(detailRoom)?.pts || [], qualityThreshold)
+          this._buffers.get(detailRoom)?.pts || [], qualityThreshold, pending)
       : `<header class="hero">
         <div>
           <h1>ThreadSense</h1>
@@ -1736,14 +1894,16 @@ class ThreadsensePanel extends HTMLElement {
           ${roomHtml || '<p class="empty">Keine ThreadSense-Räume konfiguriert.</p>'}
         </div>
         <div class="overview">
-          ${awayCard(this._hass, away)}
+          ${awayCard(this._hass, away, pending)}
           ${qualityCard(quality, this._qualityPts)}
           ${infoCard()}
         </div>
         ${settingsCard(quality, this._settingsDraft, this._settingsStatus, this._savingSettings, this._exporting)}
       </div>`;
 
-    this.shadowRoot.innerHTML = `
+    const now = Date.now();
+    this._toasts = this._toasts.filter((t) => now - t.ts < t.ttl);
+    const html = `
       <style>
         :host {
           display: block; padding: 24px 20px 56px; max-width: 1360px; margin: 0 auto;
@@ -2112,8 +2272,37 @@ class ThreadsensePanel extends HTMLElement {
         .modal .chart-tick { font-size: 12px; }
         .modal .decision-meter { max-width: 1000px; }
 
+        /* ---------- Action toasts ---------- */
+        .toasts { position: fixed; right: 18px; bottom: 18px; z-index: 300;
+          display: grid; gap: 8px; max-width: min(390px, calc(100vw - 36px)); }
+        .toast { display: flex; align-items: flex-start; gap: 10px;
+          background: var(--ts-card); border: 1px solid var(--ts-border);
+          border-left: 3px solid var(--ts-accent); border-radius: 12px;
+          padding: 10px 12px; box-shadow: 0 8px 28px rgba(0,0,0,0.35);
+          font-size: 0.82rem; animation: toast-in 0.18s ease; }
+        .toast.ok { border-left-color: var(--ts-good); }
+        .toast.error { border-left-color: var(--ts-bad); }
+        .toast.warn { border-left-color: var(--ts-warn); }
+        .toast-icon { font-weight: 700; flex-shrink: 0; line-height: 1.3; }
+        .toast.ok .toast-icon { color: var(--ts-good); }
+        .toast.error .toast-icon { color: var(--ts-bad); }
+        .toast.warn .toast-icon { color: var(--ts-warn); }
+        .toast.info .toast-icon { color: var(--ts-accent); }
+        .toast-body { display: grid; gap: 1px; min-width: 0; flex: 1; }
+        .toast-body strong { font-size: 0.85rem; }
+        .toast-body span { color: var(--secondary-text-color, #9aa4b0); font-size: 0.76rem; }
+        .toast-close { background: none; border: none; padding: 0 2px; flex-shrink: 0;
+          color: var(--secondary-text-color, #9aa4b0); cursor: pointer; font-size: 0.8rem; line-height: 1.3; }
+        .toast-close:hover { color: var(--primary-text-color, #fff); }
+        @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+        /* In-flight service calls: disabled + ellipsis marker. */
+        .action.pending, .switch.pending { opacity: 0.55; }
+        .action.pending::after { content: "…"; }
+
         @media (max-width: 560px) {
           :host { padding: 14px 12px 48px; }
+          .toasts { left: 12px; right: 12px; max-width: none; bottom: 12px; }
           .card { padding: 14px; }
           .score-big { font-size: 1.5rem; }
           .gauge { width: 88px; }
@@ -2125,8 +2314,16 @@ class ThreadsensePanel extends HTMLElement {
       </style>
 
       ${pageHtml}
+      ${toastsHtml(this._toasts)}
       ${this._modalHtml(rooms, qualityThreshold)}`;
-    this._restoreUiState(ui);
+    // Skip the DOM rebuild entirely when nothing visible changed: this is
+    // what keeps hover states, focus and scroll positions perfectly stable
+    // between the 5 s refreshes.
+    if (html !== this._lastHtml) {
+      this._lastHtml = html;
+      this.shadowRoot.innerHTML = html;
+      this._restoreUiState(ui);
+    }
   }
 }
 
