@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New Lovelace dashboard cards served at `/threadsense_static/card.js` (add once as a `module` resource): `threadsense-summary` (per-room presence overview plus data quality), `threadsense-room` (single room with score, status and optional calibration buttons) and `threadsense-calibration` (commissioning view with instruction, reference progress and capture controls) — all reading the same entities and calling the same services as the sidebar panel.
+- Sidebar panel action feedback: capture buttons, teach and the away switch now show toast notifications with send/confirm timestamps and a busy state on the clicked control; rejected `teach_room` calls and failed link-weight applies surface as real service errors instead of silent successes.
+- Sidebar stability: `hass` updates are debounced into a single render, unchanged HTML is no longer re-applied to the DOM, and keyboard focus (buttons, switches, open summaries) plus modal scroll position now survive the 5 s refresh.
 - Fix the raw-export download: export JSONL files are now written into the integration's `www/exports/` directory and served through the same static route as `panel.js` (`/threadsense_static/exports/`), superseding the earlier dedicated `/threadsense_exports` route — the only HTTP path guaranteed present on every Home Assistant release.
 - Instant teach buttons: **Jetzt belegt** / **Jetzt frei** per room (and the `threadsense.teach_room` service) declare the room's current state and commit the last ~15 minutes of already-collected eligible samples as that reference immediately — trusted like a capture but without the timed session; fewer than 10 usable samples or a running capture rejects the teach.
 - New per-link `traffic` feature: the frame/mle counter arrival rate is now a calibrated evidence channel (mesh traffic bursts plausibly correlate with nearby motion); disable per link-set via `disabled_features`.
