@@ -1,1 +1,0 @@
-- Instant teach buttons: **Jetzt belegt** / **Jetzt frei** per room (and the `threadsense.teach_room` service) declare the room's current state and commit the last ~15 minutes of already-collected eligible samples as that reference immediately — trusted like a capture but without the timed session; fewer than 10 usable samples or a running capture rejects the teach.

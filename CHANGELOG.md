@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix the raw-export download: export JSONL files are now written into the integration's `www/exports/` directory and served through the same static route as `panel.js` (`/threadsense_static/exports/`), superseding the earlier dedicated `/threadsense_exports` route — the only HTTP path guaranteed present on every Home Assistant release.
+- Instant teach buttons: **Jetzt belegt** / **Jetzt frei** per room (and the `threadsense.teach_room` service) declare the room's current state and commit the last ~15 minutes of already-collected eligible samples as that reference immediately — trusted like a capture but without the timed session; fewer than 10 usable samples or a running capture rejects the teach.
 - New per-link `traffic` feature: the frame/mle counter arrival rate is now a calibrated evidence channel (mesh traffic bursts plausibly correlate with nearby motion); disable per link-set via `disabled_features`.
 - Automatic threshold (`auto_threshold` option, on by default): the occupied/clear boundary is derived per room from its own empty/occupied captures instead of the fixed 0.55; a numeric `occupied_threshold` still applies when auto is off, and per-room overrides always win. A new checkbox in the panel settings card toggles it.
 - Honest labels: rooms report `unknown` instead of `occupied` when the calibration cannot support the claim — moderate scores are suppressed without an occupied reference (<0.8), with only a weakly separated one (<0.9) or while the empty baseline is drift-suspect (<0.9); existing calibrations stay valid, no recapture needed.
