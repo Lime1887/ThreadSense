@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .areas import async_assign_room_areas, room_label
 from .const import (CONF_ADAPTIVE_BASELINE, CONF_AUTO_BASELINE, CONF_AUTO_THRESHOLD,
-                    CONF_AWAY_ENTITY, CONF_DIAGNOSTICS_URL, CONF_FEED_TOKEN,
+                    CONF_AWAY_ENTITY, CONF_FEED_TOKEN,
                     CONF_LINK_ROOMS,
                     CONF_OCCUPIED_THRESHOLD, CONF_RECORD_RAW, CONF_ROOM_AREAS,
                     CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, DOMAIN)
@@ -128,9 +128,10 @@ class ThreadSenseQualitySensor(ThreadSenseBase):
                 "auto_threshold": bool(entry_value(self._entry, CONF_AUTO_THRESHOLD, True)),
                 "adaptive_baseline": bool(entry_value(self._entry, CONF_ADAPTIVE_BASELINE, False)),
                 "away_entity": entry_value(self._entry, CONF_AWAY_ENTITY, "") or "",
-                "diagnostics_url": entry_value(self._entry, CONF_DIAGNOSTICS_URL, "") or "",
-                # Only whether a token is configured — the secret itself is
-                # never exposed in entity attributes.
+                # The feed URL itself is deliberately not an attribute: it
+                # would disclose the internal diagnostics endpoint to anyone
+                # who can see entities. Only whether a token is configured —
+                # never the secret — is exposed.
                 "feed_token_set": bool(entry_value(self._entry, CONF_FEED_TOKEN, "") or ""),
                 "record_raw": bool(entry_value(self._entry, CONF_RECORD_RAW, False)),
                 "link_rooms": entry_value(self._entry, CONF_LINK_ROOMS, "") or "",

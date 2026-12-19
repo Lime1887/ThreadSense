@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 from typing import Any
 
@@ -34,6 +35,8 @@ from .const import (
 )
 from .core.calibration_labels import validate_label_source
 from .core.rooms import entity_rooms, entry_value, normalize_room_id
+
+_LOGGER = logging.getLogger(__name__)
 
 MATTER_SOURCE = "matter_thread_diagnostics"
 FEED_SOURCE = "thread_neighbor_feed"
@@ -111,6 +114,49 @@ def valid_feed_url(url: object) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.host)
 
 
+def insecure_feed_token_url(url: object, token: object) -> bool:
+    """True when a feed token would be sent over cleartext ``http://``.
+
+    The coordinator sends ``Authorization: Bearer <token>`` on every poll,
+    so an ``http://`` feed URL exposes the credential to anyone on the
+    path. ``https://`` and token-less feeds are fine.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False
+    if not token or not str(token).strip():
+        return False
+    try:
+        return URL(url.strip()).scheme == "http"
+    except ValueError:
+        return False
+
+
+def warn_insecure_feed_token(hass, url: object, token: object) -> bool:
+    """Surface a cleartext-token warning; never blocks the calling flow.
+
+    Existing http feeds must keep working, so this warns (log + persistent
+    notification) instead of rejecting the configuration.
+    """
+    if not insecure_feed_token_url(url, token):
+        return False
+    _LOGGER.warning(
+        "ThreadSense feed token is sent unencrypted: feed URL %r uses "
+        "plain http; use https or a trusted LAN feed", url)
+    try:
+        from homeassistant.components import persistent_notification
+
+        persistent_notification.async_create(
+            hass,
+            "ThreadSense sends the feed token as an Authorization header, "
+            "but the diagnostics feed URL uses plain http, so the token "
+            "crosses the network unencrypted. Use an https feed URL or "
+            "accept this only on a trusted LAN.",
+            "ThreadSense insecure feed")
+    except Exception:  # noqa: BLE001 - a warning must never break a flow
+        pass
+    return True
+
+
 _SOURCE_DESCRIPTIONS = {
     MATTER_SOURCE: (
         "Reads the Thread neighbor diagnostics that your Matter-over-Thread "
@@ -147,7 +193,9 @@ _FEED_URL_HINT = (
 _FEED_TOKEN_HINT = (
     "Optional shared secret for feeds that require authentication "
     "(otbr_neighbor_feed.py --token). Sent as an 'Authorization: Bearer' "
-    "header — never put it into the URL. Leave empty for open feeds."
+    "header — never put it into the URL. Leave empty for open feeds. "
+    "Warning: with a plain http:// feed URL the token crosses the network "
+    "unencrypted; prefer https."
 )
 
 _SCAN_INTERVAL_HINT = (
@@ -320,6 +368,7 @@ class ThreadSenseConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     token = (user_input.get(CONF_FEED_TOKEN) or "").strip()
                     if token:
                         data[CONF_FEED_TOKEN] = token
+                    warn_insecure_feed_token(self.hass, url, token)
                 # A pending discovery card holds the same unique id; a user
                 # submission must win over it, not abort as "in progress".
                 await self.async_set_unique_id("threadsense_default", raise_on_progress=False)
@@ -379,6 +428,8 @@ class ThreadSenseOptionsFlow(config_entries.OptionsFlow):
                 else:
                     user_input = {**user_input, CONF_DIAGNOSTICS_URL: url,
                                   CONF_FEED_TOKEN: (user_input.get(CONF_FEED_TOKEN) or "").strip()}
+                    warn_insecure_feed_token(
+                        self.hass, url, user_input.get(CONF_FEED_TOKEN))
             # A cleared entity picker submits an empty value; store nothing
             # rather than a blank string so the option reads as unset.
             away = user_input.get(CONF_AWAY_ENTITY)

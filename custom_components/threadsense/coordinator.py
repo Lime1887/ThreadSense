@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from collections.abc import Callable
@@ -144,6 +145,26 @@ def _jsonable(value):
 # A link absent from consecutive successful polls is dropped after this many
 # misses so stale LinkState objects cannot keep feeding room aggregates.
 LINK_MISS_LIMIT = 2
+# A neighbor row whose reported frame age exceeds the parser's ``stale``
+# bound (>120 s, see core/thread_diagnostics.py) yields quality 0 — no
+# usable evidence — yet the cached row keeps arriving every poll, so
+# LINK_MISS_LIMIT alone never retires the link and dead links dominate
+# link counts and mean data quality. Stale polls therefore count as misses
+# exactly like absent rows: after LINK_MISS_LIMIT consecutive stale polls
+# the link is forgotten. A merely sleepy device re-forms its link on the
+# next fresh row, and during the grace window its last fresh LinkState
+# keeps decaying on the normal evidence-freshness schedule.
+# Poll-level common-mode guard: a Thread channel change or router refresh
+# rewrites RSSI/LQI on a large fraction of *all* links within one poll —
+# observed exports showed sweeps touching ~70-90% of a room's links at
+# once, which otherwise scores as simultaneous occupancy everywhere.
+# The detector requires at least COMMON_MODE_POLL_MIN_CHANGED changed
+# links (the same floor the core common-mode rejection uses for a
+# meaningful median) covering COMMON_MODE_POLL_CHANGED_FRACTION of the
+# poll's observed links, spread over at least two observers when the poll
+# has more than one — a single node's table refresh cannot qualify.
+COMMON_MODE_POLL_MIN_CHANGED = 8
+COMMON_MODE_POLL_CHANGED_FRACTION = 0.6
 # HA's Matter attribute cache is passive: attributes only refresh when the
 # Matter Server reports them, and nothing subscribes to the Thread Network
 # Diagnostics cluster — without explicit reads the neighbor tables are a
@@ -299,6 +320,18 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         # Recent eligible (value, link_evidence) samples per room for the
         # instant teach path; bounded so memory stays flat.
         self._room_recent: dict[str, deque] = {}
+        # Memoized per-room ``_calibration_room_info`` results, keyed on a
+        # fingerprint of every input the info reads (see _cal_info_key).
+        # room_model_states() is called ~10xR+1 times per coordinator
+        # update and each call would otherwise rescan up to 500 committed
+        # windows per room for the empty bootstrap.
+        self._cal_info_cache: dict[str, tuple] = {}
+        # Last emitted per-room RoomStates, carried forward (with reduced
+        # confidence) through detected common-mode RF polls.
+        self._last_room_outputs: dict[str, RoomState] = {}
+        # Info dict of the most recent common-mode poll, else None; reset
+        # each poll cycle so diagnostics never report a stale flag.
+        self._last_common_mode: dict | None = None
 
     # -- configuration -------------------------------------------------------
 
@@ -552,8 +585,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         entry["windows"] += 1
         entry["samples"] += len(window.values)
         entry["last_commit"] = window.end.isoformat()
+        # Only ``empty_bootstrap_satisfied`` ever reads these again, and it
+        # needs just the label and start date — store a slim record instead
+        # of the full values/link_evidence tuples (up to ~2000 samples per
+        # window) so 500 retained windows per room stay cheap.
         self._committed_windows.setdefault(
-            room_id, deque(maxlen=500)).append(window)
+            room_id, deque(maxlen=500)).append(CommittedWindow(
+                window.label, window.reason, window.start, window.end,
+                (), ()))
         self._calibration_auto[room_id] = True
         if window.label == EMPTY:
             for value, links in zip(window.values, window.link_evidence):
@@ -679,6 +718,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                                  room_id, model_data.get("version"), MODEL_VERSION)
                 self.room_models[str(room_id)] = model
         self._prune_orphaned_models()
+        self._invalidate_room_model_states()
 
     def _prune_orphaned_models(self) -> None:
         """Drop stored models for rooms that no longer exist anywhere.
@@ -793,6 +833,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             else:
                 model.end_away_learning()
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
         _LOGGER.info("away mode %s (manual=%s entity=%s%s suppressed=%s): "
                      "%d room models",
@@ -887,6 +928,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._buffers.pop(room_id, None)
         self._calibration_manual[room_id] = True
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
 
     def _start_capture_session(self, room_id: str, kind: str) -> dict:
@@ -918,12 +960,14 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         self._capture_sessions.pop(room_id, None)
         self._notify_capture(room_id, "aborted", "capture session discarded")
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
 
     def reset_room_model(self, room_id: str) -> None:
         self._model_for(room_id).reset()
         self._room_recent.pop(normalize_room_id(room_id), None)
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
 
     def teach_room(self, room_id: str, kind: str) -> bool:
@@ -956,6 +1000,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             return False
         self._calibration_manual[room_id] = True
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
         self._notify_capture(
             room_id, f"taught {kind}",
@@ -982,10 +1027,66 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 "weight proposal is not ready; complete both captures first")
             return False
         self._models_dirty = True
+        self._invalidate_room_model_states()
         self._schedule_model_save()
         self._notify_capture(room_id, "link weights applied",
                              "model needs recalibration under the new link weights")
         return True
+
+    def _invalidate_room_model_states(self) -> None:
+        """Drop the memoized calibration-info cache.
+
+        Called at the top of every poll cycle and after every
+        coordinator-level model mutation (teach/capture/reset/weights/away
+        mode). The per-room fingerprint in ``_cal_info_key`` additionally
+        catches organic drift (sample counts, committed windows, label
+        decisions) between invalidations.
+        """
+        self._cal_info_cache.clear()
+
+    def _cal_info_key(self, room_id: str, model) -> tuple:
+        """Fingerprint of everything ``_calibration_room_info`` reads.
+
+        Reference *contents* (e.g. AUC inputs) are covered by their lengths
+        plus the explicit invalidations above: all same-length mutations
+        (teach, weight adoption, capture completion, store loads) go
+        through coordinator methods that clear this cache, and per-poll
+        learning always coincides with a poll-cycle invalidation.
+        """
+        counters = self._calibration_counters.get(room_id, {})
+        counter_key = tuple(
+            (label, (counters.get(label) or {}).get("windows"),
+             (counters.get(label) or {}).get("samples"),
+             (counters.get(label) or {}).get("last_commit"))
+            for label in (EMPTY, OCCUPIED_ACTIVE, OCCUPIED_QUIET))
+        buffer = self._buffers.get(room_id)
+        buffer_key = ((buffer.stored_samples, buffer.pending_windows,
+                       tuple(sorted(buffer.rejected.items())))
+                      if buffer is not None else None)
+        windows = self._committed_windows.get(room_id)
+        windows_key = ((len(windows), id(windows[-1]) if windows else None)
+                       if windows is not None else None)
+        decision = self._last_label_decision.get(room_id)
+        decision_key = ((decision.label, decision.reason)
+                        if decision is not None else None)
+        return (model.state, model.capture_kind, model.last_reason,
+                len(model._baseline), len(model._occupied),
+                sum(1 for kind in model._occupied_kinds if kind == "quiet"),
+                model._committed_empty_windows,
+                model._committed_occupied_windows,
+                self._calibration_manual.get(room_id, False),
+                self._calibration_auto.get(room_id, False),
+                decision_key, counter_key, buffer_key, windows_key)
+
+    def _calibration_room_info_cached(self, room_id: str,
+                                      model) -> dict[str, Any]:
+        key = self._cal_info_key(room_id, model)
+        entry = self._cal_info_cache.get(room_id)
+        if entry is not None and entry[0] == key:
+            return entry[1]
+        info = self._calibration_room_info(room_id, model)
+        self._cal_info_cache[room_id] = (key, info)
+        return info
 
     def room_model_states(self) -> dict[str, dict]:
         # Links whose neighbor rows carry the ``stale`` flag (the device has
@@ -1044,7 +1145,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                       "capture_quality_warning": getattr(m, "_capture_quality_warning", None),
                       # Self-calibration view: mode, live label, committed and
                       # rejected windows, reference separation per kind.
-                      "calibration": self._calibration_room_info(rid, m),
+                      "calibration": self._calibration_room_info_cached(rid, m),
                       "version": MODEL_VERSION, "last_reason": m.last_reason}
         return states
 
@@ -1217,6 +1318,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         ext_map = self._observer_ext_map()
         endpoints: dict[str, tuple[str, str]] = {}
         for link, neighbor_ext in self.matter_reader.link_ext_addresses.items():
+            if link not in self.links:
+                # Retired links (missed or stale-purged) keep their row in
+                # the reader until it drops out of the table; their
+                # endpoint pair is dead weight in exports and path grouping.
+                continue
             node_id = self._observer_node_id(link)
             observer_ext = ext_map.get(node_id) if node_id is not None else None
             canonical = normalize_ext_address(neighbor_ext) or str(neighbor_ext)
@@ -1390,8 +1496,92 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("capture notification failed for %s", room_id,
                           exc_info=True)
 
-    def _apply_room_models(self, raw_rooms: dict[str, RoomState], *, eligible: bool) -> dict[str, RoomState]:
+    def _detect_common_mode_poll(self, samples) -> dict | None:
+        """Detect a mesh-wide RF event (channel change, router refresh).
+
+        Compares each sample's RSSI/LQI fields against the values recorded
+        for that link on the previous poll (``_link_signals`` still holds
+        them — this must run before ``_record_link_signals``). Links with
+        no previous record cannot "change", so first polls and newly
+        appeared links never trigger. Returns a small info dict when the
+        changed-link count and fraction exceed the bounds in the
+        COMMON_MODE_POLL_* constants, else ``None``.
+        """
+        observed: dict[str, Any] = {}
+        for sample in samples:
+            observed[sample.link_id] = sample
+        if len(observed) < COMMON_MODE_POLL_MIN_CHANGED:
+            return None
+        changed: list[str] = []
+        observers = {str(link_id).split(":", 1)[0] for link_id in observed}
+        for link_id, sample in observed.items():
+            prev = self._link_signals.get(link_id)
+            if prev is None:
+                continue
+            meta = sample.metadata or {}
+            current = (sample.rssi_dbm, sample.lqi,
+                       meta.get("last_rssi_dbm"), meta.get("average_rssi_dbm"))
+            previous = (prev.get("rssi_dbm"), prev.get("lqi"),
+                        prev.get("last_rssi_dbm"), prev.get("average_rssi_dbm"))
+            if current != previous:
+                changed.append(link_id)
+        if (len(changed) < COMMON_MODE_POLL_MIN_CHANGED
+                or len(changed) / len(observed) < COMMON_MODE_POLL_CHANGED_FRACTION):
+            return None
+        changed_observers = {str(link_id).split(":", 1)[0] for link_id in changed}
+        if len(observers) > 1 and len(changed_observers) < 2:
+            # One observer's neighborhood (or a single node's table
+            # refresh) is not a mesh-wide event.
+            return None
+        return {"changed_links": len(changed),
+                "observed_links": len(observed),
+                "observers_affected": len(changed_observers)}
+
+    def _carry_forward_rooms(self, raw_rooms: dict[str, RoomState],
+                             common_mode: dict) -> dict[str, RoomState]:
+        """Hold last poll's room outputs through a common-mode RF poll.
+
+        Scoring a channel-change sweep would fabricate simultaneous
+        occupancy, so labels and probabilities carry forward unchanged,
+        confidence drops to ``low`` and the evidence marks the poll. Room
+        models, captures, away/adaptive learning and self-calibration all
+        skip the poll — the sweep is not evidence in either direction.
+        """
+        carried = self._last_room_outputs
+        result: dict[str, RoomState] = {}
+        for room_id, raw in raw_rooms.items():
+            previous = carried.get(room_id)
+            if previous is None:
+                result[room_id] = RoomState(
+                    room_id, None, "unknown", "unavailable",
+                    raw.link_count if raw else 0,
+                    raw.data_quality if raw else 0.0,
+                    raw.updated_at if raw else None,
+                    ("common_mode_no_reference",))
+                continue
+            result[room_id] = RoomState(
+                room_id=previous.room_id,
+                probability=previous.probability,
+                label=previous.label,
+                confidence=(previous.confidence
+                            if previous.confidence == "unavailable" else "low"),
+                link_count=raw.link_count if raw else previous.link_count,
+                data_quality=(raw.data_quality if raw else previous.data_quality),
+                updated_at=raw.updated_at if raw else previous.updated_at,
+                evidence=tuple(previous.evidence) + ("common_mode_poll",),
+                top_links=previous.top_links,
+                link_evidence=previous.link_evidence)
+        self._last_room_outputs = result
+        return result
+
+    def _apply_room_models(self, raw_rooms: dict[str, RoomState], *, eligible: bool,
+                           common_mode: dict | None = None) -> dict[str, RoomState]:
         """Pass each room's aggregate score through its presence model."""
+        self._last_common_mode = common_mode
+        if common_mode is not None:
+            result = self._carry_forward_rooms(raw_rooms, common_mode)
+            self._invalidate_room_model_states()
+            return result
         # Rooms whose links are all inter-room/unresolved boundary links have
         # no link fully inside the room; say so in the evidence instead of
         # letting the score imply intra-room coverage it cannot have.
@@ -1499,14 +1689,25 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._calibration_commit(dt_util.utcnow())
         except Exception:
             _LOGGER.exception("calibration commit failed")
+        self._last_room_outputs = result
+        self._invalidate_room_model_states()
         return result
 
-    def _note_poll_link_ids(self, link_ids) -> None:
+    def _note_poll_link_ids(self, link_ids, stale_ids=()) -> None:
+        """Track link presence; absent *and* stale rows count as misses.
+
+        ``stale_ids`` are links whose row was reported this poll but flagged
+        ``stale`` (frame age beyond the parser's freshness bound). Their
+        evidence is unusable, so they miss exactly like links that stopped
+        being reported — LINK_MISS_LIMIT then retires them instead of
+        letting a persistent cached row immortalize dead links.
+        """
         seen = {str(link_id) for link_id in link_ids}
-        for link_id in seen:
+        stale = {str(link_id) for link_id in stale_ids}
+        for link_id in seen - stale:
             self._link_misses[link_id] = 0
         for link_id in list(self.links):
-            if link_id in seen:
+            if link_id in seen and link_id not in stale:
                 continue
             misses = self._link_misses.get(link_id, 0) + 1
             if misses >= LINK_MISS_LIMIT:
@@ -1536,9 +1737,17 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     )
 
     def _record_link_signals(self, samples) -> None:
-        """Store the latest measured metrics per link for diagnostics."""
+        """Store the latest measured metrics per link for diagnostics.
+
+        ``stale`` rows are skipped: their metrics describe a frame heard
+        long ago, so refreshing the entry would present dead links as
+        current and resurrect them in per-link summaries after the link
+        itself was retired by miss-counting.
+        """
         now = dt_util.utcnow()
         for sample in samples:
+            if "stale" in (sample.quality_flags or ()):
+                continue
             meta = sample.metadata or {}
             entry = self._link_signals.setdefault(sample.link_id, {})
             for key in self._LINK_SIGNAL_KEYS:
@@ -1585,21 +1794,36 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     def _raw_recording(self) -> bool:
         return bool(entry_value(self.entry, CONF_RECORD_RAW, False))
 
-    def _record_raw_samples(self, samples, link_rooms: dict) -> None:
+    def _record_raw_samples(self, samples, link_rooms: dict,
+                            link_states: dict | None = None) -> None:
         """Buffer raw per-link measurements for the opt-in debug export.
 
         Records stay in memory only (bounded deque) until
         ``async_export_raw_samples`` writes them to a local JSONL file —
         nothing leaves the HA host and nothing is persisted by default.
+
+        Each record carries everything a replay needs to reproduce the
+        live pipeline: ``flags`` are the LinkState flags the processor
+        computed for that exact sample (input flags like ``stale`` plus
+        ``no_new_frame``/``counter_reset``/``topology_changed``/...),
+        ``target_room``/``link_scope`` the resolved link-target
+        attribution, and ``room`` the effective aggregation room. Path
+        grouping uses ``link_endpoints`` from ``_meta``.
         """
         if not self._raw_recording():
             return
         now = dt_util.utcnow().isoformat()
+        states = link_states or {}
         for sample in samples:
             meta = sample.metadata or {}
+            state = states.get(sample.link_id)
+            signals = self._link_signals.get(sample.link_id) or {}
             record = {"t": now, "link": sample.link_id, "src": sample.source_id,
                       "room": link_rooms.get(sample.link_id),
-                      "rssi": sample.rssi_dbm, "lqi": sample.lqi}
+                      "rssi": sample.rssi_dbm, "lqi": sample.lqi,
+                      "flags": list(state.flags) if state is not None else [],
+                      "target_room": signals.get("target_room"),
+                      "link_scope": signals.get("link_scope")}
             for key in self._RAW_SAMPLE_KEYS:
                 record[key] = meta.get(key)
             self._raw_records.append(record)
@@ -1619,12 +1843,16 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         for room_id, info in self._room_context().items():
             self._raw_records.append({
                 "t": now, "kind": "ctx", "room": room_id,
+                # area_entity_count keeps rooms whose area has entities but
+                # none usable as context distinguishable from unmapped rooms.
+                "area_entity_count": info.get("area_entity_count"),
                 "states": {entity_id: {"s": values.get("state"),
                                        "dc": values.get("device_class")}
                            for entity_id, values in
                            (info.get("entities") or {}).items()}})
         self._raw_records.append({
             "t": now, "kind": "sys",
+            "common_mode": self._last_common_mode,
             "away_mode": self._away_mode,
             "away_manual": self._away_manual,
             "away_entity": self._away_entity,
@@ -1667,7 +1895,11 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         are evaluation context.
         """
         stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
-        filename = f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl"
+        # Second-resolution stamps collide when two exports run in the
+        # same second (parallel entries, retries); a short uuid keeps every
+        # file unique while preserving the sortable timestamp prefix.
+        filename = (f"threadsense_raw_{self.entry.entry_id}_{stamp}_"
+                    f"{uuid.uuid4().hex[:8]}.jsonl")
         meta = {
             "kind": "threadsense_raw_export",
             "generated_at": dt_util.utcnow().isoformat(),
@@ -1689,12 +1921,31 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "link_endpoints": {k: list(v) for k, v in self._link_endpoints.items()},
             "room_model_payloads": {rid: m.to_dict()
                                     for rid, m in self.room_models.items()},
+            # Capture-learned per-link evidence weights per room (empty
+            # until paired captures produce a proposal that was applied);
+            # replay uses them instead of neutral weights when present.
+            "learned_link_weights": {rid: m.link_weights
+                                     for rid, m in self.room_models.items()
+                                     if m.link_weights},
+            # node_id -> network type + EUI-64 candidates, so replay can
+            # tell Thread routers from Wi-Fi-only nodes behind each
+            # ``matter-<node>:`` link prefix.
+            "node_identity": {str(node_id): {
+                "network_type": info.get("network_type"),
+                "ext_candidates": info.get("ext_candidates")}
+                for node_id, info in self._node_identity.items()},
+            "context_entities": self._context_entity_counts(
+                self._room_context()),
             "room_states": self._room_states_summary(self.data or {}),
             "room_models": self.room_model_states(),
             "record_kinds": {
-                "sample": "raw per-link RF measurement (no kind field)",
-                "ctx": "per-room HA entity states for the poll (motion/mmWave context)",
-                "sys": "integration flags such as away mode",
+                "sample": ("raw per-link RF measurement (no kind field); "
+                           "flags/target_room/link_scope annotate it"),
+                "ctx": ("per-room HA entity states for the poll "
+                        "(motion/mmWave context); emitted even for rooms "
+                        "with zero context entities"),
+                "sys": ("integration flags such as away mode and the "
+                        "common-mode poll detector"),
             },
             "records": len(self._raw_records),
             "buffer_capacity": RAW_EXPORT_MAX_RECORDS,
@@ -1767,6 +2018,19 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         {"binary_sensor", "sensor", "switch", "light"})
     _CONTEXT_MAX_ENTITIES = 40
 
+    def _context_entity_counts(self, context: dict | None) -> dict[str, int]:
+        """Configured room -> usable context-entity count (0 = none).
+
+        Rooms missing from ``context`` entirely (no matching HA area, or
+        registries unavailable) report 0, so diagnostics can distinguish
+        "room has no area-mapped entities" from "context not collected".
+        """
+        counts = {rid: 0 for rid in self._configured_room_ids()
+                  if rid != UNASSIGNED_ROOM}
+        for rid, info in (context or {}).items():
+            counts[rid] = len((info or {}).get("entities") or {})
+        return counts
+
     def _room_context(self) -> dict:
         """HA entity states per configured room, as diagnostics context.
 
@@ -1827,8 +2091,13 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                     continue
                 entities[entity_id] = {"state": state.state,
                                        "device_class": state.attributes.get("device_class")}
-            if entities:
-                context[room_id] = {"area_id": area_id, "entities": entities}
+            # Emit the room even with zero usable entities: an empty
+            # ``entities`` map plus ``area_entity_count`` tells "area has
+            # entities but none in context domains" apart from "area has
+            # nothing mapped" — the difference between a config gap and a
+            # genuinely empty room for offline ground truth.
+            context[room_id] = {"area_id": area_id, "entities": entities,
+                                "area_entity_count": len(entity_ids)}
         return context
 
     # -- sources ----------------------------------------------------------------
@@ -1867,6 +2136,8 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data_inner(self):
         poll_started = time.monotonic()
+        self._invalidate_room_model_states()
+        self._last_common_mode = None
         await self._ensure_models_loaded()
         # Options may change the room mapping, feed URL or away entity;
         # re-read each cycle.
@@ -1955,24 +2226,39 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             self._note_poll_link_ids(())
             return self._unavailable(f"Diagnostics feed lists more than {MAX_OBSERVED_LINKS} links",
                                      source=FEED_SOURCE)
+        poll_states = {}
+        stale_ids = set()
         for sample in samples:
             state = self.processor.add(sample)
-            self.links[state.link_id] = state
+            poll_states[sample.link_id] = state
+            if "stale" in state.flags:
+                # Stale rows carry no usable evidence; not storing them
+                # lets miss-counting retire the link (see _note_poll_link_ids)
+                # while the last fresh LinkState decays normally.
+                stale_ids.add(sample.link_id)
+            else:
+                self.links[state.link_id] = state
         self.latest_sample = samples[-1]
-        self._note_poll_link_ids(s.link_id for s in samples)
+        self._note_poll_link_ids((s.link_id for s in samples), stale_ids)
+        common_mode = self._detect_common_mode_poll(samples)
         self._record_link_signals(samples)
-        self._mark_link_poll_results(s.link_id for s in samples)
+        # Stale rows were reported but carry no usable evidence; they must
+        # not count as fresh coverage for capture sessions either.
+        self._mark_link_poll_results(
+            s.link_id for s in samples if s.link_id not in stale_ids)
         link_rooms = self._effective_link_rooms()
         self._last_link_rooms = dict(link_rooms)
-        self._record_raw_samples(samples, link_rooms)
+        self._record_raw_samples(samples, link_rooms, poll_states)
         link_extra = self._secondary_room_assignments(link_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms,
                                           self._link_weight_map(link_rooms, link_extra),
                                           link_extra)
-        rooms = self._apply_room_models(raw_rooms, eligible=True)
+        rooms = self._apply_room_models(raw_rooms, eligible=True,
+                                        common_mode=common_mode)
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
         return {"source": FEED_SOURCE, "status": "measured", "sample": samples[-1],
                 "links": dict(self.links), "rooms": rooms, "link_rooms": link_rooms,
+                "common_mode": common_mode,
                 "data_quality": round(quality, 4),
                 "diagnostic": f"{len(samples)} measured neighbor diagnostics parsed",
                 "feed_url": url, "simulated": False}
@@ -2426,12 +2712,22 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
                 f"Matter nodes report more than {MAX_OBSERVED_LINKS} links",
                 source=MATTER_SOURCE, status="insufficient_thread_diagnostics",
                 **self._matter_stats)
+        poll_states = {}
+        stale_ids = set()
         for sample in result.samples:
             state = self.processor.add(sample)
-            self.links[state.link_id] = state
-        self._note_poll_link_ids(result.observed_link_ids)
+            poll_states[sample.link_id] = state
+            if "stale" in state.flags:
+                # Same stale-row handling as the feed path: unusable
+                # evidence must not keep dead links alive in self.links.
+                stale_ids.add(sample.link_id)
+            else:
+                self.links[state.link_id] = state
+        self._note_poll_link_ids(result.observed_link_ids, stale_ids)
+        common_mode = self._detect_common_mode_poll(result.samples)
         self._record_link_signals(result.samples)
-        self._mark_link_poll_results(result.observed_link_ids)
+        self._mark_link_poll_results(
+            link for link in result.observed_link_ids if link not in stale_ids)
         if not self.links:
             return self._unavailable(
                 "Thread neighbor tables have no measured rows",
@@ -2440,21 +2736,25 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
         observer_rooms = self._observer_room_map(nodes)
         link_rooms = self._effective_link_rooms(nodes, observer_rooms)
         self._last_link_rooms = dict(link_rooms)
-        self._record_raw_samples(result.samples, link_rooms)
         self._annotate_link_targets(link_rooms,
                                     self.matter_reader.link_ext_addresses,
                                     observer_rooms)
+        # Recorded after _annotate_link_targets so target_room/link_scope
+        # reflect this poll's resolution, not the previous one.
+        self._record_raw_samples(result.samples, link_rooms, poll_states)
         self._refresh_link_endpoints()
         link_extra = self._secondary_room_assignments(link_rooms)
         raw_rooms = self._aggregate_rooms(link_rooms,
                                           self._link_weight_map(link_rooms, link_extra),
                                           link_extra,
                                           link_endpoints=self._link_endpoints)
-        rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples))
+        rooms = self._apply_room_models(raw_rooms, eligible=bool(result.samples),
+                                        common_mode=common_mode)
         if result.samples:
             self.latest_sample = result.samples[-1]
         quality = sum(s.quality for s in self.links.values()) / max(len(self.links), 1)
         return {"source": MATTER_SOURCE, "status": "measured",
+                "common_mode": common_mode,
                 "sample": result.samples[-1] if result.samples else self.latest_sample,
                 "links": dict(self.links), "rooms": rooms, "link_rooms": link_rooms,
                 "data_quality": round(quality, 4),
@@ -2557,6 +2857,7 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
     async def async_get_config_entry_diagnostics(self):
         data = self.data or {}
         interval, per_poll = self._refresh_profile()
+        context = data.get("context") or self._room_context()
         return {
             "source": entry_value(self.entry, CONF_SOURCE, MATTER_SOURCE),
             "coordinator_status": data.get("status", "not_ready"),
@@ -2569,7 +2870,12 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             # never synthesized.
             "link_signals": self._link_signals_summary(),
             "signal_values_included": True,
-            "context": data.get("context") or self._room_context(),
+            "context": context,
+            # Per-room usable context-entity counts; a room at 0 has no
+            # area-mapped entities feeding offline ground truth.
+            "context_entities": self._context_entity_counts(context),
+            # Set only on the poll where the common-mode detector fired.
+            "common_mode": data.get("common_mode"),
             "room_links": data.get("room_links") or self._room_link_stats(),
             # Current per-room output: score, label and the links that drove
             # it — the traceability layer between raw diagnostics and the

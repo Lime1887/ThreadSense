@@ -22,6 +22,7 @@ from .const import (
     CONF_RECORD_RAW,
     CONF_SCAN_INTERVAL,
     DOMAIN,
+    EXPORT_DIR_NAME,
 )
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     try:
         import voluptuous as vol
         from homeassistant.core import SupportsResponse
+        from homeassistant.helpers.service import async_register_admin_service
 
         schema = vol.Schema({
             vol.Optional(CONF_OCCUPIED_THRESHOLD): vol.All(
@@ -78,7 +80,27 @@ def _async_register_services(hass: HomeAssistant) -> None:
             return await _async_set_options(hass, call)
 
         async def _export_raw(call):
-            return await _async_export_raw_samples(hass, call)
+            await _async_require_admin(hass, call)
+            result = await _async_export_raw_samples(hass, call)
+            # TTL hygiene: export files sit on static routes without login,
+            # so they must not linger. Drop files older than the TTL on
+            # every export; the panel additionally purges right after a
+            # successful download via purge_raw_exports.
+            try:
+                await hass.async_add_executor_job(
+                    _prune_raw_export_files, _export_dirs(hass),
+                    RAW_EXPORT_FILE_TTL_SECONDS)
+            except Exception:  # noqa: BLE001 - hygiene must not break export
+                _LOGGER.debug("raw export TTL prune failed", exc_info=True)
+            return result
+
+        async def _purge_raw_exports(call):
+            await _async_require_admin(hass, call)
+            removed = await hass.async_add_executor_job(
+                _prune_raw_export_files, _export_dirs(hass), None)
+            if removed:
+                _LOGGER.info(
+                    "ThreadSense export purge removed %d file(s)", removed)
 
         # Manual self-calibration labels: a room stays marked for
         # ``duration`` minutes and the label wins over automatic evidence.
@@ -87,10 +109,17 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Required("duration"): vol.All(
                 vol.Coerce(int), vol.Range(min=1, max=720)),
         })
-        hass.services.async_register(
-            DOMAIN, "mark_room_empty", _mark_empty, schema=mark_schema)
-        hass.services.async_register(
-            DOMAIN, "mark_room_occupied", _mark_occupied, schema=mark_schema)
+        # Every mutating ThreadSense service is admin-only: set_options can
+        # repoint diagnostics_url (the next poll would then send the feed
+        # Bearer token to an attacker host), export_raw_samples publishes
+        # RF/HA-state data, and mark/teach poison calibration labels. HA's
+        # admin registration cannot carry ``supports_response`` on this
+        # version, so the response-returning services enforce the same
+        # check in their wrappers below.
+        async_register_admin_service(
+            hass, DOMAIN, "mark_room_empty", _mark_empty, mark_schema)
+        async_register_admin_service(
+            hass, DOMAIN, "mark_room_occupied", _mark_occupied, mark_schema)
         # Instant teach: the user declares the room's current state and the
         # model commits the last ~15 min of eligible samples as that
         # reference right away (trusted like a capture, no timed session).
@@ -98,17 +127,90 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Required("room_id"): vol.All(str, vol.Length(min=1, max=255)),
             vol.Required("label"): vol.In(["empty", "occupied"]),
         })
-        hass.services.async_register(
-            DOMAIN, "teach_room", _teach, schema=teach_schema)
-        hass.services.async_register(
-            DOMAIN, "set_options", _set_options, schema=schema)
+        async_register_admin_service(
+            hass, DOMAIN, "teach_room", _teach, teach_schema)
+        async_register_admin_service(
+            hass, DOMAIN, "set_options", _set_options, schema)
         hass.services.async_register(
             DOMAIN, "export_raw_samples", _export_raw,
             schema=vol.Schema({}),
             supports_response=SupportsResponse.OPTIONAL)
+        # Manual hygiene for the unauthenticated static export routes: the
+        # panel calls this right after a successful download.
+        async_register_admin_service(
+            hass, DOMAIN, "purge_raw_exports", _purge_raw_exports,
+            vol.Schema({}))
     except Exception:
         _LOGGER.warning("ThreadSense set_options service registration failed",
                         exc_info=True)
+
+
+# Raw export files are served by HA's unauthenticated static routes, so they
+# are transient by design: files older than this are deleted on the next
+# export, and the panel purges them immediately after download.
+RAW_EXPORT_FILE_TTL_SECONDS = 3600
+_RAW_EXPORT_PATTERN = "threadsense_raw_*.jsonl"
+
+
+def _export_dirs(hass: HomeAssistant) -> list[Path]:
+    """Directories that serve raw exports; mirrors coordinator targets."""
+    dirs: list[Path] = []
+    try:
+        config = getattr(hass, "config", None)
+        www = config.path("www") if config is not None else None
+    except Exception:  # noqa: BLE001 - fallback target still applies
+        www = None
+    if www and Path(www).is_dir():
+        dirs.append(Path(www) / "threadsense_exports")
+    dirs.append(Path(__file__).resolve().parent / "www" / EXPORT_DIR_NAME)
+    return dirs
+
+
+def _prune_raw_export_files(directories, max_age_seconds=None) -> int:
+    """Delete export JSONL files; with ``max_age_seconds`` only stale ones.
+
+    Returns the number of files removed. Missing directories and
+    individual file errors are skipped — hygiene must never raise.
+    """
+    import time
+
+    now = time.time()
+    removed = 0
+    for directory in directories:
+        try:
+            candidates = list(Path(directory).glob(_RAW_EXPORT_PATTERN))
+        except OSError:
+            continue
+        for path in candidates:
+            try:
+                if (max_age_seconds is not None
+                        and now - path.stat().st_mtime <= max_age_seconds):
+                    continue
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+async def _async_require_admin(hass: HomeAssistant, call) -> None:
+    """Admin gate for response-returning services.
+
+    ``async_register_admin_service`` cannot carry ``supports_response`` on
+    this HA version, so services that return a response enforce the same
+    rule themselves: calls without a user id (internal) pass, named users
+    must be admins — identical semantics to HA's admin services.
+    """
+    user_id = getattr(call.context, "user_id", None)
+    if not user_id:
+        return
+    from homeassistant.exceptions import UnknownUser, Unauthorized
+
+    user = await hass.auth.async_get_user(user_id)
+    if user is None:
+        raise UnknownUser(context=call.context)
+    if not user.is_admin:
+        raise Unauthorized(context=call.context)
 
 
 async def _async_set_options(hass: HomeAssistant, call) -> None:
@@ -140,6 +242,20 @@ async def _async_set_options(hass: HomeAssistant, call) -> None:
     entries = hass.config_entries.async_entries(DOMAIN)
     if not entries:
         return
+    if CONF_DIAGNOSTICS_URL in updates or CONF_FEED_TOKEN in updates:
+        # Surface (never block on) a cleartext-token warning for the
+        # resulting effective url+token pair of each entry.
+        from .config_flow import warn_insecure_feed_token
+        from .core.rooms import entry_value
+
+        for entry in entries:
+            url = updates.get(CONF_DIAGNOSTICS_URL)
+            if url is None:
+                url = entry_value(entry, CONF_DIAGNOSTICS_URL, "") or ""
+            token = updates.get(CONF_FEED_TOKEN)
+            if token is None:
+                token = entry_value(entry, CONF_FEED_TOKEN, "") or ""
+            warn_insecure_feed_token(hass, url, token)
     for entry in entries:
         try:
             await hass.config_entries.async_update_entry(

@@ -650,9 +650,16 @@ class RoomPresenceModel:
             if not isinstance(link, str) or not 1 <= len(link) <= 256 or value is None or link in seen:
                 continue
             seen.add(link)
-            if link not in store:
+            if link in store:
+                # Reinsert so dict order tracks most-recently-touched: it is
+                # the eviction order used when the store is full below.
+                store[link] = store.pop(link)
+            else:
                 if len(store) >= MAX_LEARNED_LINKS:
-                    continue
+                    # Full: evict the stalest link instead of dropping every
+                    # new id, so feed/matter link churn cannot permanently
+                    # starve legitimate new evidence.
+                    store.pop(next(iter(store)))
                 store[link] = deque(maxlen=self.baseline_window)
             store[link].append(value)
 

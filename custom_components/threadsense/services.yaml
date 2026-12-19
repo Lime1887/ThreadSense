@@ -1,6 +1,6 @@
 mark_room_empty:
   name: Mark room empty
-  description: Manually label a room as empty for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.
+  description: Manually label a room as empty for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence. Administrator only.
   fields:
     room_id:
       name: Room
@@ -20,7 +20,7 @@ mark_room_empty:
           unit_of_measurement: min
 set_options:
   name: Set options
-  description: Merge option keys into every ThreadSense config entry. Only the provided keys are changed; the entry reloads afterwards. This is what the sidebar settings card calls.
+  description: Merge option keys into every ThreadSense config entry. Only the provided keys are changed; the entry reloads afterwards. This is what the sidebar settings card calls. Administrator only — it can repoint diagnostics_url and the feed token.
   fields:
     occupied_threshold:
       name: Occupied threshold
@@ -93,11 +93,15 @@ set_options:
         multiline: true
 export_raw_samples:
   name: Export raw samples
-  description: Write the buffered raw diagnostics samples to a JSONL file and return download URLs. The file is written to every available target — <config>/www/threadsense_exports (served at /local/threadsense_exports/) and the integration's www/exports (served at /threadsense_static/exports/) — so the sidebar panel button can download it regardless of which static route works. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Per-entry failures are returned in the errors field; only the newest few exports per entry are kept.
+  description: Write the buffered raw diagnostics samples to a JSONL file and return download URLs. The file is written to every available target — <config>/www/threadsense_exports (served at /local/threadsense_exports/) and the integration's www/exports (served at /threadsense_static/exports/) — so the sidebar panel button can download it regardless of which static route works. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Per-entry failures are returned in the errors field; only the newest few exports per entry are kept. Administrator only. These static routes serve files without login, so exposure is bounded — the panel purges exports right after a successful download (purge_raw_exports), files older than one hour are removed automatically on the next export, and purge_raw_exports can delete them at any time — do not treat the URLs as a lasting copy.
+  fields: {}
+purge_raw_exports:
+  name: Purge raw exports
+  description: Delete all threadsense_raw_*.jsonl export files from the local download directories (/local/threadsense_exports/ and /threadsense_static/exports/). The sidebar panel calls this automatically after a successful download. Export files contain RF topology and Home Assistant entity states and the static routes serve them without login, so purge when the analysis is done. Administrator only.
   fields: {}
 teach_room:
   name: Teach room state
-  description: Instant user-declared calibration. Declares the room's current state and commits the last ~15 minutes of eligible samples as that reference immediately — trusted like a capture but without the timed session. Use only while the room really is in the declared state.
+  description: Instant user-declared calibration. Declares the room's current state and commits the last ~15 minutes of eligible samples as that reference immediately — trusted like a capture but without the timed session. Use only while the room really is in the declared state. Administrator only.
   fields:
     room_id:
       name: Room
@@ -118,7 +122,7 @@ teach_room:
               label: Occupied
 mark_room_occupied:
   name: Mark room occupied
-  description: Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence.
+  description: Manually label a room as occupied (active evidence) for a bounded time. The label has the highest priority and feeds the delayed-commit calibration like any other evidence. Administrator only.
   fields:
     room_id:
       name: Room

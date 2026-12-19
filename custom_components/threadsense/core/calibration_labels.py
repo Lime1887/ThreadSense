@@ -21,6 +21,11 @@ OCCUPIED_ACTIVE = "occupied_active"
 OCCUPIED_QUIET = "occupied_quiet"
 UNKNOWN = "unknown"
 LABELS = frozenset({EMPTY, OCCUPIED_ACTIVE, OCCUPIED_QUIET, UNKNOWN})
+# Manual labels are explicit user truth, but service spam must not grow the
+# list without bound: keep only the most recent
+# MAX_MANUAL_LABELS_PER_ROOM non-expired windows per room. Within the
+# retained set, label() still resolves overlaps by first-appended-wins.
+MAX_MANUAL_LABELS_PER_ROOM = 8
 
 # Entity states that carry no information either way. Anything else that is
 # not "home" (zone names like "Arbeit", "not_home", ...) counts as absent.
@@ -278,6 +283,15 @@ class CalibrationLabeler:
             raise ValueError("duration must be a positive timedelta")
         self._manual.append((room_id, label, at, at + duration))
         self._prune_manual(at)
+        # Bound concurrent manual labels per room: drop this room's oldest
+        # retained entries once the cap is exceeded. Entries for other
+        # rooms and first-match-wins resolution within the retained set
+        # are unchanged.
+        room_marks = [i for i, entry in enumerate(self._manual)
+                      if entry[0] == room_id]
+        for i in reversed(room_marks[:max(0, len(room_marks)
+                                          - MAX_MANUAL_LABELS_PER_ROOM)]):
+            del self._manual[i]
 
     def drain_events(self) -> list[CalibrationEvent]:
         """Return and clear pending confirm/invalidate events."""

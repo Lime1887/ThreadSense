@@ -1448,7 +1448,7 @@ function settingsCard(quality, draft, status, saving, exporting) {
           <label class="field"><span>Away-Entity <span class="meta-inline">(optional, z. B. person.x oder switch.y)</span></span>
             <input type="text" data-setting="away_entity" value="${esc(awayEntity)}"
               placeholder="person.max"></label>
-          ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL</span>
+          ${isFeed ? `<label class="field"><span>Diagnostics-Feed-URL <span class="meta-inline">(hinterlegt — nicht angezeigt; eingeben zum Ändern)</span></span>
             <input type="text" data-setting="diagnostics_url" value="${esc(feedUrl)}"
               placeholder="http://…/feed.json"></label>
           <label class="field"><span>Feed-Zugriffstoken <span class="meta-inline">(optional${feedTokenSet ? ", hinterlegt" : ""})</span></span>
@@ -1764,9 +1764,11 @@ class ThreadsensePanel extends HTMLElement {
       away_entity: String(this._settingValue("away_entity", "")).trim(),
       link_rooms: String(this._settingValue("link_rooms", "")),
     };
-    // Only meaningful for the feed source; writing "" would shadow a stored
-    // value for feed users whose sensor attributes are briefly unavailable.
-    if (isFeed || this._settingsDraft.diagnostics_url !== undefined) {
+    // diagnostics_url is deliberately not an entity attribute anymore (it
+    // would disclose the internal endpoint), so the field cannot be
+    // prefilled. Only send it when the user actually edited the field —
+    // an untouched empty field must not silently clear the stored URL.
+    if (this._settingsDraft.diagnostics_url !== undefined) {
       payload.diagnostics_url = String(this._settingValue("diagnostics_url", "")).trim();
     }
     // The token is write-only here: an empty field keeps the stored value so
@@ -1842,6 +1844,15 @@ class ThreadsensePanel extends HTMLElement {
         link.remove();
         setTimeout(() => URL.revokeObjectURL(href), 1000);
         downloaded += 1;
+      }
+      if (downloaded > 0 && failedFetches.length === 0) {
+        // Export files sit on HA's unauthenticated static routes; remove
+        // them as soon as the panel holds the bytes. Best-effort only:
+        // non-admin sessions and older integrations skip it, and the
+        // server-side TTL still bounds how long files can linger.
+        try {
+          await this._hass.callService("threadsense", "purge_raw_exports", {});
+        } catch (_purgeErr) { /* purge is best-effort */ }
       }
       const records = files.reduce((n, f) => n + (f.records || 0), 0);
       const warnings = files.flatMap((f) => f.warnings || []);
