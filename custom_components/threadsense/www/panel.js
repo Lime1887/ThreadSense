@@ -516,33 +516,18 @@ function scoreChart(pts, threshold, opts = {}) {
   const plotH = H - 2 * P - AXH;
   const y = (v) => H - P - AXH - ((v - lo) / (hi - lo)) * plotH;
 
-  // Soft area under each contiguous run (gaps break the path).
-  let areaPath = "";
-  {
-    const runs = [];
-    let cur = [];
-    pts.forEach((p, i) => {
-      if (isNum(p.v)) cur.push({ i, v: p.v });
-      else if (cur.length) { runs.push(cur); cur = []; }
-    });
-    if (cur.length) runs.push(cur);
-    for (const run of runs) {
-      if (run.length < 2) continue;
-      const d = run.map((p, j) => `${j === 0 ? "M" : "L"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
-      const lastI = run[run.length - 1].i;
-      const baseY = (H - P - AXH).toFixed(1);
-      areaPath += `${d} L${x(lastI).toFixed(1)},${baseY} L${x(run[0].i).toFixed(1)},${baseY} Z `;
-    }
-  }
-
-  // Segmented line colored by the presence label of each sample.
+  // Segmented line colored by the presence label of each sample; each run
+  // also gets a soft area fill in the same label color.
   let lines = "";
+  let areas = "";
   let runLabel = null;
   let run = [];
   const flush = () => {
     if (run.length >= 2) {
       const d = run.map((p) => `${p.first ? "M" : "L"}${x(p.i).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
       lines += `<path class="chart-line seg-${esc(runLabel)}" d="${d}"/>`;
+      const baseY = (H - P - AXH).toFixed(1);
+      areas += `<path class="chart-area-fill fill-${esc(runLabel)}" d="${d} L${x(run[run.length - 1].i).toFixed(1)},${baseY} L${x(run[0].i).toFixed(1)},${baseY} Z"/>`;
     } else if (run.length === 1) {
       const p = run[0];
       lines += `<circle class="chart-dot seg-${esc(runLabel)}" cx="${x(p.i).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="2.5"/>`;
@@ -579,11 +564,22 @@ function scoreChart(pts, threshold, opts = {}) {
     }
   }
 
+  // Highlight the most recent numeric sample.
+  let nowDot = "";
+  for (let i = pts.length - 1; i >= 0; i -= 1) {
+    if (isNum(pts[i].v)) {
+      const nl = LABEL_VARS[pts[i].l] ? pts[i].l : "unknown";
+      nowDot = `<circle class="chart-now seg-${esc(nl)}" cx="${x(i).toFixed(1)}" cy="${y(pts[i].v).toFixed(1)}" r="3.2"/>`;
+      break;
+    }
+  }
+
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img"
       aria-label="Score-Verlauf der letzten Minuten">
     ${grid}${thresholdLine}${axis}
-    ${areaPath ? `<path class="chart-area" d="${areaPath}"/>` : ""}
+    ${areas}
     <g>${lines}</g>
+    ${nowDot}
   </svg>
   <div class="chart-legend">
     <span class="legend-item" title="Abschnitte, in denen der Raum als frei bewertet wurde"><i class="dot seg-clear"></i>frei</span>
@@ -612,6 +608,61 @@ function occupancyTimeline(pts) {
   return `<div class="timeline" aria-label="Belegungsverlauf"
       title="Belegungsstatus über die letzten ~30 Minuten — jede Farbe ein zusammenhängender Zeitabschnitt">${bars}</div>
     <div class="timeline-axis"><span>vor ${Math.max(1, Math.round((Date.now() - pts[0].t) / 60000))} Min.</span><span>jetzt</span></div>`;
+}
+
+// Compact activity summary derived from the client-side sample buffer:
+// time-weighted label shares over the buffered window (~30 min), how long
+// the current label has been stable and score min/max/mean. Display-only —
+// nothing here is persisted or fed back into the model.
+function roomActivity(pts, now = Date.now()) {
+  if (!pts || pts.length < 2) return null;
+  const spans = { clear: 0, occupied: 0, unknown: 0 };
+  const vals = [];
+  for (let i = 0; i < pts.length; i += 1) {
+    const p = pts[i];
+    const l = LABEL_VARS[p.l] ? p.l : "unknown";
+    const next = pts[i + 1];
+    spans[l] += Math.max(0, (next ? next.t : now) - p.t);
+    if (isNum(p.v)) vals.push(p.v);
+  }
+  const total = spans.clear + spans.occupied + spans.unknown;
+  if (total <= 0) return null;
+  const share = (k) => Math.round((spans[k] / total) * 100);
+
+  const norm = (l) => (LABEL_VARS[l] ? l : "unknown");
+  const lastLabel = norm(pts[pts.length - 1].l);
+  let stableSince = pts[0].t;
+  for (let i = pts.length - 1; i >= 0; i -= 1) {
+    if (norm(pts[i].l) !== lastLabel) { stableSince = pts[i + 1].t; break; }
+    stableSince = pts[i].t;
+  }
+
+  return {
+    shares: { clear: share("clear"), occupied: share("occupied"), unknown: share("unknown") },
+    sinceSec: Math.max(0, Math.round((now - stableSince) / 1000)),
+    scoreMin: vals.length ? Math.min(...vals) : null,
+    scoreMax: vals.length ? Math.max(...vals) : null,
+    scoreAvg: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+  };
+}
+
+function activityHtml(act) {
+  if (!act) return "";
+  const seg = (k) => (act.shares[k] > 0
+    ? `<i class="act-seg act-${k}" style="width:${act.shares[k]}%"></i>` : "");
+  const bits = [
+    `frei ${act.shares.clear} %`,
+    `belegt ${act.shares.occupied} %`,
+    `unbekannt ${act.shares.unknown} %`,
+    `Status seit ${fmtMinutes(act.sinceSec)}`,
+  ];
+  if (act.scoreAvg !== null) {
+    bits.push(`Score Ø ${Math.round(act.scoreAvg)} · ${Math.round(act.scoreMin)}–${Math.round(act.scoreMax)}`);
+  }
+  return `<div class="activity" title="Zeitgewichtete Status-Verteilung über den gepufferten Zeitraum (ca. 30 Min.) — wie viel Zeit der Raum in welchem Zustand war">
+    <div class="act-bar">${seg("clear")}${seg("occupied")}${seg("unknown")}</div>
+    <div class="act-meta num">${esc(bits.join(" · "))}</div>
+  </div>`;
 }
 
 function decisionMeter(room, opts = {}) {
@@ -925,7 +976,7 @@ function roomBasics(room, roomId) {
 function roomHeaderHtml(b) {
   return `<header class="room-head">
     <div class="room-title">
-      <span class="presence-dot" style="background:${LABEL_VARS[b.presence] || LABEL_VARS.unknown}"
+      <span class="presence-dot pres-${esc(b.presence)}" style="background:${LABEL_VARS[b.presence] || LABEL_VARS.unknown}"
         title="${esc(PRESENCE_INFO[b.presence] || PRESENCE_INFO.unknown)}"></span>
       <div>
         <h2>${esc(b.label)}</h2>
@@ -1001,28 +1052,48 @@ function teachButtonsHtml(roomId, status, pending) {
   return mk("occupied", TEACH_TEXT.occupied, "●") + mk("empty", TEACH_TEXT.empty, "◌");
 }
 
-function roomMetricsHtml(room) {
+function roomMetricsHtml(room, act) {
   const st = room.stateSensor?.attributes || {};
   const cal = room.calibration?.attributes || {};
+  const scoreAttrs = room.scoreSensor?.attributes || {};
   const ev = st.eval || {};
-  const linkCount = st.link_count ?? room.scoreSensor?.attributes?.link_count ?? 0;
+  const linkCount = st.link_count ?? scoreAttrs.link_count ?? 0;
   const staleLinks = st.stale_links ?? 0;
+  const totalLinks = st.links ?? scoreAttrs.links ?? null;
+  const refStatusMap = { usable: "verwendbar", weak: "schwach", inverted: "invertiert", missing: "fehlend" };
   return [
     metricTile("Messwert", isNum(ev.value) ? fmtNum(ev.value, 3) : null,
       isNum(ev.score_logit) ? `Logit ${fmtNum(ev.score_logit)}` : ""),
+    metricTile("Roh-Messwert", isNum(ev.raw_value) ? fmtNum(ev.raw_value, 3) : null,
+      isNum(ev.value) && isNum(ev.raw_value) && Math.abs(ev.raw_value - ev.value) > 0.0005
+        ? "vor Glättung" : ""),
     metricTile("Baseline-Median", isNum(ev.baseline_median) ? fmtNum(ev.baseline_median, 3) : null,
       isNum(ev.baseline_spread) ? `±${fmtNum(ev.baseline_spread, 3)}` : ""),
+    metricTile("Baseline-Rang", isNum(ev.baseline_percentile)
+      ? `${fmtNum(ev.baseline_percentile, 0)} %` : null,
+      "Messwert innerhalb der Baseline-Verteilung"),
+    metricTile("Belegt-Rang", isNum(ev.occupied_percentile)
+      ? `${fmtNum(ev.occupied_percentile, 0)} %` : null,
+      "Messwert innerhalb der Belegt-Referenz"),
     metricTile("Entscheidungsgrenze", isNum(ev.decision_boundary) ? fmtNum(ev.decision_boundary, 3) : null),
     metricTile("Links", linkCount ? `${linkCount}` : null,
-      staleLinks ? `${staleLinks} veraltet` : ""),
+      [staleLinks ? `${staleLinks} veraltet` : "",
+       isNum(ev.evidence_links) && isNum(ev.baseline_links) && ev.baseline_links
+         ? `Abdeckung ${ev.evidence_links}/${ev.baseline_links}` : ""].filter(Boolean).join(" · ")),
+    metricTile("Links gesamt", isNum(totalLinks) && totalLinks ? `${totalLinks}` : null,
+      "gemessene Thread-Links"),
     metricTile("Δt median", isNum(st.median_seconds_since_change)
       ? fmtSeconds(st.median_seconds_since_change) : null, "Änderungsintervall"),
     metricTile("Trennung", isNum(ev.reference_separation) ? `${fmtNum(ev.reference_separation)}σ` : null,
-      ev.occupied_reference_status ? `Referenz: ${({ usable: "verwendbar", weak: "schwach", inverted: "invertiert", missing: "fehlend" })[ev.occupied_reference_status] || ev.occupied_reference_status}` : ""),
+      ev.occupied_reference_status ? `Referenz: ${refStatusMap[ev.occupied_reference_status] || ev.occupied_reference_status}` : ""),
     metricTile("Baseline", isNum(cal.baseline_samples) || isNum(st.baseline_samples)
       ? `${cal.baseline_samples ?? st.baseline_samples}${isNum(cal.min_baseline ?? st.min_baseline) ? `/${cal.min_baseline ?? st.min_baseline}` : ""}` : null, "leere Samples"),
     metricTile("Belegt-Ref.", isNum(cal.occupied_samples) || isNum(st.occupied_samples)
       ? `${cal.occupied_samples ?? st.occupied_samples}` : null, "belegte Samples"),
+    act && act.scoreAvg !== null
+      ? metricTile("Score Ø", `${Math.round(act.scoreAvg)}`,
+          `min ${Math.round(act.scoreMin)} · max ${Math.round(act.scoreMax)} · ~30 Min.`)
+      : "",
   ].join("");
 }
 
@@ -1030,7 +1101,7 @@ function scoreBlockHtml(b) {
   return `<div class="score-block">
     ${scoreGauge(b.scoreValue, b.labelText)}
     <div class="score-side">
-      <div class="score-big num">${b.scoreValue !== null ? `${Math.round(b.scoreValue)}%` : "–"}</div>
+      <div class="score-big num pres-${esc(b.presence)}">${b.scoreValue !== null ? `${Math.round(b.scoreValue)}%` : "–"}</div>
       <div class="score-sub">${esc(b.labelText)}</div>
       <div class="score-conf">${esc(b.confidence)}</div>
     </div>
@@ -1042,9 +1113,10 @@ function roomCard(hass, room, roomId, pts, qualityThreshold, pending) {
   const qThreshold = Number(qualityThreshold);
   const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
   const buttonHtml = roomButtonsHtml(b.buttons, b.status, pending);
-  const metrics = roomMetricsHtml(room);
+  const act = roomActivity(pts);
+  const metrics = roomMetricsHtml(room, act);
 
-  return `<section class="card room room-${esc(b.status.key)}">
+  return `<section class="card room room-${esc(b.status.key)} pres-${esc(b.presence)}">
     ${roomHeaderHtml(b)}
 
     <div class="room-main">
@@ -1064,6 +1136,7 @@ function roomCard(hass, room, roomId, pts, qualityThreshold, pending) {
       </div>
     </div>
 
+    ${activityHtml(act)}
     ${metrics ? `<div class="metrics">${metrics}</div>` : ""}
 
     <div class="reliability-row">
@@ -1126,16 +1199,23 @@ function calibrationCard(room) {
     bar("Leer-Referenz", baseline, minBaseline, " Samples"),
     bar("Belegt-Referenz", hasOccupiedRef ? occupied : null, minBaseline, " Samples"),
   ].join("");
-  if (!rows && !light && !src.model_state) return "";
+  if (!rows && !light && !src.model_state && !src.capture_status) return "";
+
+  const remaining = isNum(src.capture_remaining) && src.capture_remaining > 0
+    ? `<span class="chip warn-chip" title="Verbleibende Samples bis die laufende Aufzeichnung Enough Material hat">noch ${src.capture_remaining} Samples</span>` : "";
 
   return `<section class="card">
     <h2>Kalibrierung</h2>
     <div class="cal-head">
       ${src.model_state ? `<span class="badge ${modelTone(src.model_state)}">${esc(src.model_state)}</span>` : ""}
+      ${src.capture_status ? `<span class="badge" title="${esc(src.capture_instruction || "")}">${esc(src.capture_status)}</span>` : ""}
       ${light ? `<span class="badge ${light[1]}">${esc(light[0])}</span>` : ""}
       ${src.capture_kind ? `<span class="chip">${esc(KIND_TEXT[src.capture_kind] || src.capture_kind)}</span>` : ""}
       ${src.away_learning ? `<span class="chip warn-chip">Away-Lernen aktiv</span>` : ""}
+      ${remaining}
     </div>
+    ${src.capture_instruction && src.model_state === "capturing"
+      ? `<p class="guide">${esc(src.capture_instruction)}</p>` : ""}
     ${rows}
     ${src.next_step ? `<p class="meta">Nächster Schritt: ${esc(src.next_step)}</p>` : ""}
     ${src.calibration_reason ? `<p class="meta mono-line-inline">${esc(src.calibration_reason)}</p>` : ""}
@@ -1151,7 +1231,8 @@ function roomDetail(room, roomId, pts, qualityThreshold, pending) {
   const qThreshold = Number(qualityThreshold);
   const threshold = Number.isFinite(qThreshold) ? qThreshold * 100 : null;
   const buttonHtml = roomButtonsHtml(b.buttons, b.status, pending);
-  const metrics = roomMetricsHtml(room);
+  const act = roomActivity(pts);
+  const metrics = roomMetricsHtml(room, act);
   const linksAll = topLinksViz(room, 12);
 
   return `
@@ -1160,7 +1241,7 @@ function roomDetail(room, roomId, pts, qualityThreshold, pending) {
       <span class="detail-room-id mono">${esc(roomId)}</span>
     </div>
 
-    <section class="card room-hero room-${esc(b.status.key)}">
+    <section class="card room-hero room-${esc(b.status.key)} pres-${esc(b.presence)}">
       ${roomHeaderHtml(b)}
       <div class="detail-hero-grid">
         <div class="detail-score">
@@ -1168,6 +1249,7 @@ function roomDetail(room, roomId, pts, qualityThreshold, pending) {
         </div>
         <div class="detail-side">
           ${captureProgress(room)}
+          ${activityHtml(act)}
           <p class="guide">${esc(b.guide)}</p>
           ${b.captureNote}
           ${evidenceChips(room)}
@@ -1241,6 +1323,12 @@ function qualityCard(quality, qualityPts) {
     ? `${Number(quality.state).toFixed(0)} %` : quality.state;
   const attrs = quality.attributes || {};
   const spark = qualitySparkline(qualityPts);
+  const optBits = [
+    isNum(Number(attrs.scan_interval)) ? `Intervall ${attrs.scan_interval} s` : "",
+    attrs.occupied_threshold !== undefined && attrs.occupied_threshold !== null && attrs.occupied_threshold !== ""
+      ? `Schwelle ${attrs.auto_threshold ? "auto" : Number(attrs.occupied_threshold).toFixed(2)}` : "",
+    attrs.record_raw ? "Rohdatenaufzeichnung an" : "",
+  ].filter(Boolean).join(" · ");
   return `<section class="card">
     <h2>Datengrundlage</h2>
     <div class="quality-head">
@@ -1251,6 +1339,7 @@ function qualityCard(quality, qualityPts) {
       </div>
     </div>
     ${spark}
+    ${optBits ? `<p class="meta">${esc(optBits)}</p>` : ""}
     ${attrs.simulated ? `<p class="warn-text">Simulierte Daten sind aktiv — keine echten Messungen.</p>` : ""}
   </section>`;
 }
@@ -1889,11 +1978,22 @@ class ThreadsensePanel extends HTMLElement {
     const qualityThreshold = quality?.attributes?.occupied_threshold;
 
     const summary = { occupied: 0, clear: 0, unknown: 0 };
+    let capturing = 0;
+    let attention = 0;
+    let relSum = 0;
+    let relN = 0;
     for (const id of roomIds) {
       if (id === "unassigned") continue;
-      const p = roomPresenceLabel(rooms.get(id));
+      const room = rooms.get(id);
+      const p = roomPresenceLabel(room);
       summary[p] = (summary[p] || 0) + 1;
+      const s = roomStatus(room).key;
+      if (s === "capturing") capturing += 1;
+      if (["needs_empty", "needs_calibration", "recalibrate", "stale"].includes(s)) attention += 1;
+      relSum += reliabilityScore(room).score;
+      relN += 1;
     }
+    const avgRel = relN ? Math.round(relSum / relN) : null;
     const qualityPct = quality && quality.state !== "unknown" && quality.state !== "unavailable"
       ? `${Number(quality.state).toFixed(0)}%` : null;
     const updatedAgo = timeAgo(quality?.last_updated);
@@ -1910,13 +2010,26 @@ class ThreadsensePanel extends HTMLElement {
           this._buffers.get(detailRoom)?.pts || [], qualityThreshold, pending)
       : `<header class="hero">
         <div>
-          <h1>ThreadSense</h1>
+          <div class="hero-title">
+            <svg class="hero-icon" viewBox="0 0 24 24" fill="none" stroke="var(--ts-accent)"
+              stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="1.6" fill="var(--ts-accent)" stroke="none"/>
+              <path d="M8.6 8.6a4.8 4.8 0 0 0 0 6.8"/>
+              <path d="M15.4 8.6a4.8 4.8 0 0 1 0 6.8"/>
+              <path d="M5.8 5.8a9 9 0 0 0 0 12.4"/>
+              <path d="M18.2 5.8a9 9 0 0 1 0 12.4"/>
+            </svg>
+            <h1>ThreadSense</h1>
+          </div>
           <p class="sub">Bereichsbezogene Belegungs-Erkennung auf Basis bestehender Thread-Diagnosen — anonym, area-level, ohne Identität.</p>
         </div>
         <div class="hero-stats">
           <span class="stat-chip" title="Räume mit Status „wahrscheinlich belegt“"><i class="dot" style="background:var(--ts-occupied)"></i><strong>${summary.occupied}</strong>&nbsp;belegt</span>
           <span class="stat-chip" title="Räume mit Status „wahrscheinlich frei“"><i class="dot" style="background:var(--ts-clear)"></i><strong>${summary.clear}</strong>&nbsp;frei</span>
           <span class="stat-chip" title="Räume ohne verlässliche Aussage (fehlende oder unzureichende Daten)"><i class="dot" style="background:var(--ts-unknown)"></i><strong>${summary.unknown}</strong>&nbsp;unbekannt</span>
+          ${capturing ? `<span class="stat-chip warn" title="Räume mit laufender Kalibrierungs-Aufzeichnung"><i class="dot live"></i><strong>${capturing}</strong>&nbsp;Aufzeichnung${capturing === 1 ? "" : "en"}</span>` : ""}
+          ${attention ? `<span class="stat-chip warn" title="Räume, die kalibriert oder neu berechnet werden sollten"><strong>${attention}</strong>&nbsp;Kalibrierung nötig</span>` : ""}
+          ${avgRel !== null ? `<span class="stat-chip" title="Durchschnittlicher Zuverlässigkeits-Score über alle Räume (0–100)">Ø Zuverlässigkeit <strong>${avgRel}</strong></span>` : ""}
           ${qualityPct ? `<span class="stat-chip muted" title="Aktuelle Qualität der Thread-Diagnosedaten (Anteil verwertbarer Messungen)">Datenqualität <strong>${esc(qualityPct)}</strong></span>` : ""}
           ${updatedAgo ? `<span class="stat-chip muted" title="Zeitpunkt der letzten Datenaktualisierung">Aktualisiert ${esc(updatedAgo)}</span>` : ""}
         </div>
@@ -1963,12 +2076,20 @@ class ThreadsensePanel extends HTMLElement {
         /* ---------- Header ---------- */
         .hero { display: flex; align-items: flex-end; justify-content: space-between;
                 gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+        .hero-title { display: flex; align-items: center; gap: 10px; }
+        .hero-icon { width: 26px; height: 26px; flex-shrink: 0;
+          filter: drop-shadow(0 0 6px color-mix(in srgb, var(--ts-accent) 45%, transparent)); }
         .hero .sub { color: var(--secondary-text-color, #9aa4b0); margin: 4px 0 0; font-size: 0.92rem; }
         .hero-stats { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
         .stat-chip { display: inline-flex; align-items: center; gap: 7px;
           background: var(--ts-card); border: 1px solid var(--ts-border);
-          border-radius: 999px; padding: 6px 13px; font-size: 0.82rem; }
+          border-radius: 999px; padding: 6px 13px; font-size: 0.82rem;
+          transition: border-color 0.2s ease, box-shadow 0.2s ease; }
+        .stat-chip:hover { border-color: color-mix(in srgb, var(--ts-accent) 40%, var(--ts-border)); }
+        .stat-chip.warn { border-color: color-mix(in srgb, var(--ts-warn) 50%, var(--ts-border));
+          color: var(--ts-warn); }
         .stat-chip .dot { width: 9px; height: 9px; border-radius: 50%; }
+        .stat-chip .dot.live { animation: pulse 1.4s ease-in-out infinite; }
         .stat-chip strong { font-weight: 600; }
         .stat-chip.muted { color: var(--secondary-text-color, #9aa4b0); }
 
@@ -1984,9 +2105,11 @@ class ThreadsensePanel extends HTMLElement {
           border: 1px solid var(--ts-border);
           border-radius: var(--ts-radius);
           padding: 18px;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
           transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
         }
-        .card:hover { border-color: color-mix(in srgb, var(--ts-accent) 35%, var(--ts-border)); }
+        .card:hover { border-color: color-mix(in srgb, var(--ts-accent) 35%, var(--ts-border));
+          box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22); }
         .card h2 { display: flex; align-items: center; gap: 8px; }
         .card ul { margin: 10px 0 0; padding-left: 20px; }
         .card li { margin-bottom: 8px; line-height: 1.5; }
@@ -2017,7 +2140,18 @@ class ThreadsensePanel extends HTMLElement {
           gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
         .room-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
         .presence-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
-          box-shadow: 0 0 0 4px rgba(128,128,128,0.14); }
+          transition: box-shadow 0.3s ease; }
+        .presence-dot.pres-clear { box-shadow: 0 0 0 4px color-mix(in srgb, var(--ts-clear) 16%, transparent); }
+        .presence-dot.pres-occupied { box-shadow: 0 0 0 4px color-mix(in srgb, var(--ts-occupied) 18%, transparent);
+          animation: pulse-dot 1.8s ease-in-out infinite; }
+        .presence-dot.pres-unknown { box-shadow: 0 0 0 4px rgba(128, 128, 128, 0.14); }
+        @keyframes pulse-dot {
+          0%, 100% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--ts-occupied) 20%, transparent); }
+          50% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--ts-occupied) 5%, transparent); }
+        }
+        .room.pres-clear, .room-hero.pres-clear { border-left: 3px solid var(--ts-clear); }
+        .room.pres-occupied, .room-hero.pres-occupied { border-left: 3px solid var(--ts-occupied); }
+        .room.pres-unknown, .room-hero.pres-unknown { border-left: 3px solid var(--ts-unknown); }
         .room-sub { font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 2px; }
         .room-capturing { border-color: color-mix(in srgb, var(--ts-warn) 45%, var(--ts-border)); }
 
@@ -2029,14 +2163,18 @@ class ThreadsensePanel extends HTMLElement {
         .gauge { width: 108px; height: auto; display: block; }
         .gauge-track { fill: none; stroke: var(--ts-border); stroke-width: 9; stroke-linecap: round; }
         .gauge-fill { fill: none; stroke-width: 9; stroke-linecap: round;
-          transition: stroke-dashoffset 0.6s ease; }
+          transition: stroke-dashoffset 0.6s ease, stroke 0.4s ease;
+          filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.35)); }
         .gauge-num { font-size: 21px; font-weight: 700; fill: var(--primary-text-color, #e3e6ea); text-anchor: middle; }
         .gauge-pct { font-size: 10px; fill: var(--secondary-text-color, #9aa4b0); text-anchor: middle; }
         .gauge-label { font-size: 0.78rem; color: var(--secondary-text-color, #9aa4b0);
           text-align: center; margin-top: 2px; max-width: 108px; }
         .gauge-wrap { display: flex; flex-direction: column; align-items: center; }
         .gauge-fallback { width: 108px; text-align: center; }
-        .score-big { font-size: 1.9rem; font-weight: 700; line-height: 1; }
+        .score-big { font-size: 1.9rem; font-weight: 700; line-height: 1; transition: color 0.3s ease; }
+        .score-big.pres-clear { color: var(--ts-clear); }
+        .score-big.pres-occupied { color: var(--ts-occupied); }
+        .score-big.pres-unknown { color: var(--secondary-text-color, #9aa4b0); }
         .score-sub { font-size: 0.95rem; font-weight: 600; margin-top: 4px; }
         .score-conf { font-size: 0.76rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 2px; }
 
@@ -2047,11 +2185,15 @@ class ThreadsensePanel extends HTMLElement {
         .chart-title { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em;
           color: var(--secondary-text-color, #9aa4b0); margin-bottom: 4px; }
         .chart { width: 100%; height: auto; display: block; }
-        .chart-area { fill: var(--ts-accent); opacity: 0.08; }
+        .chart-area-fill { opacity: 0.10; }
+        .fill-clear { fill: var(--ts-clear); }
+        .fill-occupied { fill: var(--ts-occupied); }
+        .fill-unknown { fill: var(--ts-unknown); }
         .chart-grid { stroke: var(--ts-border); stroke-width: 1; opacity: 0.5; }
         .chart-tick { font-size: 9px; fill: var(--secondary-text-color, #9aa4b0); }
         .chart-line { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-        .chart-dot { stroke: none; }
+        .chart-dot { stroke: none; fill: var(--primary-text-color, #e3e6ea); }
+        .chart-now { fill: var(--primary-text-color, #e3e6ea); stroke: var(--ts-card); stroke-width: 1.4; }
         .seg-clear { stroke: var(--ts-clear); } .seg-occupied { stroke: var(--ts-occupied); }
         .seg-unknown { stroke: var(--ts-unknown); }
         .chart-threshold { stroke: var(--ts-warn); stroke-width: 1.2; stroke-dasharray: 5 4; opacity: 0.8; }
@@ -2075,6 +2217,16 @@ class ThreadsensePanel extends HTMLElement {
         .tl-unknown { background: var(--ts-unknown); }
         .timeline-axis { display: flex; justify-content: space-between;
           font-size: 0.68rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 3px; }
+
+        /* Activity strip (buffer-derived label shares) */
+        .activity { margin-top: 12px; }
+        .act-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden;
+          background: var(--ts-card-2); border: 1px solid var(--ts-border); }
+        .act-seg { display: block; height: 100%; transition: width 0.5s ease; }
+        .act-clear { background: var(--ts-clear); }
+        .act-occupied { background: var(--ts-occupied); }
+        .act-unknown { background: var(--ts-unknown); opacity: 0.55; }
+        .act-meta { font-size: 0.72rem; color: var(--secondary-text-color, #9aa4b0); margin-top: 4px; }
 
         /* Decision meter */
         .decision { background: var(--ts-card-2); border-radius: 12px; padding: 10px 12px 4px; }
@@ -2183,7 +2335,8 @@ class ThreadsensePanel extends HTMLElement {
           border-color: var(--ts-accent); box-shadow: 0 3px 10px rgba(0,0,0,0.25); }
         .action:active:not(:disabled) { transform: translateY(0); }
         .action-icon { font-size: 0.8rem; opacity: 0.8; }
-        .action.primary { background: var(--ts-accent); border-color: transparent; color: #fff; }
+        .action.primary { background: linear-gradient(135deg, var(--ts-accent),
+          color-mix(in srgb, var(--ts-accent) 72%, #000)); border-color: transparent; color: #fff; }
         .action.occupied { border-color: color-mix(in srgb, var(--ts-occupied) 55%, transparent); color: var(--ts-occupied); }
         .action.occupied:hover:not(:disabled) { background: color-mix(in srgb, var(--ts-occupied) 14%, transparent); }
         .action.weights { border-color: color-mix(in srgb, var(--ts-warn) 55%, transparent); color: var(--ts-warn); }
@@ -2303,6 +2456,9 @@ class ThreadsensePanel extends HTMLElement {
         .modal .chart { height: auto; }
         .modal .chart-tick { font-size: 12px; }
         .modal .decision-meter { max-width: 1000px; }
+        .modal::-webkit-scrollbar { width: 8px; }
+        .modal::-webkit-scrollbar-thumb { background: var(--ts-border); border-radius: 4px; }
+        .modal::-webkit-scrollbar-track { background: transparent; }
 
         /* ---------- Action toasts ---------- */
         .toasts { position: fixed; right: 18px; bottom: 18px; z-index: 300;
