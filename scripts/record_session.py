@@ -73,21 +73,38 @@ def _export_session(base: str, token: str, entry_id: str | None) -> list[dict[st
         payload)
     files = (response or {}).get("files") or []
     if not files:
+        errors = (response or {}).get("errors") or []
+        detail = "; ".join(f"{e.get('entry_id')}: {e.get('error')}"
+                           for e in errors if isinstance(e, dict))
         raise SystemExit(
-            "export_raw_samples returned no files — is the integration "
-            "loaded and the record_raw option enabled?")
+            "export_raw_samples returned no files"
+            + (f" ({detail})" if detail else "")
+            + " — is the integration loaded and the record_raw option enabled?")
     target = files[0]
-    url = target.get("url")
-    if not url:
+    # The export is written to every available target; try each URL in
+    # order so one broken static route cannot block the download.
+    urls = target.get("urls") or ([target["url"]] if target.get("url") else [])
+    if not urls:
         raise SystemExit(
             f"export wrote {target.get('path')} but it is not web-accessible; "
             "copy that file from the HA host instead")
     # The download itself is a plain GET of the JSONL text; _request cannot
     # be used here because it parses the body as a single JSON document.
-    req = urllib.request.Request(base.rstrip("/") + url,
-                                 headers={"Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        text = resp.read().decode("utf-8")
+    text = None
+    last_error: Exception | None = None
+    for url in urls:
+        req = urllib.request.Request(base.rstrip("/") + url,
+                                     headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                text = resp.read().decode("utf-8")
+            break
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
+            last_error = exc
+    if text is None:
+        raise SystemExit(
+            f"export download failed for all URLs ({last_error}); "
+            f"copy {target.get('path')} from the HA host instead")
     records: list[dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()

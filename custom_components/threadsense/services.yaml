@@ -93,7 +93,7 @@ set_options:
         multiline: true
 export_raw_samples:
   name: Export raw samples
-  description: Write the buffered raw diagnostics samples to a JSONL file inside the integration's www/exports directory (served at /threadsense_static/exports/ for download, e.g. via the sidebar panel button) and return the file paths. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Only the newest few exports per entry are kept.
+  description: Write the buffered raw diagnostics samples to a JSONL file and return download URLs. The file is written to every available target — <config>/www/threadsense_exports (served at /local/threadsense_exports/) and the integration's www/exports (served at /threadsense_static/exports/) — so the sidebar panel button can download it regardless of which static route works. Without the record_raw option the buffer stays empty and the export contains metadata only; the data never leaves the HA host. Per-entry failures are returned in the errors field; only the newest few exports per entry are kept.
   fields: {}
 teach_room:
   name: Teach room state

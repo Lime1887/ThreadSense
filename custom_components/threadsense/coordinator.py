@@ -1630,26 +1630,44 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "away_entity": self._away_entity,
             "away_entity_suppressed": self._away_entity_suppressed})
 
-    async def async_export_raw_samples(self) -> dict:
-        """Write buffered raw samples as JSONL and return location info.
+    def _export_targets(self) -> list[tuple[str, str]]:
+        """``(directory, url_base)`` pairs an export is written to and served from.
 
-        The file always lands in ``www/exports/`` inside the integration —
-        served read-only at ``EXPORT_URL_BASE`` via the same static route
-        as ``panel.js``, the only HTTP path guaranteed on every HA
-        release. Like ``/local/`` the URL is reachable on the LAN without
-        login; delete exports when the analysis is done. The first line is a
-        ``_meta`` object with the model version, options and room mapping
-        needed to replay the data offline; every following line is one
-        record — raw link samples have no ``kind`` field, while ``ctx``
-        (per-room HA entity states: motion, mmWave, ...) and ``sys``
-        (away-mode flags) lines are evaluation context.
+        ``<config>/www/threadsense_exports`` maps to the core ``/local/``
+        route — the most widely supported download path on every HA
+        release. The integration's own ``www/exports`` maps to the panel
+        static route (``/threadsense_static/exports/``) as a fallback for
+        hosts where ``<config>/www`` does not exist. Like ``/local/`` the
+        URLs are reachable on the LAN without login; delete exports when
+        the analysis is done.
+        """
+        targets: list[tuple[str, str]] = []
+        try:
+            config = getattr(self.hass, "config", None)
+            www = config.path("www") if config is not None else None
+        except Exception:  # noqa: BLE001 - fallback target still applies
+            www = None
+        if www and os.path.isdir(www):
+            targets.append((os.path.join(www, "threadsense_exports"),
+                            "/local/threadsense_exports"))
+        targets.append((os.fspath(EXPORT_DIR), EXPORT_URL_BASE))
+        return targets
+
+    async def async_export_raw_samples(self) -> dict:
+        """Write buffered raw samples as JSONL and return download locations.
+
+        The file is written to every available export target (see
+        ``_export_targets``) so the panel can try each URL until one
+        answers — a single broken static route must not make the export
+        unreachable. The first line of each file is a ``_meta`` object with
+        the model version, options and room mapping needed to replay the
+        data offline; every following line is one record — raw link
+        samples have no ``kind`` field, while ``ctx`` (per-room HA entity
+        states: motion, mmWave, ...) and ``sys`` (away-mode flags) lines
+        are evaluation context.
         """
         stamp = dt_util.utcnow().strftime("%Y%m%dT%H%M%SZ")
         filename = f"threadsense_raw_{self.entry.entry_id}_{stamp}.jsonl"
-        directory = os.fspath(EXPORT_DIR)
-        os.makedirs(directory, exist_ok=True)
-        url_path = f"{EXPORT_URL_BASE}/{filename}"
-        path = os.path.join(directory, filename)
         meta = {
             "kind": "threadsense_raw_export",
             "generated_at": dt_util.utcnow().isoformat(),
@@ -1682,26 +1700,48 @@ class ThreadSenseCoordinator(DataUpdateCoordinator):
             "buffer_capacity": RAW_EXPORT_MAX_RECORDS,
         }
         records = list(self._raw_records)
+        targets = self._export_targets()
+        written: list[dict] = []
+        failures: list[str] = []
 
         def _write() -> None:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"_meta": meta}, separators=(",", ":")) + "\n")
-                handle.writelines(json.dumps(record, separators=(",", ":"),
-                                            default=str) + "\n" for record in records)
-            try:
-                siblings = sorted(
-                    (os.path.join(directory, name)
-                     for name in os.listdir(directory)
-                     if name.startswith(f"threadsense_raw_{self.entry.entry_id}_")
-                     and name.endswith(".jsonl")),
-                    key=os.path.getmtime, reverse=True)
-                for old in siblings[RAW_EXPORT_KEEP_FILES:]:
-                    os.remove(old)
-            except OSError:
-                pass
+            meta_line = json.dumps({"_meta": meta}, separators=(",", ":"),
+                                   default=str) + "\n"
+            for directory, url_base in targets:
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                    path = os.path.join(directory, filename)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(meta_line)
+                        handle.writelines(
+                            json.dumps(record, separators=(",", ":"),
+                                       default=str) + "\n"
+                            for record in records)
+                    try:
+                        siblings = sorted(
+                            (os.path.join(directory, name)
+                             for name in os.listdir(directory)
+                             if name.startswith(
+                                 f"threadsense_raw_{self.entry.entry_id}_")
+                             and name.endswith(".jsonl")),
+                            key=os.path.getmtime, reverse=True)
+                        for old in siblings[RAW_EXPORT_KEEP_FILES:]:
+                            os.remove(old)
+                    except OSError:
+                        pass
+                    written.append({"path": path,
+                                    "url": f"{url_base}/{filename}"})
+                except OSError as err:
+                    failures.append(f"{url_base}: {err}")
 
         await self.hass.async_add_executor_job(_write)
-        return {"path": str(path), "url": url_path, "records": len(records)}
+        if not written:
+            raise OSError("raw export failed for all targets: "
+                          + "; ".join(failures))
+        urls = [item["url"] for item in written]
+        return {"path": written[0]["path"], "url": urls[0], "urls": urls,
+                "records": len(records),
+                "warnings": failures or None}
 
     def _mark_link_poll_results(self, seen_link_ids) -> None:
         """Flag links missing from this poll's samples as not freshly measured."""

@@ -1091,3 +1091,58 @@ async def test_raw_export_rotates_old_files(tmp_path, monkeypatch):
         os.path.join(config_dir, "threadsense_raw_rot2_20200101T000000Z.jsonl"))
     # Sanity: the coordinator's own method works for the second entry too.
     assert (await other.async_export_raw_samples())["records"] == 0
+
+
+async def test_raw_export_writes_local_and_static_targets(tmp_path, monkeypatch):
+    """With <config>/www present the export lands in both download targets."""
+    import json
+    import os
+
+    import custom_components.threadsense.coordinator as coordinator_module
+
+    hass = HomeAssistant(str(tmp_path))
+    www = tmp_path / "www"
+    www.mkdir()
+    coordinator = _coordinator(hass, _entry(entry_id="dual1"))
+    static_dir = tmp_path / "static_exports"
+    monkeypatch.setattr(coordinator_module, "EXPORT_DIR", str(static_dir))
+
+    result = await coordinator.async_export_raw_samples()
+
+    assert any(u.startswith("/local/threadsense_exports/")
+               for u in result["urls"])
+    assert any(u.startswith("/threadsense_static/exports/")
+               for u in result["urls"])
+    local_dir = www / "threadsense_exports"
+    local_names = set(os.listdir(local_dir))
+    assert local_names == set(os.listdir(static_dir))
+    assert len(local_names) == 1
+    filename = local_names.pop()
+    # Both copies are valid JSONL with the meta header first.
+    for directory in (local_dir, static_dir):
+        with open(directory / filename) as handle:
+            meta = json.loads(handle.readline())
+            assert meta["_meta"]["entry_id"] == "dual1"
+
+
+async def test_raw_export_survives_one_broken_target(tmp_path, monkeypatch):
+    """A failing export directory must not lose the other download URL."""
+    import os
+
+    import custom_components.threadsense.coordinator as coordinator_module
+
+    hass = HomeAssistant(str(tmp_path))
+    www = tmp_path / "www"
+    www.mkdir()
+    coordinator = _coordinator(hass, _entry(entry_id="dual2"))
+    # A path that can never be created: a regular file blocks makedirs.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    monkeypatch.setattr(coordinator_module, "EXPORT_DIR",
+                        str(blocker / "exports"))
+
+    result = await coordinator.async_export_raw_samples()
+
+    assert result["warnings"], "broken target should be reported"
+    assert result["urls"][0].startswith("/local/threadsense_exports/")
+    assert (www / "threadsense_exports").is_dir()

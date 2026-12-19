@@ -1716,17 +1716,38 @@ class ThreadsensePanel extends HTMLElement {
         service_data: {},
         return_response: true,
       });
-      const files = res?.response?.files || res?.files || [];
+      const response = res?.response || res || {};
+      const files = response.files || [];
+      const errors = response.errors || [];
       let downloaded = 0;
+      const failedFetches = [];
       for (const file of files) {
-        if (!file.url) continue;
-        const resp = await fetch(file.url);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
+        // Each export is written to every available target; try the URLs
+        // in order so one broken static route cannot block the download.
+        const urls = (Array.isArray(file.urls) && file.urls.length
+          ? file.urls : [file.url]).filter(Boolean);
+        let blob = null;
+        let lastStatus = "keine URL";
+        for (const url of urls) {
+          try {
+            const resp = await fetch(url);
+            if (resp.ok) {
+              blob = await resp.blob();
+              break;
+            }
+            lastStatus = `HTTP ${resp.status}`;
+          } catch (err) {
+            lastStatus = err && err.message ? err.message : "Netzwerkfehler";
+          }
+        }
+        if (!blob) {
+          failedFetches.push(`${file.entry_id || "entry"}: ${lastStatus}`);
+          continue;
+        }
         const href = URL.createObjectURL(blob);
         const link = document.createElement("a");
         link.href = href;
-        link.download = file.url.split("/").pop() || "threadsense_raw.jsonl";
+        link.download = (urls[0].split("/").pop()) || "threadsense_raw.jsonl";
         document.body.appendChild(link);
         link.click();
         link.remove();
@@ -1734,10 +1755,21 @@ class ThreadsensePanel extends HTMLElement {
         downloaded += 1;
       }
       const records = files.reduce((n, f) => n + (f.records || 0), 0);
-      this._setSettingsStatus(downloaded > 0,
-        downloaded > 0
-          ? `Export erfolgreich — ${records} Datensätze in ${downloaded} Datei(en) heruntergeladen.`
-          : `Export geschrieben, aber ohne Download-URL (${records} Datensätze) — Datei liegt auf dem HA-Host.`);
+      const warnings = files.flatMap((f) => f.warnings || []);
+      const problems = [...errors.map((e) => `${e.entry_id}: ${e.error}`),
+                        ...failedFetches, ...warnings];
+      if (downloaded > 0 && problems.length === 0) {
+        this._setSettingsStatus(true,
+          `Export erfolgreich — ${records} Datensätze in ${downloaded} Datei(en) heruntergeladen.` +
+          (records === 0 ? " Hinweis: record_raw ist deaktiviert — der Export enthält nur Metadaten." : ""));
+      } else if (downloaded > 0) {
+        this._setSettingsStatus(true,
+          `Export heruntergeladen (${records} Datensätze), aber mit Problemen: ${problems.join("; ")}`);
+      } else {
+        const detail = problems.length ? ` — ${problems.join("; ")}` : "";
+        this._setSettingsStatus(false,
+          `Export fehlgeschlagen${detail}. Details stehen in den HA-Logs (ThreadSense).`);
+      }
     } catch (err) {
       // eslint-disable-next-line no-console
       console.warn("ThreadSense panel: raw export failed", err);

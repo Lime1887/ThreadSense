@@ -186,23 +186,29 @@ async def _async_teach_room(hass: HomeAssistant, call) -> None:
 
 
 async def _async_export_raw_samples(hass: HomeAssistant, call) -> dict:
-    """Write each entry's buffered raw samples to a local JSONL file.
+    """Write each entry's buffered raw samples to local JSONL files.
 
-    Opt-in debug export (``record_raw`` option): the file lands in the HA
-    config directory and stays on the HA host — it is never uploaded.
+    Opt-in debug export (``record_raw`` option): files land in the HA
+    config directory / integration ``www`` tree and stay on the HA host —
+    they are never uploaded. Per-entry failures are reported in ``errors``
+    instead of being silently dropped, so callers see *why* an export
+    produced no download.
     """
     files = []
+    errors = []
     for entry_id, coordinator in list(hass.data.get(DOMAIN, {}).items()):
         if not hasattr(coordinator, "async_export_raw_samples"):
             continue
         try:
             result = await coordinator.async_export_raw_samples()
-        except Exception:
+        except Exception as err:  # noqa: BLE001 - report, don't hide
             _LOGGER.warning("ThreadSense raw export failed for entry %s",
                             entry_id, exc_info=True)
+            errors.append({"entry_id": entry_id,
+                           "error": f"{type(err).__name__}: {err}"})
             continue
         files.append({"entry_id": entry_id, **result})
-    return {"files": files}
+    return {"files": files, "errors": errors}
 
 
 async def _async_register_panel(hass: HomeAssistant) -> None:
