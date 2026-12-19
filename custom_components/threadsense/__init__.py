@@ -62,6 +62,24 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Optional(CONF_RECORD_RAW): bool,
             vol.Optional(CONF_LINK_ROOMS): vol.All(str, vol.Length(max=8000)),
         })
+        # Handlers must be real coroutine functions: a sync ``lambda`` that
+        # returns a coroutine is registered as a callback job and HA never
+        # awaits the coroutine — the service then silently does nothing.
+        async def _mark_empty(call):
+            return await _async_mark_room(hass, call, "empty")
+
+        async def _mark_occupied(call):
+            return await _async_mark_room(hass, call, "occupied_active")
+
+        async def _teach(call):
+            return await _async_teach_room(hass, call)
+
+        async def _set_options(call):
+            return await _async_set_options(hass, call)
+
+        async def _export_raw(call):
+            return await _async_export_raw_samples(hass, call)
+
         # Manual self-calibration labels: a room stays marked for
         # ``duration`` minutes and the label wins over automatic evidence.
         mark_schema = vol.Schema({
@@ -70,13 +88,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 vol.Coerce(int), vol.Range(min=1, max=720)),
         })
         hass.services.async_register(
-            DOMAIN, "mark_room_empty",
-            lambda call: _async_mark_room(hass, call, "empty"),
-            schema=mark_schema)
+            DOMAIN, "mark_room_empty", _mark_empty, schema=mark_schema)
         hass.services.async_register(
-            DOMAIN, "mark_room_occupied",
-            lambda call: _async_mark_room(hass, call, "occupied_active"),
-            schema=mark_schema)
+            DOMAIN, "mark_room_occupied", _mark_occupied, schema=mark_schema)
         # Instant teach: the user declares the room's current state and the
         # model commits the last ~15 min of eligible samples as that
         # reference right away (trusted like a capture, no timed session).
@@ -85,13 +99,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
             vol.Required("label"): vol.In(["empty", "occupied"]),
         })
         hass.services.async_register(
-            DOMAIN, "teach_room",
-            lambda call: _async_teach_room(hass, call),
-            schema=teach_schema)
-        hass.services.async_register(DOMAIN, "set_options", _async_set_options,
-                                     schema=schema)
+            DOMAIN, "teach_room", _teach, schema=teach_schema)
         hass.services.async_register(
-            DOMAIN, "export_raw_samples", _async_export_raw_samples,
+            DOMAIN, "set_options", _set_options, schema=schema)
+        hass.services.async_register(
+            DOMAIN, "export_raw_samples", _export_raw,
             schema=vol.Schema({}),
             supports_response=SupportsResponse.OPTIONAL)
     except Exception:

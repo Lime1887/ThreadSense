@@ -1146,3 +1146,34 @@ async def test_raw_export_survives_one_broken_target(tmp_path, monkeypatch):
     assert result["warnings"], "broken target should be reported"
     assert result["urls"][0].startswith("/local/threadsense_exports/")
     assert (www / "threadsense_exports").is_dir()
+
+
+async def test_registered_services_accept_service_call(tmp_path):
+    """Regression: HA invokes handlers with a ServiceCall only.
+
+    Registering ``_async_set_options``/``_async_export_raw_samples``
+    directly broke both services with
+    ``missing 1 required positional argument: 'call'``, and sync
+    ``lambda`` wrappers returned unawaited coroutines — every service
+    silently did nothing.
+    """
+    import custom_components.threadsense as threadsense
+    from homeassistant.core import HassJobType
+
+    hass = HomeAssistant(str(tmp_path))
+    threadsense._async_register_services(hass)
+    services = hass.services._services["threadsense"]
+    # Every handler must be a coroutine-function job; a sync lambda would
+    # be a callback job whose returned coroutine HA never awaits.
+    for name, service in services.items():
+        assert service.job.job_type is HassJobType.Coroutinefunction, name
+    # No config entries: both handlers must still run without raising.
+    # A bare HomeAssistant() has no config-entry registry; stub the lookup.
+    hass.config_entries = SimpleNamespace(async_entries=lambda domain: [])
+    await hass.services.async_call(
+        "threadsense", "set_options", {"scan_interval": 10}, blocking=True)
+    response = await hass.services.async_call(
+        "threadsense", "export_raw_samples", {}, blocking=True,
+        return_response=True)
+    # A dict response proves the coroutine was actually awaited.
+    assert response == {"files": [], "errors": []}
