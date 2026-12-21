@@ -92,6 +92,15 @@ LINK_COVERAGE_RATIO = (0.5, 2.0)
 # recalibration instead of silently absorbing occupancy into the reference.
 MAX_BASELINE_DRIFT_ABS = 0.10
 BASELINE_DRIFT_SIGMAS = 8.0
+# The sigma term alone is not a usable bound: for a noisy anchor (e.g. MAD
+# 0.058) ``8 * 1.4826 * MAD`` exceeds 0.6 — larger than the whole unit-scale
+# evidence range — so drift detection silently disables itself. The bound is
+# therefore capped absolutely and, when a *usable* occupied reference exists,
+# additionally by half the demonstrated empty->occupied gap: drifting more
+# than half the separation the calibration proved would let the "empty"
+# baseline swallow a large fraction of the occupied signature.
+BASELINE_DRIFT_ABS_CAP = 0.20
+BASELINE_DRIFT_GAP_FRACTION = 0.5
 # Occupied-reference composition: quiet (still-occupant) samples may make up
 # at most half of the reference. A reference that is mostly quiet phases
 # cannot discriminate "someone resting" from "empty", so further quiet
@@ -417,13 +426,32 @@ class RoomPresenceModel:
         """True when learned samples pushed the baseline past its drift bound."""
         return self._baseline_drift_suspect
 
+    def _drift_limit(self) -> float:
+        """Allowed distance of a learned sample from the drift anchor.
+
+        ``max(MAX_BASELINE_DRIFT_ABS, BASELINE_DRIFT_SIGMAS * MAD * anchor)``
+        scaled by anchor spread, then bounded by ``BASELINE_DRIFT_ABS_CAP``
+        and — for a usable occupied reference — by half the demonstrated
+        empty-to-occupied gap, so the bound can never exceed what the
+        calibration itself proved distinguishable.
+        """
+        anchor_med, anchor_mad = self._baseline_anchor
+        limit = min(max(MAX_BASELINE_DRIFT_ABS,
+                        BASELINE_DRIFT_SIGMAS * MAD_SCALE * anchor_mad),
+                    BASELINE_DRIFT_ABS_CAP)
+        occupied_center, _separation, reference = self._reference()
+        if reference == "usable" and occupied_center is not None:
+            gap = occupied_center - anchor_med
+            if gap > MIN_EFFECT:
+                limit = min(limit, max(MAX_BASELINE_DRIFT_ABS,
+                                       BASELINE_DRIFT_GAP_FRACTION * gap))
+        return limit
+
     def _drift_exceeded(self, sample: float) -> bool:
         """True when ``sample`` sits beyond the allowed drift from the anchor."""
         if self._baseline_anchor is None:
             return False
-        anchor_med, anchor_mad = self._baseline_anchor
-        limit = max(MAX_BASELINE_DRIFT_ABS, BASELINE_DRIFT_SIGMAS * MAD_SCALE * anchor_mad)
-        return abs(sample - anchor_med) > limit
+        return abs(sample - self._baseline_anchor[0]) > self._drift_limit()
 
     def learn_empty(self, value: float | None, *,
                     link_evidence: Iterable[tuple[str, float]] | None = None,
@@ -902,6 +930,8 @@ class RoomPresenceModel:
             "candidate_label": candidate if boundary <= 1 else "unknown",
             "baseline_links": self._baseline_links or None, "evidence_links": link_count,
             "baseline_drift_suspect": self._baseline_drift_suspect,
+            "baseline_drift_limit": (round(self._drift_limit(), 4)
+                                     if self._baseline_anchor is not None else None),
         }
         return self._result(round(score, 4) if label != "unknown" else None, label, tuple(evidence))
 

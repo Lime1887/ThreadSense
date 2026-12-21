@@ -1149,3 +1149,77 @@ def test_hysteresis_fields_roundtrip_and_legacy_fallback():
     legacy = RoomPresenceModel.from_dict(
         {k: v for k, v in data.items() if k != "on_polls"} | {"hysteresis_polls": 4})
     assert legacy.on_polls == 4
+
+
+def test_drift_limit_capped_for_noisy_anchor():
+    """A noisy anchor must not disable the drift bound.
+
+    Regression: ``8 * 1.4826 * anchor_MAD`` exceeded the whole unit range
+    for MAD ~0.058 (bound ~0.69), so away/adaptive learning could absorb
+    occupancy-scale shifts without ever flagging the baseline.
+    """
+    from custom_components.threadsense.core.model import (
+        BASELINE_DRIFT_ABS_CAP, AWAY_SHIFT_STREAK)
+
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    # Alternating values give the anchor a real spread (MAD ~0.05), which
+    # under the old formula produced a ~0.59 drift bound.
+    for i in range(30):
+        m.update(0.4 if i % 2 == 0 else 0.5, eligible=True)
+    m.complete_capture()
+    assert m._baseline_anchor is not None
+    assert m._baseline_anchor[1] > 0.01
+    # No usable occupied reference: the absolute cap applies.
+    assert m._drift_limit() == BASELINE_DRIFT_ABS_CAP
+
+    m.begin_away_learning()
+    # 0.19 above the ~0.45 anchor is inside the cap but would previously
+    # have been far inside the ~0.59 sigma bound as well — the cap is what
+    # rejects occupancy-scale drift beyond 0.20.
+    center = m._baseline_anchor[0]
+    beyond = center + BASELINE_DRIFT_ABS_CAP + 0.01
+    for _ in range(AWAY_SHIFT_STREAK):
+        assert m.learn_empty(beyond) is False
+    assert m.baseline_drift_suspect is True
+    assert m.last_reason == "baseline_drift_suspect"
+
+
+def test_drift_limit_scales_with_usable_occupied_gap():
+    """With a usable occupied reference the bound shrinks to half the
+    demonstrated empty->occupied gap, so the empty baseline can never
+    absorb more than half of what the calibration proved distinguishable."""
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for i in range(30):
+        m.update(0.4 if i % 2 == 0 else 0.5, eligible=True)
+    m.complete_capture()
+    m.request_capture("occupied")
+    for _ in range(30):
+        m.update(0.8, eligible=True)
+    m.complete_capture()
+    assert m._reference()[2] == "usable"
+
+    anchor_med = m._baseline_anchor[0]
+    expected = min(0.20, max(0.10, 0.5 * (0.8 - anchor_med)))
+    assert m._drift_limit() == expected
+
+    m.begin_away_learning()
+    # Inside the gap-scaled bound: accepted. Beyond it: refused + flagged.
+    inside = anchor_med + expected - 0.01
+    assert m.learn_empty(inside) is True
+    m2 = RoomPresenceModel.from_dict(m.to_dict())
+    m2.begin_away_learning()
+    beyond = anchor_med + expected + 0.01
+    assert m2.learn_empty(beyond) is False
+    assert m2.baseline_drift_suspect is True
+
+
+def test_drift_limit_surfaced_in_last_eval():
+    m = RoomPresenceModel(room_id="r", min_baseline=5)
+    m.request_capture("empty")
+    for _ in range(30):
+        m.update(0.4, eligible=True)
+    m.complete_capture()
+    m.update(0.4, eligible=True)
+    assert m.last_eval["baseline_drift_limit"] == 0.1

@@ -35,6 +35,9 @@ Known fidelity limits: link weights learned from captures and secondary
 (extra) room assignments are not exported, so replay uses neutral weights
 and the primary ``link_rooms`` mapping only; ``link_endpoints`` *is*
 exported (added alongside this script) so A->B / B->A path grouping works.
+``kind: "sys"`` records *are* honoured for ``away_mode`` — while the flag
+is set, eligible samples feed ``learn_empty`` exactly like the live
+coordinator — but ``common_mode`` carry-forward polls are not reproduced.
 Exports recorded before that change replay with directed links as
 singleton paths — breadth and corroboration will differ from live.
 """
@@ -406,6 +409,22 @@ def replay_series(meta: dict[str, Any], records: list[dict[str, Any]], *,
             calibration_report.update(report)
             report = calibration_report
 
+    # Away-mode timeline from ``kind: "sys"`` records: the live coordinator
+    # routes every eligible sample through ``learn_empty`` while away mode is
+    # effective, which materially changes baseline growth — replay must
+    # reproduce it or benchmarks diverge from live behaviour.
+    away_marks: list[tuple[float, bool]] = []
+    for rec in records:
+        if rec.get("kind") != "sys":
+            continue
+        ts = _parse_ts(rec.get("t"))
+        away = rec.get("away_mode")
+        if ts is not None and isinstance(away, bool):
+            away_marks.append((ts.timestamp(), away))
+    away_marks.sort()
+    away_index = 0
+    away_now = False
+
     def model_for(room_id: str) -> RoomPresenceModel:
         model = models.get(room_id)
         if model is None:
@@ -422,6 +441,10 @@ def replay_series(meta: dict[str, Any], records: list[dict[str, Any]], *,
         ts = _parse_ts(batch[0].get("t"))
         if ts is None:
             continue
+        while (away_index < len(away_marks)
+               and away_marks[away_index][0] <= ts.timestamp()):
+            away_now = away_marks[away_index][1]
+            away_index += 1
         if labeler is not None:
             while (obs_index < len(observations)
                    and observations[obs_index][0] <= ts):
@@ -460,10 +483,24 @@ def replay_series(meta: dict[str, Any], records: list[dict[str, Any]], *,
                 now=ts)
             if model.state == "capturing":
                 model.complete_capture()
-            elif eligible and adaptive:
-                model.adapt(
-                    value,
-                    link_evidence=(raw.link_evidence if raw is not None else None))
+            # Mirror _apply_room_models: away mode learns the empty
+            # baseline from every eligible sample; otherwise adaptive
+            # baseline absorbs only in-band samples. ``unassigned`` never
+            # learns (cross-room aggregate).
+            if away_now and room_id != "unassigned":
+                model.begin_away_learning()
+                if eligible:
+                    model.learn_empty(
+                        value,
+                        link_evidence=(raw.link_evidence
+                                       if raw is not None else None))
+            elif room_id != "unassigned":
+                model.end_away_learning()
+                if eligible and adaptive:
+                    model.adapt(
+                        value,
+                        link_evidence=(raw.link_evidence
+                                       if raw is not None else None))
             entry = series.setdefault(
                 room_id, {"times": [], "scores": [], "labels": []})
             entry["times"].append(ts.timestamp())
